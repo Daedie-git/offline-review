@@ -48,6 +48,7 @@ const CHECKOUT = 'checkout';
 const HEAD = 'head';
 const WORKTREE_SELECTION = 'worktree-selection';
 const REFS_CHECK_DEBOUNCE_MS = 500;
+const REFS_CHECK_MAX_WAIT_MS = 2000;
 const COMMENTS_RETRY_MS = 200;
 
 export interface ReviewSessionDependencies {
@@ -91,6 +92,10 @@ export class ReviewSession implements vscode.Disposable {
 
     private readonly scheduler = new RequestScheduler<Intent>();
     private refsNotice = 0;
+    /** When the oldest not-yet-checked repository notice arrived. */
+    private refsPendingSince: number | undefined;
+    private refsCheckRunning = false;
+    private refsCheckAgain = false;
     private comparisonReview: Review | undefined;
     private readonly appliedCommentsRevisions = new Map<string, number>();
 
@@ -657,12 +662,46 @@ export class ReviewSession implements vscode.Disposable {
         this.refsNotice++;
         this.scheduler.wake(HEAD);
         this.scheduler.wake(CHECKOUT);
-        void this.scheduler.enqueue('refs', work => this.refreshMovedBranchReview(work), { delay: REFS_CHECK_DEBOUNCE_MS });
+        // A running check is not restarted by newer notices (steady status
+        // traffic would restart it forever); one more check follows it.
+        if (this.refsCheckRunning) {
+            this.refsCheckAgain = true;
+            return;
+        }
+        // Debounced, but never postponed past REFS_CHECK_MAX_WAIT_MS: steady
+        // status traffic must not keep a moved ref (or checkout) uncorrected.
+        const now = Date.now();
+        this.refsPendingSince ??= now;
+        const delay = Math.max(0, Math.min(
+            REFS_CHECK_DEBOUNCE_MS,
+            this.refsPendingSince + REFS_CHECK_MAX_WAIT_MS - now
+        ));
+        void this.scheduler.enqueue('refs', async work => {
+            this.refsPendingSince = undefined;
+            this.refsCheckRunning = true;
+            try {
+                return await this.refreshMovedBranchReview(work);
+            } finally {
+                this.refsCheckRunning = false;
+                if (this.refsCheckAgain) {  // the scheduler refuses work after dispose
+                    this.refsCheckAgain = false;
+                    this.handleRepositoryStateChanged();
+                }
+            }
+        }, { delay });
     }
 
     private async refreshMovedBranchReview(work: Work): Promise<RequestResult> {
         const active = this.reviewRegistry.getActiveReview();
         const plan = this.changedFilesProvider.getDiffPlan();
+        if (active?.mode === 'uncommitted' && plan?.kind === 'worktree' && plan.reviewId === active.id) {
+            // A linked checkout sends no checkout or HEAD notices here, only
+            // status: verify it like a branch plan's endpoints.
+            const stillCurrent = await this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
+            if (!this.ownsComparison(work, active, plan)) return 'superseded';
+            if (stillCurrent) return 'applied';
+            return this.followWorktreeCheckout(work, active, plan.worktreeRoot);
+        }
         if (active?.mode !== 'branch' || plan?.kind !== 'branch' || plan.reviewId !== active.id) return 'applied';
         const moved = await this.branchRefsMoved(plan);
         if (!this.ownsComparison(work, active, plan)) return 'superseded';
@@ -738,16 +777,29 @@ export class ReviewSession implements vscode.Disposable {
             const current = this.reviewRegistry.getActiveReview();
             if (current?.mode !== 'uncommitted' || current.id !== active.id
                 || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'applied';
-            const branch = await this.gitService.getCurrentBranch();
-            if (!work.current || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'superseded';
-            if (!branch) return 'failed';
-            if (branch === current.branch) {
-                return this.prepareAndApply(current, { showError: false, persistSelection: false }, work);
-            }
-            const next = await this.getOrCreateUncommittedReview(branch, work);
-            if (!work.current || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'superseded';
-            return this.prepareAndApply(next, { showError: false, replacePersistedId: current.id }, work);
+            return this.followWorktreeCheckout(work, current, selectedWorktreeRoot);
         }, { delay: 500 });
+    }
+
+    /**
+     * Refresh an uncommitted review for whatever its selected checkout has
+     * now: the same review if the branch is unchanged, else that branch's
+     * review (replacing the shared pointer only if it still names this one).
+     */
+    private async followWorktreeCheckout(
+        work: Work,
+        current: Review,
+        selectedWorktreeRoot: string
+    ): Promise<RequestResult> {
+        const branch = await this.gitService.getCurrentBranch();
+        if (!work.current || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'superseded';
+        if (!branch) return 'failed';
+        if (current.mode === 'uncommitted' && branch === current.branch) {
+            return this.prepareAndApply(current, { showError: false, persistSelection: false }, work);
+        }
+        const next = await this.getOrCreateUncommittedReview(branch, work);
+        if (!work.current || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'superseded';
+        return this.prepareAndApply(next, { showError: false, replacePersistedId: current.id }, work);
     }
 
     /** Worktree validation must not change the selected checkout after a newer request. */

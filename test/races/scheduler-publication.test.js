@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { test } = require('node:test');
-const { built, editor, gate, repository, seedRegistry } = require('../helpers/raceFixtures');
+const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
+const gitPrototype = () => built('git/gitService').GitService.prototype;
 
 async function setup(t) {
     const repo = repository(t);
@@ -167,4 +168,68 @@ test('status notices faster than one ref verification do not keep a branch Refre
         clearInterval(timer);
     }
     assert.equal(result, 'applied', 'resolves while status notices keep arriving');
+});
+
+test('a linked-worktree switch during the last capped verification is corrected by the follow-up refresh', async t => {
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo, { base: 'origin/main' });
+    await review();
+    const starting = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const session = (await starting).receiver;
+    const linked = path.join(repo.root, '.git', 'linked');
+    repo.git('worktree', 'add', '-b', 'linked', linked, 'main');
+    await ui.message({ type: 'selectWorktree', root: linked });
+    await session.scheduler.enqueue('drain', async () => 'applied');
+    const saved = await registry.createUncommittedReview('linked', false);
+    session.reviewRegistry.reloadFromDisk();
+    const scan = gitPrototype().getChangedFiles;
+    let first = true;
+    const held = gate();
+    t.mock.method(gitPrototype(), 'getChangedFiles', async function (...args) {
+        const files = await scan.apply(this, args);
+        if (first) { first = false; await held.wait(); }
+        return files;
+    });
+    const check = gitPrototype().isCheckoutAt;
+    let checks = 0;
+    t.mock.method(gitPrototype(), 'isCheckoutAt', async function (...args) {
+        const value = await check.apply(this, args);
+        checks++;
+        if (checks === 3) repo.git('-C', linked, 'switch', '-c', 'next', 'feature');  // moves after the check read Git
+        if (checks <= 3) ui.notifyGit();                                                // status-only notice (linked worktree)
+        return value;
+    });
+    const pick = ui.command('activateReview', saved.id);
+    await held.entered;
+    ui.notifyGit();
+    held.release();
+    await pick;
+    await new Promise(r => setTimeout(r, 1500));
+    const shown = ui.provider.getDiffPlan();
+    assert.equal(shown?.kind, 'worktree');
+    assert.equal(shown?.branch, 'next', 'the follow-up refresh follows the linked checkout');
+});
+
+test('steady status notices cannot postpone the refresh that corrects a moved base ref', async t => {
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    const { review } = seedRegistry(t, repo, { base: 'origin/main' });
+    await review();
+    await ui.activate();
+    const before = ui.provider.getDiffPlan();
+    assert.equal(before?.kind, 'branch');
+    repo.git('update-ref', 'refs/remotes/origin/main', 'feature'); // a fetch moved the base
+    const timer = setInterval(() => ui.notifyGit(), 100); // status traffic that never pauses
+    try {
+        await sleep(2800);
+        assert.notEqual(ui.provider.getDiffPlan()?.baseCommit, before.baseCommit,
+            'the moved base is followed within the maximum wait');
+    } finally {
+        clearInterval(timer);
+    }
 });
