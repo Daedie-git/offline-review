@@ -130,4 +130,4 @@ npm ci
 npm run check
 ```
 
-`npm run check` type-checks, lints, clean-builds `out/`, and runs tests. Prefer regenerating `out/` through the build rather than hand-editing generated files.
+`npm run check` type-checks, lints, clean-builds the untracked `out/` directory, and runs tests.
