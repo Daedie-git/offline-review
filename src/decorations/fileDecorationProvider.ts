@@ -37,7 +37,8 @@ export class ReviewFileDecorationProvider implements vscode.FileDecorationProvid
         }
 
         return {
-            badge: `${count}`,
+            // VS Code shows at most two badge characters; the tooltip is exact.
+            badge: count > 99 ? '∞' : `${count}`,
             tooltip: `${count} unresolved review comment${count > 1 ? 's' : ''}`,
             color: new vscode.ThemeColor('localPrReview.unresolvedCommentForeground'),
             propagate: true,

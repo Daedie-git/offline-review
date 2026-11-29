@@ -18,6 +18,8 @@ interface ReviewViewState {
 }
 
 export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider {
+    /** Lists whose refresh failure has been reported since they last succeeded. */
+    private readonly refreshFailuresReported = new Set<'branches' | 'worktrees'>();
     public static readonly viewType = 'localPrReview.branchSelector';
 
     private view: vscode.WebviewView | undefined;
@@ -88,10 +90,10 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     await vscode.commands.executeCommand('localPrReview.reviewActiveBranch');
                     break;
                 case 'refreshBranches':
-                    await this.postBranches();
+                    await this.postBranches().catch(error => this.reportRefreshFailure('branches', error));
                     break;
                 case 'refreshWorktrees':
-                    await this.postWorktrees();
+                    await this.postWorktrees().catch(error => this.reportRefreshFailure('worktrees', error));
                     break;
             }
         });
@@ -125,7 +127,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             }
         }
         await Promise.all([
-            this.view?.webview.postMessage({ type: 'branches', branches: this.branches }),
+            this.view?.webview.postMessage({ type: 'branches', branches: this.branches })
+                .then(posted => { this.notePublished('branches', posted); return posted; }),
             this.postWorktrees(false),
         ]);
         if (generation === this.stateGeneration) {
@@ -133,9 +136,27 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
     }
 
+    /** A failed list refresh keeps the last list and says so (once per failure streak). */
+    private reportRefreshFailure(what: 'branches' | 'worktrees', error: unknown): void {
+        if (!this.refreshFailuresReported.has(what)) {
+            this.refreshFailuresReported.add(what);
+            vscode.window.showWarningMessage(
+                `Offline Review: could not refresh ${what}: ${errorMessage(error)}`
+            );
+        }
+    }
+
+    /** VS Code resolves false when it drops a message; only delivery ends an outage. */
+    private notePublished(what: 'branches' | 'worktrees', posted: boolean | undefined): void {
+        if (posted === true) {
+            this.refreshFailuresReported.delete(what);
+        }
+    }
+
     private async postBranches(): Promise<void> {
         this.branches = await this.gitService.getBranches(true);
-        await this.view?.webview.postMessage({ type: 'branches', branches: this.branches });
+        this.notePublished('branches',
+            await this.view?.webview.postMessage({ type: 'branches', branches: this.branches }));
     }
 
     private async postWorktrees(refresh: boolean = true): Promise<void> {
@@ -158,11 +179,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                 selectedRoot = this.gitService.getSelectedWorktreeRoot();
             }
         }
-        await this.view?.webview.postMessage({
+        this.notePublished('worktrees', await this.view?.webview.postMessage({
             type: 'worktrees',
             worktrees: this.worktrees,
             selectedRoot,
-        });
+        }));
     }
 
     private async defaultBase(branches: string[], current: string): Promise<string | undefined> {
