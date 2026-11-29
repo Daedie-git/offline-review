@@ -356,8 +356,11 @@ export class ReviewSession implements vscode.Disposable {
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return;
         }
-        // After Delete or Clear the review (and its pointer) is already gone.
-        if (!keepActiveReview && this.reviewRegistry.getActiveReview()) {
+        // After Delete or Clear the review is already gone from disk; only
+        // forget a pointer this window may still hold (no write, no warning).
+        if (!keepActiveReview && !this.reviewRegistry.getActiveReview()) {
+            this.reviewRegistry.deactivateLocally();
+        } else if (!keepActiveReview) {
             try {
                 this.reviewRegistry.deactivateReview();
             } catch (error: unknown) {

@@ -1802,6 +1802,7 @@ function bugFixSession(overrides = {}) {
         getActiveMode() { return this.mode; },
         isFirstUse() { return this.firstUse; },
         deactivateReview() { calls.push('deactivate'); this.active = undefined; },
+        deactivateLocally() { calls.push('deactivateLocally'); this.active = undefined; },
         setPreferredBaseBranch(branch) { calls.push(['preferredBase', branch]); },
         restorePreferredBaseBranch(expected, replacement) { calls.push(['restoreBase', expected, replacement]); },
         ...overrides.registry,

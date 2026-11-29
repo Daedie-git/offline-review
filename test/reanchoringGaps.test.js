@@ -1458,3 +1458,17 @@ test('deactivating locally forgets this window\'s active review without writing'
     assert.equal(fs.readFileSync(registryPath, 'utf8'), before, 'the saved startup review is untouched');
     assert.ok(manager.getReviewById(review.id));
 });
+
+test('clearing the review UI forgets a pointer whose review no longer resolves', async () => {
+    const { workspace, manager, review } = await reviewFixture('branch');
+    const registryPath = path.join(workspace, '.vscode/offline-reviews/registry.json');
+    const saved = fs.readFileSync(registryPath, 'utf8');
+    fs.unlinkSync(registryPath);
+    manager.reloadFromDisk(); // the registry is gone: the review does not resolve
+    assert.equal(manager.getActiveReview(), undefined);
+    manager.deactivateLocally();
+    fs.writeFileSync(registryPath, saved);
+    manager.reloadFromDisk(); // it comes back
+    assert.equal(manager.getActiveReview(), undefined, 'the old pointer is not revived');
+    assert.ok(manager.getReviewById(review.id));
+});
