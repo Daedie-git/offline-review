@@ -1,0 +1,145 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { test } = require('node:test');
+const { built, editor, gate, repository, seedRegistry } = require('../helpers/raceFixtures');
+
+async function setup(t) {
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo, { base: 'origin/main' });
+    const initial = await review();
+    await ui.activate();
+    return { repo, ui, registry, initial, git: built('git/gitService').GitService.prototype };
+}
+
+function holdScan(t, git) {
+    const held = gate();
+    const original = git.getChangedFiles;
+    let first = true;
+    const scan = t.mock.method(git, 'getChangedFiles', async function (...args) {
+        if (first) {
+            first = false;
+            await held.wait();
+        }
+        return original.apply(this, args);
+    });
+    return { ...held, scan };
+}
+
+test('a ref move during endpoint verification is checked before any plan publishes', async t => {
+    const { repo, ui, initial, git } = await setup(t);
+    const held = holdScan(t, git);
+    const publications = t.mock.method(ui.provider, 'applyPreparedState');
+    const pick = ui.command('activateReview', initial.id);
+    await held.entered;
+    ui.notifyGit(); // The first notice itself does not move a ref.
+    const lookup = git.getCommitHash;
+    let moved = false;
+    t.mock.method(git, 'getCommitHash', async function (ref, ...args) {
+        const result = await lookup.call(this, ref, ...args);
+        if (!moved && ref === 'origin/main') {
+            moved = true;
+            repo.git('update-ref', 'refs/remotes/origin/main', repo.feature);
+            ui.notifyGit(); // The verifier has already read the old endpoint.
+        }
+        return result;
+    });
+    held.release();
+    assert.equal(await pick, 'applied');
+    assert.equal(moved, true);
+    assert.deepEqual(publications.mock.calls.map(call => call.arguments[0].plan.baseCommit), [repo.feature]);
+    assert.equal(held.scan.mock.callCount(), 2, 'only the actual move requires another scan');
+});
+
+test('a transient unreadable ref cannot authorize publication of an older plan', async t => {
+    const { repo, ui, initial, git } = await setup(t);
+    const held = holdScan(t, git);
+    const applied = ui.provider.getDiffPlan();
+    const publications = t.mock.method(ui.provider, 'applyPreparedState');
+    const pick = ui.command('activateReview', initial.id);
+    await held.entered;
+    repo.git('update-ref', 'refs/remotes/origin/main', repo.feature);
+    ui.notifyGit();
+    const lookup = git.getCommitHash;
+    let fail = true;
+    t.mock.method(git, 'getCommitHash', async function (ref, ...args) {
+        if (fail && ref === 'origin/main') {
+            fail = false;
+            throw new Error('temporary failure reading tip');
+        }
+        return lookup.call(this, ref, ...args);
+    });
+    held.release();
+    assert.equal(await pick, 'failed');
+    assert.equal(publications.mock.callCount(), 0);
+    assert.equal(ui.provider.getDiffPlan(), applied);
+});
+
+test('verification uses the saved commit for a confirmed missing endpoint', async t => {
+    const { repo, ui, initial, git } = await setup(t);
+    const held = holdScan(t, git);
+    const pick = ui.command('activateReview', initial.id);
+    await held.entered;
+    repo.git('update-ref', '-d', 'refs/remotes/origin/main');
+    ui.notifyGit();
+    held.release();
+    assert.equal(await pick, 'applied');
+    assert.equal(ui.provider.getDiffPlan().baseCommit, repo.main);
+    assert.equal(held.scan.mock.callCount(), 1);
+});
+
+test('a linked worktree that switched branches cannot publish the previous branch’s review', async t => {
+    const { repo, ui, registry, git } = await setup(t);
+    const linked = path.join(repo.root, '.git', 'linked');
+    repo.git('worktree', 'add', '-b', 'linked', linked, 'main');
+    const saved = await registry.createUncommittedReview('linked', false);
+    await ui.message({ type: 'selectWorktree', root: linked });
+    const prior = ui.provider.getDiffPlan();
+    const publications = t.mock.method(ui.provider, 'applyPreparedState');
+    const held = holdScan(t, git);
+    const pick = ui.command('activateReview', saved.id);
+    await held.entered;
+    repo.git('-C', linked, 'switch', '-c', 'next', 'feature');
+    ui.notifyGit(); // The repository notification is status-only in Local.
+    held.release();
+    assert.equal(await pick, 'failed');
+    assert.equal(publications.mock.callCount(), 0);
+    assert.equal(ui.provider.getDiffPlan(), prior);
+    assert.notEqual(repo.registry().activeReviewId, saved.id);
+});
+
+function failBranchLabel(t, git) {
+    const original = git.execGit;
+    t.mock.method(git, 'execGit', function (args, ...rest) {
+        if (args[0] === 'symbolic-ref' && args.at(-1) === 'HEAD') {
+            return Promise.reject(Object.assign(new Error('branch label unavailable'), { code: 128 }));
+        }
+        return original.call(this, args, ...rest);
+    });
+}
+
+test('an unavailable current-branch label does not block a branch Refresh', async t => {
+    const { repo, ui, git } = await setup(t);
+    const before = ui.provider.getDiffPlan();
+    const tip = repo.commit('tip.txt');
+    failBranchLabel(t, git);
+    assert.equal(await ui.command('refreshFiles'), 'applied');
+    assert.notEqual(ui.provider.getDiffPlan(), before);
+    assert.equal(ui.provider.getDiffPlan().targetCommit, tip);
+    assert.equal(ui.state.currentBranch, '');
+});
+
+test('the selector still publishes branch and worktree lists if the current label is unavailable', async t => {
+    const { repo, ui, git } = await setup(t);
+    await ui.message({ type: 'requestState' });
+    const priorWorktrees = ui.worktreeState;
+    repo.git('branch', 'new-option');
+    failBranchLabel(t, git);
+    await ui.message({ type: 'requestState' });
+    assert.ok(ui.branches.includes('new-option'));
+    assert.notEqual(ui.worktreeState, priorWorktrees);
+    assert.equal(ui.state.currentBranch, '');
+});

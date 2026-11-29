@@ -179,42 +179,53 @@ export class ReviewSession implements vscode.Disposable {
         try {
             const prepare = async () => {
                 const notice = this.refsNotice;
+                const current = this.gitService.getCurrentBranch();
                 const [prepared, currentBranch] = await Promise.all([
                     this.changedFilesProvider.prepareRefresh(review),
-                    this.gitService.getCurrentBranch(),
+                    review.mode === 'branch' ? current.catch(() => undefined) : current,
                 ]);
                 if (!work.current) return undefined;
                 const preparedComments = await this.reviewAnchorResolver.prepare(prepared.plan, prepared.files);
-                // Repository state also reports status-only events. Check the
-                // actual compared refs before invalidating an in-flight plan.
-                if (work.current && prepared.plan.kind === 'branch' && notice !== this.refsNotice
-                    && await this.branchRefsMoved(prepared.plan) && work.current) {
-                    this.transitionCoordinator.markGitChanged();
-                }
-                return { prepared, currentBranch, preparedComments };
+                return { prepared, currentBranch, preparedComments, notice };
             };
             let guarded;
-            do {
+            let verifiedNotice: number;
+            for (;;) {
                 if (!work.current) return 'superseded';
                 if (!this.reviewRegistry.getReviewById(review.id)) return 'failed';
                 const root = this.gitService.getSelectedWorktreeRoot();
+                const ownsRoot = () => work.current && this.gitService.getSelectedWorktreeRoot() === root;
                 guarded = await this.transitionCoordinator.prepareStable({
-                    isCurrent: () => work.current && this.gitService.getSelectedWorktreeRoot() === root,
+                    isCurrent: ownsRoot,
                     reviewId: review.id,
                     worktreeRoot: review.mode === 'uncommitted' ? root : undefined,
                     prepare,
                 });
-                if (guarded.status === 'retry') await work.delay(100);
-            } while (guarded.status === 'retry');
-            if (!work.current || guarded.status === 'superseded') return 'superseded';
-            if (!guarded.value || !this.reviewRegistry.getReviewById(review.id)
-                || !this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) return 'failed';
+                if (!ownsRoot() || guarded.status === 'superseded') return 'superseded';
+                if (guarded.status === 'retry') {
+                    await work.delay(100);
+                    continue;
+                }
+                if (!guarded.value) return 'failed';
+                verifiedNotice = guarded.value.notice;
+                let matches = true;
+                // A notice can arrive during verification itself. Recheck Git,
+                // not the file scan, until a check covers the latest notice.
+                while (verifiedNotice !== this.refsNotice && matches) {
+                    verifiedNotice = this.refsNotice;
+                    matches = await this.matchesCheckout(guarded.value.prepared.plan);
+                    if (!ownsRoot()) return 'superseded';
+                }
+                if (matches && this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) break;
+                await work.delay(100);
+            }
+            if (!this.reviewRegistry.getReviewById(review.id)) return 'failed';
             const { prepared, currentBranch, preparedComments } = guarded.value;
             if (options.ensureCommentsFile !== false) {
                 this.storageService.ensureCommentsFileForReview(review.id);
             }
             if (!work.current) return 'superseded';
-            if (!this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) return 'failed';
+            if (verifiedNotice !== this.refsNotice || !this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) return 'failed';
             if (options.persistSelection === false) {
                 // Not recording a selection means no registry write to fail
                 // on a deleted review; check that it still exists instead.
@@ -649,6 +660,17 @@ export class ReviewSession implements vscode.Disposable {
         if (!moved) return 'applied';
         this.transitionCoordinator.markGitChanged();
         return this.prepareAndApply(active, { showError: false, persistSelection: false }, work);
+    }
+
+    private async matchesCheckout(plan: DiffPlan): Promise<boolean> {
+        if (plan.kind === 'worktree') {
+            return this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
+        }
+        const [baseCommit, targetCommit] = await Promise.all([
+            this.gitService.verifyComparisonCommit(plan.baseBranch, plan.baseCommit, plan.worktreeRoot),
+            this.gitService.verifyComparisonCommit(plan.targetBranch, plan.targetCommit, plan.worktreeRoot),
+        ]);
+        return baseCommit === plan.baseCommit && targetCommit === plan.targetCommit;
     }
 
     private async branchRefsMoved(plan: BranchDiffPlan): Promise<boolean> {

@@ -634,8 +634,27 @@ export class GitService {
         return alternatives.length === 1 ? alternatives[0] : undefined;
     }
 
-    async getCommitHash(ref: string): Promise<string> {
-        return this.resolveCommit(ref);
+    async getCommitHash(ref: string, worktreeRoot?: string): Promise<string> {
+        return this.resolveCommit(ref, worktreeRoot);
+    }
+
+    /** Verify an endpoint before publishing; only a confirmed missing ref may fall back. */
+    async verifyComparisonCommit(ref: string, fallback: string, worktreeRoot: string): Promise<string> {
+        try {
+            return await this.getCommitHash(ref, worktreeRoot);
+        } catch (lookupError: unknown) {
+            try {
+                await this.execGit(['rev-parse', '--verify', '--quiet', '--end-of-options', ref], DEFAULT_GIT_TIMEOUT, worktreeRoot);
+            } catch (error: unknown) {
+                // A broken ref can also exit 1, but Git reports a diagnostic.
+                if (typeof error === 'object' && error !== null && 'code' in error && error.code === 1
+                    && 'stderr' in error && error.stderr === '') {
+                    return this.getCommitHash(fallback, worktreeRoot);
+                }
+                throw error;
+            }
+            throw lookupError;
+        }
     }
 
     async isCurrentBranch(branch: string): Promise<boolean> {
@@ -1022,7 +1041,7 @@ export class GitService {
                 env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
             }, (error, stdout, stderr) => {
                 if (error) {
-                    reject(Object.assign(new Error(stderr || error.message), { code: error.code }));
+                    reject(Object.assign(new Error(stderr || error.message), { code: error.code, stderr }));
                 } else {
                     resolve(stdout);
                 }

@@ -127,7 +127,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         const generation = ++this.stateGeneration;
         const [branches, currentBranch, worktrees] = await Promise.all([
             this.gitService.getBranches(true),
-            this.gitService.getCurrentBranch(),
+            this.gitService.getCurrentBranch().catch(() => undefined),
             this.gitService.listWorktrees(),
         ]);
         if (generation !== this.stateGeneration) {
