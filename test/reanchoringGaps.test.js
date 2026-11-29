@@ -1508,3 +1508,18 @@ test('the same changed files in another order, with distinct Unicode spellings, 
     assert.equal(state.applied.length, 1);
     session.dispose();
 });
+
+test('a window that only read a file still treats a merged foreign change as external', () => {
+    const directory = temporaryDirectory('offline-review-last-seen-');
+    const file = path.join(directory, 'comments.json');
+    fs.writeFileSync(file, 'initial');
+    const { OwnWriteTracker } = built('util/ownWrites');
+    const tracker = new OwnWriteTracker();
+    tracker.observe(file, fs.readFileSync(file)); // this window loaded it, never wrote it
+    fs.writeFileSync(file, 'initial+foreign'); // another window replies
+    tracker.observe(file, fs.readFileSync(file)); // this window's mutation reads the merge...
+    fs.writeFileSync(file, 'initial+foreign+local');
+    tracker.recordWrite(file, 'initial+foreign+local'); // ...and writes its own reply
+    assert.equal(tracker.isOwnWrite(file), false, 'the delayed event reloads the foreign reply');
+    assert.equal(tracker.isOwnWrite(file), true, 'the next event for our own bytes is ours');
+});

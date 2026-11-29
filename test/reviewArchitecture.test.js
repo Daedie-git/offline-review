@@ -2332,3 +2332,57 @@ test('a worktree plan with the same HEAD but different files is rebuilt on a HEA
     await session.handleHeadChanged();
     assert.deepEqual(calls, [['transition', 'u', { persistSelection: false }]]);
 });
+
+test('quiet review opens (such as startup) never ask the remote for its HEAD', async () => {
+    installVscodeMock('/tmp/offline-review-offline-base');
+    const { session } = bugFixSession();
+    const seen = [];
+    session.gitService.getBranches = async () => ['feature'];
+    session.gitService.getPrimaryBranch = async (_branches, _exclude, options) => { seen.push(options.offline); return undefined; };
+    session.gitService.getSoleLocalBranch = async () => undefined;
+    session.branchSelectorProvider.getSourceBranch = () => '';
+    session.reviewRegistry.getPreferredBaseBranch = () => undefined;
+    await session.resolveBaseBranch('feature', undefined, { offline: true });
+    await session.resolveBaseBranch('feature', undefined, {});
+    assert.deepEqual(seen, [true, false]);
+});
+
+test('a retrying switch whose target was deleted settles and reports failure', async () => {
+    installVscodeMock('/tmp/offline-review-retry-deleted');
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    const coordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
+    let exists = true;
+    const session = new ReviewSession({
+        gitService: {}, reviewRegistry: { getReviewById: () => (exists ? { id: 'b' } : undefined) },
+        storageService: {}, transitionCoordinator: coordinator,
+        reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
+        branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},
+        fileDecorationProvider: {}, gitFileContentProvider: {},
+    });
+    coordinator.prepareStable = async () => ({ status: 'retry', attempts: 3 });
+    const generation = coordinator.beginTransition();
+    assert.equal(await session.transitionToReview({ id: 'b', mode: 'branch' }, {}, generation), 'pending');
+    const final = session.awaitRetry(generation);
+    exists = false; // deleted through the Reviews view before the retry fires
+    assert.equal(await final, false);
+    assert.equal(session.isIdle(), true);
+    session.dispose();
+});
+
+test('a base change that fails on its delayed retry still rolls the selector back', async () => {
+    installVscodeMock('/tmp/offline-review-retry-rollback');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const { session } = bugFixSession({
+        registry: { active: saved },
+        changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', baseBranch: 'main' }) },
+    });
+    let shownBase;
+    session.branchSelectorProvider.getSourceBranch = () => 'next';
+    session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
+    session.getOrCreateBranchReview = async base => ({ ...saved, id: base, baseBranch: base });
+    session.transitionToReview = async () => 'pending';
+    session.awaitRetry = async () => false; // the retry failed
+    await session.handleBaseSelected();
+    assert.equal(shownBase, 'main');
+});

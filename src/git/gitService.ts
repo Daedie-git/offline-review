@@ -530,10 +530,10 @@ export class GitService {
     async getPrimaryBranch(
         branches?: string[],
         excludeBranch?: string,
-        options: { allowUnavailable?: boolean; localFallback?: boolean } = {}
+        options: { allowUnavailable?: boolean; localFallback?: boolean; offline?: boolean } = {}
     ): Promise<string | undefined> {
         const available = branches ?? await this.getBranches(true);
-        const { allowUnavailable = false, localFallback = true } = options;
+        const { allowUnavailable = false, localFallback = true, offline = false } = options;
         let remotes: string[] = [];
         try {
             remotes = splitLines(await this.execGit(['remote']));
@@ -585,7 +585,8 @@ export class GitService {
                 // The cached symbolic ref is optional.
             }
 
-            try {
+            // Asking the remote is a network call: only on an explicit request.
+            if (!offline) try {
                 const output = await this.execGit(
                     ['ls-remote', '--symref', primaryRemote, 'HEAD'],
                     3_000

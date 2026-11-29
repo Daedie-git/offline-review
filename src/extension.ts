@@ -213,9 +213,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
     context.subscriptions.push(
         session,
-        // Before restore, so a fetch during the restore is not missed; the
-        // check waits until the restore settles.
-        gitService.onDidChangeRepositoryState(() => session.handleRepositoryStateChanged())
+        // Before restore, so Git activity during the restore is not missed: a
+        // checkout re-opens the mode for the new branch (superseding the
+        // restore), and fetch / HEAD checks wait until the restore settles.
+        gitService.onDidChangeRepositoryState(() => session.handleRepositoryStateChanged()),
+        gitService.onDidChangeCheckout(change => session.handleCheckoutChanged(change)),
+        gitService.onDidChangeHead(() => {
+            void session.handleHeadChanged();
+        })
     );
     if (initialized) {
         await session.restore();
@@ -236,10 +241,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }),
         gitService.onDidChangeWorktreeSelection(() => {
             void session.handleWorktreeSelectionChanged();
-        }),
-        gitService.onDidChangeCheckout(change => session.handleCheckoutChanged(change)),
-        gitService.onDidChangeHead(() => {
-            void session.handleHeadChanged();
         }),
         gitService.onDidOpenRepositoryLate(() => {
             void session.restoreLate();

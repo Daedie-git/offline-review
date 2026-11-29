@@ -16,15 +16,19 @@ const ABSENT = 'absent';
  */
 export class OwnWriteTracker {
     private readonly expected = new Map<string, string>();
+    /** The state this process last read or wrote, even without owning it. */
+    private readonly lastSeen = new Map<string, string>();
     /** Paths where a read saw someone else's bytes since the last watcher check. */
     private readonly foreignSeen = new Set<string>();
 
     recordWrite(fsPath: string, contents: string | Buffer): void {
         this.expected.set(fsPath, hash(contents));
+        this.lastSeen.set(fsPath, hash(contents));
     }
 
     recordDeletion(fsPath: string): void {
         this.expected.set(fsPath, ABSENT);
+        this.lastSeen.set(fsPath, ABSENT);
     }
 
     /**
@@ -35,11 +39,14 @@ export class OwnWriteTracker {
      * local mutation that merged the foreign bytes, still triggers a reload.
      */
     observe(fsPath: string, contents: Buffer | undefined): void {
-        const expected = this.expected.get(fsPath);
-        if (expected !== undefined
-            && expected !== (contents === undefined ? ABSENT : hash(contents))) {
+        const state = contents === undefined ? ABSENT : hash(contents);
+        // Compare with what this process last wrote, or else last read: a
+        // window that never wrote still knows what it is showing.
+        const known = this.expected.get(fsPath) ?? this.lastSeen.get(fsPath);
+        if (known !== undefined && known !== state) {
             this.markForeign(fsPath);
         }
+        this.lastSeen.set(fsPath, state);
     }
 
     /** A read failed, so whatever is on disk cannot be vouched for. */
@@ -50,17 +57,30 @@ export class OwnWriteTracker {
     /** True while `fsPath` is exactly as this process last left it. */
     isOwnWrite(fsPath: string): boolean {
         if (this.foreignSeen.delete(fsPath)) {
+            this.noteHandled(fsPath);
             return false;
         }
         const expected = this.expected.get(fsPath);
         if (expected === undefined) {
+            this.noteHandled(fsPath);
             return false;
         }
         if (currentState(fsPath) === expected) {
             return true;
         }
         this.expected.delete(fsPath);
+        this.noteHandled(fsPath);
         return false;
+    }
+
+    /** An external change will be reloaded; its bytes are what we will show. */
+    private noteHandled(fsPath: string): void {
+        const state = currentState(fsPath);
+        if (state === undefined) {
+            this.lastSeen.delete(fsPath);
+        } else {
+            this.lastSeen.set(fsPath, state);
+        }
     }
 
     private markForeign(fsPath: string): void {

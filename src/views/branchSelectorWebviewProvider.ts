@@ -116,7 +116,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         this.branches = branches;
         this.worktrees = worktrees;
         this.currentBranch = currentBranch ?? '';
-        if (!this.baseBranch || !this.branches.includes(this.baseBranch)) {
+        const active = this.reviewRegistry.getActiveReview();
+        // A saved review may still compare against a deleted base (its
+        // fallback commit): keep describing it rather than relabel it.
+        const showsDeletedBase = active?.mode === 'branch' && active.baseBranch === this.baseBranch;
+        if (!this.baseBranch || (!this.branches.includes(this.baseBranch) && !showsDeletedBase)) {
             const base = await this.defaultBase(this.branches, this.currentBranch) ?? '';
             if (generation !== this.stateGeneration) {
                 return;

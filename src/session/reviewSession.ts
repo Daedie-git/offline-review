@@ -81,6 +81,9 @@ export class ReviewSession implements vscode.Disposable {
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private worktreeSelectionGeneration = 0;
     private settledGeneration = 0;
+    /** Callers waiting for the final result of a transition that is retrying. */
+    private retryWaiters: Array<(applied: boolean) => void> = [];
+    private retryGeneration: number | undefined;
     private comparisonReview: Review | undefined;
     /**
      * Reviews whose comments changed on disk and await a reload, each with
@@ -147,6 +150,7 @@ export class ReviewSession implements vscode.Disposable {
         if (this.transitionRetryTimer) {
             clearTimeout(this.transitionRetryTimer);
         }
+        this.resolveRetryWaiters(undefined, false);
     }
 
     /**
@@ -225,6 +229,26 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
+    /** The final result of a transition that returned 'pending'. */
+    private awaitRetry(generation: number): Promise<boolean> {
+        if (this.retryGeneration !== generation || !this.transitionRetryTimer) {
+            return Promise.resolve(false);
+        }
+        return new Promise(resolve => this.retryWaiters.push(resolve));
+    }
+
+    private resolveRetryWaiters(generation: number | undefined, applied: boolean): void {
+        if (generation !== undefined && generation !== this.retryGeneration) {
+            return;
+        }
+        const waiters = this.retryWaiters;
+        this.retryWaiters = [];
+        this.retryGeneration = undefined;
+        for (const resolve of waiters) {
+            resolve(applied);
+        }
+    }
+
     private isIdle(): boolean {
         return this.settledGeneration === this.transitionCoordinator.currentGeneration;
     }
@@ -264,12 +288,26 @@ export class ReviewSession implements vscode.Disposable {
                 if (this.transitionRetryTimer) {
                     clearTimeout(this.transitionRetryTimer);
                 }
+                this.resolveRetryWaiters(undefined, false); // an older retry lost
                 this.transitionRetryTimer = setTimeout(() => {
-                    if (this.transitionCoordinator.isCurrent(generation)
-                        && this.reviewRegistry.getReviewById(review.id)) {
-                        void this.transitionToReview(review, options, generation);
+                    this.transitionRetryTimer = undefined;
+                    if (!this.transitionCoordinator.isCurrent(generation)) {
+                        this.resolveRetryWaiters(generation, false);
+                        return;
                     }
+                    if (!this.reviewRegistry.getReviewById(review.id)) {
+                        // The target was deleted meanwhile: this request is over.
+                        this.settleTransition(generation);
+                        this.resolveRetryWaiters(generation, false);
+                        return;
+                    }
+                    void this.transitionToReview(review, options, generation).then(result => {
+                        if (result !== 'pending') {
+                            this.resolveRetryWaiters(generation, result);
+                        }
+                    });
                 }, 100);
+                this.retryGeneration = generation;
                 return 'pending';
             }
             if (!this.transitionCoordinator.isCurrent(generation)
@@ -516,7 +554,8 @@ export class ReviewSession implements vscode.Disposable {
 
     private async resolveBaseBranch(
         compareBranch: string,
-        generation?: number
+        generation?: number,
+        { offline = false }: { offline?: boolean } = {}
     ): Promise<string | undefined> {
         const branches = await this.gitService.getBranches(true);
         if (generation !== undefined && !this.transitionCoordinator.isCurrent(generation)) {
@@ -530,6 +569,7 @@ export class ReviewSession implements vscode.Disposable {
             base = await this.gitService.getPrimaryBranch(branches, undefined, {
                 allowUnavailable: false,
                 localFallback: false,
+                offline,
             });
         }
         if (!base) {
@@ -555,7 +595,10 @@ export class ReviewSession implements vscode.Disposable {
             options,
             'branch review',
             async (branch, generation) => {
-                const base = await this.resolveBaseBranch(branch, generation);
+                // Background (quiet) opens, such as startup, stay local-only.
+                const base = await this.resolveBaseBranch(branch, generation, {
+                    offline: options.quiet === true,
+                });
                 if (!this.transitionCoordinator.isCurrent(generation)) {
                     return undefined;
                 }
@@ -881,7 +924,11 @@ export class ReviewSession implements vscode.Disposable {
         let failure: unknown;
         try {
             const review = await this.getOrCreateBranchReview(base, active.targetBranch);
-            if (await this.transitionToReview(review, {}, generation) !== false) {
+            let result = await this.transitionToReview(review, {}, generation);
+            if (result === 'pending') {
+                result = await this.awaitRetry(generation);
+            }
+            if (result) {
                 return;
             }
         } catch (error: unknown) {
