@@ -117,9 +117,7 @@ for (const scenario of ['clear', 'explicit', 'retry']) {
 }
 
 for (const duringLookup of [false, true]) {
-    test(`Delete cancels an open ${duringLookup ? 'still looking up its branch' : 'already preparing its review'}`, {
-        todo: duringLookup && 'limitation: delete during branch lookup recreates the review',
-    }, async t => {
+    test(`Delete ${duringLookup ? 'in another window invalidates an open during branch lookup' : 'cancels an open already preparing its review'}`, async t => {
         const repo = repository(t);
         repo.trackMain();
         const ui = editor(t, repo);
@@ -138,8 +136,12 @@ for (const duringLookup of [false, true]) {
         });
         const opening = ui.command('reviewActiveBranch');
         await blocked.entered;
-        ui.vscode.window.showWarningMessage = async () => 'Delete';
-        await ui.command('deleteReview', saved?.id ?? repo.registry().reviews[0].id);
+        if (duringLookup) {
+            seedRegistry(t, repo).registry.deleteReview(saved.id);
+        } else {
+            ui.vscode.window.showWarningMessage = async () => 'Delete';
+            await ui.command('deleteReview', repo.registry().reviews[0].id);
+        }
         assert.deepEqual(repo.registry().reviews, []);
         if (!duringLookup) {
             for (const branch of ['main', 'feature']) {
@@ -148,8 +150,15 @@ for (const duringLookup of [false, true]) {
             }
         }
         blocked.release();
-        await opening;
+        assert.equal(await opening, 'superseded');
         assert.deepEqual(repo.registry().reviews, []);
         assert.equal(ui.provider.getDiffPlan(), undefined);
+        if (duringLookup) {
+            // A new request sees the identity as absent from the start and is allowed to open it.
+            assert.equal(await ui.command('reviewActiveBranch'), 'applied');
+            assert.notEqual(ui.provider.getDiffPlan().reviewId, saved.id);
+            // With no registry history, a pair created and deleted entirely between
+            // the two reads is indistinguishable from a pair that never existed.
+        }
     });
 }

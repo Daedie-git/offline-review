@@ -48,9 +48,7 @@ for (const outcome of ['success', 'failure', 'deleted']) {
 }
 
 for (const sameBase of [false, true]) {
-    test(`a failing base pick preserves ${sameBase ? 'another window’s choice of the same base' : 'a different base chosen by another window'}`, {
-        todo: sameBase && 'limitation: same-base cross-window preference rollback',
-    }, async t => {
+    test(`a failing base pick preserves ${sameBase ? 'another window’s choice of the same base' : 'a different base chosen by another window'}`, async t => {
         const repo = repository(t);
         repo.trackMain();
         repo.git('branch', 'other', 'main');
@@ -70,6 +68,7 @@ for (const sameBase of [false, true]) {
         });
         const pending = select(ui, observeBase(t), 'next');
         await blocked.entered;
+        const preparingBase = repo.registry().preferredBaseBranch;
         const other = seedRegistry(t, repo).registry;
         const winningBase = sameBase ? 'next' : 'origin/main';
         await other.createBranchReview(winningBase, 'other');
@@ -79,13 +78,12 @@ for (const sameBase of [false, true]) {
         assert.equal(ui.state.base, 'main');
         assert.equal(disk.reviews.find(review => review.id === disk.activeReviewId).targetBranch, 'other');
         assert.equal(disk.preferredBaseBranch, winningBase);
+        assert.equal(preparingBase, 'main', 'no preference is written during preparation');
     });
 }
 
 for (const targetDeleted of [false, true]) {
-    test(`a base pick keeps the saved target ${targetDeleted ? 'using its fallback SHA after deletion' : 'when another branch is checked out'}`, {
-        todo: targetDeleted && 'limitation: a base change cannot reuse a deleted target’s fallback SHA',
-    }, async t => {
+    test(`a base pick keeps the saved target ${targetDeleted ? 'using its fallback SHA after deletion' : 'when another branch is checked out'}`, async t => {
         const repo = repository(t);
         repo.trackMain();
         await seedRegistry(t, repo).review();
@@ -134,7 +132,7 @@ for (const latest of ['main', 'origin/main']) {
 }
 
 for (const switchModes of [false, true]) {
-    test(`an unrelated base rolls back${switchModes ? ' and does not reappear after switching modes' : ''}`, async t => {
+    test(`an unrelated base is not selected${switchModes ? ' and does not reappear after switching modes' : ''}`, async t => {
         const repo = repository(t);
         const ui = editor(t, repo);
         await seedRegistry(t, repo).review();

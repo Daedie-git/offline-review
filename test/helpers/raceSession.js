@@ -30,13 +30,13 @@ function raceSession(t, { reviews, initial, initialPlan, prepare, branch = 'link
             getReviewById: id => byId.get(id),
             listReviews: () => [...byId.values()],
             findReviewByBranch: name => reviews.find(review => review.branch === name),
-            setActiveReview(id) { active = byId.get(id); return Boolean(active); },
+            setActiveReview(id) {
+                active = byId.get(id);
+                if (active?.mode === 'branch') preference = active.baseBranch;
+                return Boolean(active);
+            },
             deactivateReview() { active = undefined; closes++; },
             deactivateLocally: noop,
-            setPreferredBaseBranch(value) { preference = value; },
-            restorePreferredBaseBranch(expected, previous) {
-                if (preference === expected) preference = previous;
-            },
             updateBranchReviewFallbackCommits: noop,
             reloadFromDisk: noop,
         },
@@ -54,7 +54,6 @@ function raceSession(t, { reviews, initial, initialPlan, prepare, branch = 'link
         branchSelectorProvider: {
             ...view,
             getSourceBranch: () => base,
-            setSourceBranch(value) { base = value; },
             setReviewState({ review }) { if (review?.mode === 'branch') base = review.baseBranch; },
         },
         reviewsProvider: view, reviewCommentsProvider: view, fileDecorationProvider: view,
@@ -68,7 +67,7 @@ function raceSession(t, { reviews, initial, initialPlan, prepare, branch = 'link
         get preference() { return preference; },
         get closes() { return closes; },
         delete: id => byId.delete(id),
-        select(value) { base = preference = value; return session.handleBaseSelected(); },
+        select(value) { return session.handleBaseSelected(value); },
     };
 }
 

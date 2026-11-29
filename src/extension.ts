@@ -90,23 +90,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     );
     registerVirtualDocLanguageFeatures(context, gitService);
 
-    const branchSelectorProvider = new BranchSelectorWebviewProvider(
-        context.extensionUri,
-        gitService,
-        reviewRegistry
-    );
     const changedFilesProvider = new ChangedFilesProvider(
         gitService,
         storageService,
         reviewRegistry,
         reviewAnchorResolver
     );
+    const branchSelectorProvider = new BranchSelectorWebviewProvider(
+        context.extensionUri,
+        gitService,
+        reviewRegistry,
+        () => changedFilesProvider.getDiffPlan()
+    );
     const reviewsProvider = new ReviewsProvider(reviewRegistry);
     const reviewCommentsProvider = new ReviewCommentsProvider(storageService);
     const commentController = new ReviewCommentController(
         storageService,
         reviewAnchorResolver,
-        authorIdentity
+        authorIdentity,
+        () => changedFilesProvider.getDiffPlan()?.reviewId
     );
     const fileDecorationProvider = new ReviewFileDecorationProvider(
         storageService,
@@ -165,7 +167,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         changedFilesTreeView.onDidChangeCheckboxState(event => {
             for (const [item, state] of event.items) {
-                if (item instanceof FileChangeItem) {
+                if (item instanceof FileChangeItem && item.diffPlan.reviewId === changedFilesProvider.getDiffPlan()?.reviewId) {
                     changedFilesProvider.setFileReviewed(
                         item.fileChange.filePath,
                         state === vscode.TreeItemCheckboxState.Checked
@@ -245,8 +247,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         gitService.onDidOpenRepositoryLate(() => {
             void session.restoreLate();
         }),
-        branchSelectorProvider.onDidSelectBranches(() => {
-            void session.handleBaseSelected();
+        branchSelectorProvider.onDidSelectBranches(({ base }) => {
+            void session.handleBaseSelected(base);
         }),
         changedFilesProvider.onDidChangeTreeData(() => {
             changedFilesTreeView.message = changedFilesMessage();

@@ -1802,7 +1802,8 @@ function bugFixSession(overrides = {}) {
         deactivateReview() { calls.push('deactivate'); this.active = undefined; },
         deactivateLocally() { calls.push('deactivateLocally'); this.active = undefined; },
         setPreferredBaseBranch(branch) { calls.push(['preferredBase', branch]); },
-        restorePreferredBaseBranch(expected, replacement) { calls.push(['restoreBase', expected, replacement]); },
+        listReviews() { return this.active ? [this.active] : []; },
+        reloadFromDisk() {},
         ...overrides.registry,
     };
     const session = new ReviewSession({
@@ -1860,10 +1861,10 @@ test('a failed restore keeps the saved review so Refresh can retry it', async ()
 test('selecting a base in branch mode applies it to the Changed Files view', () => {
     installVscodeMock('/tmp/offline-review-base-select');
     const branch = bugFixSession({ registry: { mode: 'branch' } });
-    branch.session.handleBaseSelected();
+    branch.session.handleBaseSelected('main');
     assert.deepEqual(branch.calls, [['branch', {}]]);
     const uncommitted = bugFixSession({ registry: { mode: 'uncommitted' } });
-    uncommitted.session.handleBaseSelected();
+    uncommitted.session.handleBaseSelected('main');
     assert.deepEqual(uncommitted.calls, [], 'the base does not apply to uncommitted reviews');
 });
 
@@ -1958,7 +1959,7 @@ test('changing the base keeps the saved branch review\'s target', async () => {
         calls.push(['create', base, target]);
         return created;
     };
-    await session.handleBaseSelected();
+    await session.handleBaseSelected('origin/main');
     assert.deepEqual(calls, [['create', 'origin/main', 'feature'], ['transition', 'created', {}]]);
 });
 
@@ -2039,8 +2040,7 @@ test('reselecting the shown base cancels a base change that is still pending', a
     const { session, calls } = bugFixSession({ registry: { active: saved } });
     session.getOrCreateBranchReview = async base => ({ ...saved, id: base, baseBranch: base });
     const older = parkRequest(session);
-    session.branchSelectorProvider.getSourceBranch = () => 'main';
-    await session.handleBaseSelected();
+    await session.handleBaseSelected('main');
     assert.equal(await older.result, 'superseded');
     older.finish();
     assert.deepEqual(calls, [['transition', 'main', {}]]);
@@ -2053,12 +2053,10 @@ test('a base change that cannot be applied puts the selector back on the shown b
         registry: { active: saved },
         changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', baseBranch: 'main' }) },
     });
-    let shownBase;
-    session.branchSelectorProvider.getSourceBranch = () => 'origin/main';
-    session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
+    session.branchSelectorProvider.setSourceBranch = () => assert.fail('the committed selector should not be changed');
     session.getOrCreateBranchReview = async () => { throw new Error('fatal: Needed a single revision'); };
-    await session.handleBaseSelected();
-    assert.equal(shownBase, 'main');
+    assert.equal(await session.handleBaseSelected('origin/main'), 'failed');
+    assert.equal(session.changedFilesProvider.getDiffPlan().baseBranch, 'main');
 });
 
 test('a late repository open does not replace a comparison the user already has', async () => {
@@ -2125,7 +2123,7 @@ test('a superseded base selection that fails leaves the newer selection alone', 
     session.getOrCreateBranchReview = () => new Promise((_resolve, reject) => {
         failLookup = () => reject(new Error('temp-base disappeared'));
     });
-    const older = session.handleBaseSelected();
+    const older = session.handleBaseSelected('temp-base');
     await new Promise(resolve => setImmediate(resolve));
     const newer = parkRequest(session); // the user picked origin/main meanwhile
     shownBase = 'origin/main';
@@ -2144,12 +2142,10 @@ test('a base whose comparison cannot be prepared puts the selector back on the s
         transitionResult: 'failed',
         changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', baseBranch: 'main' }) },
     });
-    let shownBase;
-    session.branchSelectorProvider.getSourceBranch = () => 'disjoint';
-    session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
+    session.branchSelectorProvider.setSourceBranch = () => assert.fail('the committed selector should not be changed');
     session.getOrCreateBranchReview = async base => ({ ...saved, id: base, baseBranch: base });
-    await session.handleBaseSelected();
-    assert.equal(shownBase, 'main');
+    assert.equal(await session.handleBaseSelected('disjoint'), 'failed');
+    assert.equal(session.changedFilesProvider.getDiffPlan().baseBranch, 'main');
 });
 
 test('a late repository open during a dialog restores once the dialog is cancelled', async () => {
@@ -2162,22 +2158,6 @@ test('a late repository open during a dialog restores once the dialog is cancell
     await restoring;
     assert.deepEqual(calls, [['branch', { quiet: true }]]);
     session.dispose();
-});
-
-test('rolling back a failed base restores the preference only if it is still that base', async () => {
-    const workspace = temporaryDirectory('offline-review-preference-owner-');
-    installVscodeMock(workspace);
-    const { ReviewRegistry } = built('services/reviewRegistry');
-    const gitStub = { async getCommitHash() { return 'a'.repeat(40); } };
-    const windowA = new ReviewRegistry(gitStub, workspace);
-    windowA.setPreferredBaseBranch('temp-base');
-    const windowB = new ReviewRegistry(gitStub, workspace);
-    windowB.setPreferredBaseBranch('origin/main'); // B's newer, successful choice
-    windowA.restorePreferredBaseBranch('temp-base', 'main');
-    assert.equal(new ReviewRegistry(gitStub, workspace).getPreferredBaseBranch(), 'origin/main');
-    windowA.setPreferredBaseBranch('temp-base');
-    windowA.restorePreferredBaseBranch('temp-base', 'main');
-    assert.equal(new ReviewRegistry(gitStub, workspace).getPreferredBaseBranch(), 'main');
 });
 
 test('a HEAD refresh that a review switch overtook is discarded', async () => {
@@ -2227,7 +2207,7 @@ test('a mode switch whose first Git lookup fails does not leave the session busy
             getCurrentBranch: async () => { throw new Error('repository unavailable'); },
             getSelectedWorktreeRoot: () => '/r',
         },
-        reviewRegistry: { getActiveReview: () => undefined },
+        reviewRegistry: { getActiveReview: () => undefined, listReviews: () => [], reloadFromDisk() {} },
         storageService: {},
         transitionCoordinator: new ReviewTransitionCoordinator({ getReviewRevision: () => 0 }),
         reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
@@ -2296,7 +2276,7 @@ test('a superseded lookup failure leaves the newer review alone', async () => {
                 failLookup = () => reject(new Error('Git temporarily unavailable'));
             }),
         },
-        reviewRegistry: { getActiveReview: () => undefined },
+        reviewRegistry: { getActiveReview: () => undefined, listReviews: () => [], reloadFromDisk() {} },
         storageService: {}, transitionCoordinator: coordinator,
         reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
         branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},

@@ -119,6 +119,20 @@ export class ReviewRegistry {
         return review;
     }
 
+    /** Register an inactive comparison using commits already resolved by the caller. */
+    createBranchReviewFromCommits(baseBranch: string, targetBranch: string, sourceCommit: string, targetCommit: string): BranchReview {
+        return this.mutateRegistry(() => {
+            const existing = this.findReviewByIdentity(baseBranch, targetBranch, 'branch');
+            if (existing?.mode === 'branch') return existing;
+            const review: BranchReview = {
+                id: crypto.randomUUID(), mode: 'branch', baseBranch, targetBranch,
+                sourceCommit, targetCommit, createdAt: new Date().toISOString(),
+            };
+            this.registry.reviews.push(review);
+            return review;
+        });
+    }
+
     async createUncommittedReview(
         branch: string,
         activate: boolean = true,
@@ -280,19 +294,6 @@ export class ReviewRegistry {
             return;
         }
         this.mutateRegistry(() => { this.registry.preferredBaseBranch = branch; });
-    }
-
-    /**
-     * Put the preferred base back to `replacement`, but only if it still is
-     * `expected` (checked under the registry lock): another window may have
-     * chosen a newer base meanwhile.
-     */
-    restorePreferredBaseBranch(expected: string, replacement: string): void {
-        this.mutateRegistry(() => {
-            if (this.registry.preferredBaseBranch === expected) {
-                this.registry.preferredBaseBranch = replacement;
-            }
-        });
     }
 
     getActiveMode(): ReviewMode {

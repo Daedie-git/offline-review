@@ -87,7 +87,7 @@ export function registerReviewCommands({
                 return session.confirmChange(
                     `Delete review "${formatReviewLabel(review)}"? This also deletes its comments.`, 'Delete', async work => {
                         reviewRegistry.reloadFromDisk();
-                        if (!reviewRegistry.getReviewById(review.id)) return 'failed';
+                        if (!session.canMutateReview(review.id) || !reviewRegistry.getReviewById(review.id)) return 'failed';
                         work.targetReviewId = review.id;
                         const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
                         // Delete first: a confirmed deletion always happens. The
@@ -114,7 +114,7 @@ export function registerReviewCommands({
             }
             return session.confirmChange(`Clear active review "${formatReviewLabel(active)}" and its comments?`, 'Clear', async work => {
                 reviewRegistry.reloadFromDisk();
-                if (reviewRegistry.getActiveReview()?.id !== active.id) {
+                if (!session.canMutateReview(active.id) || reviewRegistry.getActiveReview()?.id !== active.id) {
                     vscode.window.showInformationMessage('The active review changed; nothing was cleared.');
                     return 'failed';
                 }
@@ -134,6 +134,7 @@ export function registerReviewCommands({
             }
             return session.confirmChange(
                 `Clear all ${count} offline review${count === 1 ? '' : 's'} and their comments?`, 'Clear all', async work => {
+                    if ([...targets].some(id => !session.canMutateReview(id))) return 'failed';
                     if (!mutate(() => reviewRegistry.clearAllReviews(targets))) return 'failed';
                     const result = await session.clearReviewUi(work, true);
                     if (work.current) vscode.window.showInformationMessage('Confirmed reviews and their comments cleared.');
@@ -308,6 +309,7 @@ export function registerReviewCommands({
                     return;
                 }
                 return session.confirmChange(`Delete all comments for "${formatReviewLabel(review)}"?`, 'Delete', async work => {
+                    if (!session.canMutateReview(reviewId)) return 'failed';
                     work.targetReviewId = reviewId;
                     if (!mutate(() => { storageService.deleteCommentsForReview(reviewId); }, 'Could not delete comments')) {
                         return 'failed';

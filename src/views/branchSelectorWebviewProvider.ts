@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { GitService } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
-import { GitWorktreeInfo, Review, ReviewMode } from '../types';
+import { DiffPlan, GitWorktreeInfo, Review, ReviewMode } from '../types';
 import { errorMessage } from '../util/guards';
 import { getNonce } from './webviewNonce';
 
@@ -43,7 +43,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     constructor(
         private readonly extensionUri: vscode.Uri,
         private readonly gitService: GitService,
-        private readonly reviewRegistry: ReviewRegistry
+        private readonly reviewRegistry: ReviewRegistry,
+        private readonly displayedPlan?: () => DiffPlan | undefined
     ) {
         this.baseBranch = reviewRegistry.getPreferredBaseBranch() ?? '';
         this.mode = reviewRegistry.getActiveMode();
@@ -80,10 +81,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                 case 'selectBase':
                     if (typeof message.branch === 'string' && message.branch) {
                         this.stateGeneration++;
-                        this.baseBranch = message.branch;
-                        this.reviewRegistry.setPreferredBaseBranch(message.branch);
                         this._onDidSelectBranches.fire({
-                            base: this.baseBranch,
+                            base: message.branch,
                             compare: this.compareBranch,
                         });
                         this.updateWebview();
@@ -140,10 +139,19 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         this.worktrees = worktrees;
         const labelUnavailable = currentBranch === LABEL_UNAVAILABLE;
         this.currentBranch = typeof currentBranch === 'string' ? currentBranch : '';
-        const active = this.reviewRegistry.getActiveReview();
-        // A saved review may still compare against a deleted base (its
-        // fallback commit): keep describing it rather than relabel it.
-        const showsDeletedBase = active?.mode === 'branch' && active.baseBranch === this.baseBranch;
+        const shown = this.displayedPlan?.();
+        if (shown?.kind === 'branch') {
+            this.mode = 'branch';
+            this.baseBranch = shown.baseBranch;
+            this.compareBranch = shown.targetBranch;
+        } else if (shown) {
+            this.mode = 'uncommitted';
+            this.compareBranch = shown.branch;
+        }
+        const active = this.displayedPlan ? undefined : this.reviewRegistry.getActiveReview();
+        // Use the displayed plan, not a possibly unpublished registry choice.
+        const showsDeletedBase = shown?.kind === 'branch'
+            || (active?.mode === 'branch' && active.baseBranch === this.baseBranch);
         // Inferring a default base needs the current branch (to exclude it);
         // without it, show the lists but infer and persist nothing.
         if (!labelUnavailable
@@ -253,12 +261,6 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     getTargetBranch(): string { return this.compareBranch; }
     getMode(): ReviewMode { return this.mode; }
 
-    setSourceBranch(branch: string): void {
-        this.stateGeneration++;
-        this.baseBranch = branch;
-        this.updateWebview();
-    }
-
     setTargetBranch(branch: string): void {
         this.stateGeneration++;
         this.compareBranch = branch;
@@ -292,7 +294,6 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     }
 
     refresh(): void {
-        this.applyReview(this.reviewRegistry.getActiveReview());
         // Best-effort: a selector that cannot list branches right now (Git
         // unavailable) keeps its last state; the next refresh retries.
         this.pushFullState().catch(() => undefined);

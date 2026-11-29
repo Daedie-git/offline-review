@@ -65,8 +65,7 @@
     }
 
     function select(branch) {
-        currentValue = branch;
-        baseInput.value = branch;
+        baseInput.value = currentValue;
         hide();
         baseInput.blur();
         vscode.postMessage({ type: 'selectBase', branch });
