@@ -733,8 +733,15 @@ export class ReviewSession implements vscode.Disposable {
         try {
             if (this.ownsComparison(work, active, plan) && plan.kind === 'worktree'
                 && notice !== this.refsNotice && !this.gitService.isLocalWorktreeSelected()) {
-                const verifyingNotice = this.refsNotice;
-                if (!await this.matchesCheckout(plan) || verifyingNotice !== this.refsNotice) return 'checkout-changed';
+                // A status-only notice is not evidence of a move. Recheck at most
+                // once more if one arrives during the first lookup.
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const verifyingNotice = this.refsNotice;
+                    const checkout = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
+                    if (checkout === 'moved') return 'checkout-changed';
+                    if (checkout === 'unknown') return false;
+                    if (!work.current || verifyingNotice === this.refsNotice) break;
+                }
             }
             if (!this.ownsComparison(work, active, plan) || !this.transitionCoordinator.inputsAreCurrent(inputs)) {
                 return false;

@@ -326,12 +326,19 @@ test('a reply keeps an unfinished edit in another thread', async t => {
     assert.equal(visible(editing.id).comments[0].body.value, 'foreign edit');
 });
 
-async function openWorktreeComment(t) {
+async function openWorktreeComment(t, { linked = false } = {}) {
     const repo = repository(t);
     const ui = editor(t, repo);
     const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
-    repo.write('draft.txt', 'number one\n');
+    const root = linked ? path.join(repo.root, '.git', 'linked') : repo.root;
+    if (linked) repo.git('worktree', 'add', '-b', 'linked', root, 'feature');
+    fs.writeFileSync(path.join(root, 'draft.txt'), 'number one\n');
     await ui.activate();
+    if (linked) {
+        const selection = observe(t, 'session/reviewSession', 'ReviewSession', 'handleWorktreeSelectionChanged')();
+        await ui.message({ type: 'selectWorktree', root });
+        await (await selection).result;
+    }
     await ui.command('reviewUncommitted');
     const { registry } = seedRegistry(t, repo);
     const { StorageService } = built('storage/storageService');
@@ -341,7 +348,7 @@ async function openWorktreeComment(t) {
     const uri = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').rightUri;
     const document = await ui.openVirtualDocument(uri);
     const session = (await restoring).receiver;
-    return { repo, ui, document, saved, session, resolver: session.reviewAnchorResolver };
+    return { repo, ui, root, document, saved, session, resolver: session.reviewAnchorResolver };
 }
 
 test('a reply still uses the editor after a language change reopens the same document', async t => {
@@ -993,6 +1000,92 @@ test('projection verification backs off when its comment revision changes', asyn
         delay.release();
     }
     assert.equal(await checking, 'applied');
+});
+
+test('linked placement publishes despite status notices during checkout revalidation', async t => {
+    const { root, ui, resolver } = await openWorktreeComment(t, { linked: true });
+    await ui.command('refreshFiles'); // Verify the closed URI of the new plan.
+    fs.writeFileSync(path.join(root, 'draft.txt'), 'inserted\nnumber one\n');
+    let readCompleted = false;
+    mockAnchorReads(t, async read => {
+        const bytes = await read();
+        readCompleted = true;
+        ui.notifyGit();
+        return bytes;
+    });
+    const git = built('git/gitService').GitService.prototype;
+    let revalidations = 0;
+    for (const method of ['checkoutState', 'isCheckoutAt']) {
+        const check = git[method];
+        t.mock.method(git, method, async function (...args) {
+            const result = await check.apply(this, args);
+            if (readCompleted && (result === true || result === 'match')) {
+                revalidations++;
+                ui.notifyGit();
+            }
+            return result;
+        });
+    }
+    const checking = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview')();
+    ui.notifyGit();
+    assert.equal(await (await checking).result, 'applied');
+    assert.ok(revalidations >= 1 && revalidations <= 2);
+    assert.equal(resolver.getAppliedState().projections[0].effectiveStartLine, 1);
+});
+
+test('a comment arriving after preparation is placed by the queued notice', async t => {
+    const { repo, ui, saved, resolver } = await openWorktreeComment(t);
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    const plan = ui.provider.getDiffPlan();
+    const prepared = gate();
+    const prepare = resolver.prepare;
+    let paused = false;
+    t.mock.method(resolver, 'prepare', async function (...args) {
+        const state = await prepare.apply(this, args);
+        if (!paused) { paused = true; await prepared.wait(); }
+        return state;
+    });
+    storage.addReplyToThread(plan.reviewId, saved.id, 'foreign reply', 'Reviewer');
+    const reloading = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
+    const refreshing = ui.command('refreshFiles');
+    await prepared.entered;
+    const added = worktreeThread(storage, plan, 'draft.txt');
+    prepared.release();
+    assert.equal(await refreshing, 'applied');
+    const projection = () => resolver.getAppliedState().projections.find(item => item.thread.id === added.id);
+    assert.equal(projection().anchorStatus, 'unavailable');
+    await (await reloading).result;
+    assert.equal(projection().effectiveStartLine, 0);
+});
+
+test('a growing annotated log stays available and hashes the appended bytes', async t => {
+    const { repo, ui, session, resolver } = await openWorktreeComment(t);
+    await ui.command('refreshFiles'); // Verify the closed URI of the new plan.
+    const file = path.join(repo.root, 'draft.txt');
+    const open = fs.promises.open;
+    let appends = 0;
+    t.mock.method(fs.promises, 'open', async (name, ...args) => {
+        const handle = await open(name, ...args);
+        if (name === file && args[0] === 'r') {
+            const stat = handle.stat.bind(handle);
+            t.mock.method(handle, 'stat', async (...options) => {
+                const initial = await stat(...options);
+                fs.appendFileSync(file, `${'x'.repeat(6500)}\n`);
+                appends++;
+                return initial;
+            });
+        }
+        return handle;
+    });
+    for (let check = 1; check <= 2; check++) {
+        assert.equal(await session.handleHeadChanged(), 'applied');
+        assert.equal(appends, check);
+        const [projection] = resolver.getAppliedState().projections;
+        assert.equal(projection.effectiveStartLine, 0);
+        assert.equal(projection.contentHash, require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
+    }
 });
 
 test('a failed Clear unlocks watcher reload after the registry recovers', async t => {

@@ -50,6 +50,7 @@ export class ReviewAnchorResolver {
         release: () => void;
     }>();
     private readonly worktreeAnchors = new WeakMap<ReviewThreadProjection, ProjectedWorktreeAnchor>();
+    private readonly unpreparedPlacements = new WeakSet<ReviewThreadProjection>();
     private documentRevision = 0;
     private readonly documentRevisions = new Map<string, TrackedDocument>();
     private activeDocumentUris = new Set<string>();
@@ -159,17 +160,22 @@ export class ReviewAnchorResolver {
         const prepared = new Map(state.projections.map(projection => [projection.thread.id, projection]));
         const applied = new Map(current?.projections.map(projection => [projection.thread.id, projection]));
         const threads = this.storageService.loadCommentsForReview(state.plan.reviewId)?.threads ?? [];
+        const changedPaths = state.plan.kind === 'worktree' && new Set(this.appliedFiles.map(file => file.filePath));
         return this.publish(freezeState(state.plan, threads.map(thread => {
             const placement = [prepared.get(thread.id), applied.get(thread.id)].find(candidate =>
                 candidate && sameAuthoredAnchor(candidate.thread, thread));
-            return placement ? this.withThread(placement, thread) : {
+            if (placement) return this.withThread(placement, thread);
+            const unavailable: ReviewThreadProjection = {
                 reviewId: state.plan.reviewId, thread, side: threadSide(thread), matches: [], anchorStatus: 'unavailable',
             };
+            if (changedPaths && changedPaths.has(thread.filePath)) this.unpreparedPlacements.add(unavailable);
+            return unavailable;
         })));
     }
 
     hasPendingVerification(plan: DiffPlan): boolean {
-        return this.getAppliedState(plan)?.projections.some(projection => this.worktreeAnchors.get(projection)?.retry) ?? false;
+        return this.getAppliedState(plan)?.projections.some(projection =>
+            this.unpreparedPlacements.has(projection) || this.worktreeAnchors.get(projection)?.retry) ?? false;
     }
 
     getAppliedState(plan?: DiffPlan): PreparedReviewCommentState | undefined {
@@ -311,6 +317,7 @@ export class ReviewAnchorResolver {
 
     private withThread(projection: ReviewThreadProjection, thread: ReviewThread): ReviewThreadProjection {
         const copy = { ...projection, thread };
+        if (this.unpreparedPlacements.has(projection)) this.unpreparedPlacements.add(copy);
         const source = this.worktreeAnchors.get(projection);
         if (source) this.worktreeAnchors.set(copy, {
             ...source, anchor: { ...source.anchor, base: { ...source.anchor.base, thread } },

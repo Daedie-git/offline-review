@@ -1194,16 +1194,22 @@ async function readBoundedAnchorFile(file: string, signal?: AbortSignal): Promis
     try {
         const { size } = await handle.stat();
         if (size > MAX_WORKTREE_ANCHOR_BYTES) return undefined;
-        // The extra byte detects growth without reading beyond the original size.
-        const bytes = Buffer.allocUnsafe(size + 1);
+        // Leave room for one extra byte to distinguish the size cap from EOF.
+        const limit = MAX_WORKTREE_ANCHOR_BYTES + 1;
+        let bytes = Buffer.allocUnsafe(size + 1);
         let offset = 0;
-        while (offset < bytes.length) {
+        for (;;) {
             signal?.throwIfAborted();
             const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
             if (!bytesRead) return bytes.subarray(0, offset);
             offset += bytesRead;
+            if (offset === limit) return undefined;
+            if (offset === bytes.length) {
+                const larger = Buffer.allocUnsafe(Math.min(limit, Math.max(bytes.length * 2, 4096)));
+                bytes.copy(larger);
+                bytes = larger;
+            }
         }
-        return undefined;
     } finally {
         await handle.close();
     }
