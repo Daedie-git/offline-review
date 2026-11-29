@@ -1086,33 +1086,72 @@ test('the registry stays 0600 and comment rewrites skip a needless chmod', async
     }
 });
 
-test('a debounced review reload yields to a transition that began after the event', async () => {
-    const { workspace, review, storage } = await reviewFixture('branch');
-    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
-    storage.addThread(review.id, target, 'file.ts', 0, 0, 'A', 'tester', 'line');
-    const commentsPath = path.join(
-        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
-    );
-    const { ReviewCommentsWatcherCoordinator } = built('services/reviewCommentsWatcherCoordinator');
-    let generation = 0;
-    const refreshed = [];
-    const watcher = new ReviewCommentsWatcherCoordinator(storage, id => refreshed.push(id), {
-        debounceMs: 2,
-        currentGeneration: () => generation,
+function staleReloadSession(activeReview) {
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    const state = { active: activeReview, reloads: [], listRefreshes: 0 };
+    const transitionCoordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
+    const session = new ReviewSession({
+        gitService: {},
+        localPrManager: { getActiveReview: () => state.active },
+        storageService: {},
+        transitionCoordinator,
+        reviewAnchorResolver: {},
+        changedFilesProvider: {},
+        commentController: {},
+        branchSelectorProvider: {},
+        localPrsProvider: {},
+        localCommentsProvider: { refresh: () => { state.listRefreshes++; } },
+        fileDecorationProvider: {},
+        gitFileContentProvider: {},
     });
-    const settle = () => new Promise(resolve => setTimeout(resolve, 12));
+    // Stand-in for the full transition: record which review was reloaded.
+    session.runTransitionToReview = async (review, _options, generation) => {
+        state.reloads.push(review.id);
+        return transitionCoordinator.isCurrent(generation ?? transitionCoordinator.currentGeneration);
+    };
+    return { session, state, transitionCoordinator };
+}
 
-    fs.writeFileSync(commentsPath, '{"external": 1}');
-    watcher.notify(review.id, commentsPath);
-    generation++; // e.g. the user switches to another review while the timer runs
-    await settle();
-    assert.deepEqual(refreshed, [], 'the newer transition is not superseded');
+test('a stale review reload survives an unrelated command that bumps the generation', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const reviewA = { id: 'review-a', mode: 'branch' };
+    const { session, state, transitionCoordinator } = staleReloadSession(reviewA);
+    // e.g. deleting another review's comments reserves a generation but reloads nothing
+    transitionCoordinator.beginTransition();
+    session.markCommentsStale(reviewA.id);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(state.reloads, [reviewA.id]);
+});
 
-    fs.writeFileSync(commentsPath, '{"external": 2}');
-    watcher.notify(review.id, commentsPath);
-    await settle();
-    assert.deepEqual(refreshed, [review.id], 'without a newer transition the reload runs');
-    watcher.dispose();
+test('a stale review reload waits for a pending switch and is dropped once another review is active', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const reviewA = { id: 'review-a', mode: 'branch' };
+    const reviewB = { id: 'review-b', mode: 'branch' };
+    const { session, state } = staleReloadSession(reviewA);
+    let finishSwitch;
+    session.runActivateReviewFromUi = () => new Promise(resolve => {
+        finishSwitch = () => { state.active = reviewB; resolve(); };
+    });
+    const switching = session.activateReviewFromUi(reviewB);
+    session.markCommentsStale(reviewA.id);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(state.reloads, [], 'no reload of A while the switch to B is pending');
+    finishSwitch();
+    await switching;
+    assert.deepEqual(state.reloads, [], 'A is no longer active, so opening it later reads it afresh');
+    assert.ok(state.listRefreshes > 0, 'the comment list still refreshes');
+
+    // If the switch fails and A stays active, A is reloaded once it settles.
+    const failed = staleReloadSession(reviewA);
+    let failSwitch;
+    failed.session.runActivateReviewFromUi = () => new Promise(resolve => { failSwitch = resolve; });
+    const attempt = failed.session.activateReviewFromUi(reviewB);
+    failed.session.markCommentsStale(reviewA.id);
+    failSwitch();
+    await attempt;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(failed.state.reloads, [reviewA.id]);
 });
 
 test('an unreadable review comments read gives up ownership of the file', async () => {
@@ -1137,4 +1176,19 @@ test('an unreadable review comments read gives up ownership of the file', async 
         fs.readFileSync = originalRead;
     }
     assert.equal(storage.isOwnWrite(commentsPath), false, 'the next event reloads the readable file');
+});
+
+test('a stale review reload that fails is not retried in a loop', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const reviewA = { id: 'review-a', mode: 'branch' };
+    const { session, state } = staleReloadSession(reviewA);
+    session.runTransitionToReview = async review => {
+        state.reloads.push(review.id);
+        return false; // failed, but still the current generation
+    };
+    session.markCommentsStale(reviewA.id);
+    for (let tick = 0; tick < 20; tick++) {
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.deepEqual(state.reloads, [reviewA.id]);
 });

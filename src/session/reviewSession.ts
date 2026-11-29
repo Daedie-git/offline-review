@@ -67,6 +67,10 @@ export class ReviewSession implements vscode.Disposable {
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private worktreeSelectionGeneration = 0;
     private comparisonReview: LocalPr | undefined;
+    /** Reviews whose comments changed on disk and await a reload. */
+    private readonly staleReviews = new Set<string>();
+    /** Review operations in flight; background reloads wait for none. */
+    private activeOperations = 0;
 
     constructor(dependencies: ReviewSessionDependencies) {
         this.gitService = dependencies.gitService;
@@ -98,7 +102,7 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     /** Restore the persisted active review after Git is ready. */
-    async restore(): Promise<void> {
+    private async runRestore(): Promise<void> {
         const active = this.localPrManager.getActiveReview();
         if (!active) {
             await this.clearReviewUi();
@@ -113,7 +117,7 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
-    async transitionToReview(
+    private async runTransitionToReview(
         review: LocalPr,
         options: TransitionOptions = {},
         reservedGeneration?: number
@@ -183,6 +187,9 @@ export class ReviewSession implements vscode.Disposable {
                 );
             }
             this.comparisonReview = this.localPrManager.getReviewById(review.id);
+            // The apply passed the comments-revision check, so it includes
+            // every external change noticed before it.
+            this.staleReviews.delete(review.id);
             this.commentController.setReviewableFiles(
                 prepared.files.map(file => file.filePath),
                 prepared.files
@@ -208,7 +215,7 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
-    async clearReviewUi(
+    private async runClearReviewUi(
         reservedGeneration?: number,
         preserveComparison = false
     ): Promise<void> {
@@ -326,7 +333,7 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
-    reviewUncommitted(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
+    private runReviewUncommitted(options: ReviewModeOptions): Promise<ReviewAttempt> {
         return this.openReviewForCurrentBranch(
             options,
             'uncommitted review',
@@ -372,7 +379,7 @@ export class ReviewSession implements vscode.Disposable {
         return base;
     }
 
-    reviewActiveBranch(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
+    private runReviewActiveBranch(options: ReviewModeOptions): Promise<ReviewAttempt> {
         return this.openReviewForCurrentBranch(
             options,
             'branch review',
@@ -398,7 +405,7 @@ export class ReviewSession implements vscode.Disposable {
         );
     }
 
-    async activateReviewFromUi(review: LocalPr): Promise<void> {
+    private async runActivateReviewFromUi(review: LocalPr): Promise<void> {
         const generation = this.transitionCoordinator.beginTransition();
         if (review.mode === 'branch') {
             await this.transitionToReview(review, {}, generation);
@@ -445,19 +452,108 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
-    /** Reload comments after an external change, or after an explicit refresh. */
-    reloadCommentsFromDisk(changedReviewId?: string): void {
+    /** Explicit refresh: reload the active review's comments now. */
+    reloadCommentsFromDisk(): void {
         const active = this.localPrManager.getActiveReview();
-        if (active && (!changedReviewId || active.id === changedReviewId)) {
-            // Reserve a new winner even when another transition is preparing;
-            // the external revision must never be folded into stale work.
-            void this.transitionToReview(active, {
-                ensureCommentsFile: false,
-                showError: false,
-            });
+        if (active) {
+            void this.reloadActiveReview(active);
         } else {
             this.localCommentsProvider.refresh();
         }
+    }
+
+    /**
+     * A review's comments changed on disk (debounced watcher event). Reload
+     * it when no review operation is in flight: a transition that is running
+     * may be the user's switch to another review, which a background reload
+     * must not supersede. The mark stays until a reload actually applies.
+     */
+    markCommentsStale(reviewId: string): void {
+        this.staleReviews.add(reviewId);
+        this.flushStaleReviews();
+    }
+
+    private flushStaleReviews(): void {
+        if (this.activeOperations > 0 || this.staleReviews.size === 0) {
+            return;
+        }
+        const active = this.localPrManager.getActiveReview();
+        for (const reviewId of [...this.staleReviews]) {
+            // Opening an inactive review later reads its comments afresh.
+            if (reviewId !== active?.id) {
+                this.staleReviews.delete(reviewId);
+            }
+        }
+        if (active && this.staleReviews.delete(active.id)) {
+            // Taken now; a reload that is superseded puts the mark back. A
+            // reload that fails outright does not, or it would retry forever.
+            void this.reloadActiveReview(active);
+        } else {
+            this.localCommentsProvider.refresh();
+        }
+    }
+
+    private reloadActiveReview(active: LocalPr): Promise<void> {
+        return this.track(async () => {
+            const generation = this.transitionCoordinator.beginTransition();
+            await this.runTransitionToReview(active, {
+                ensureCommentsFile: false,
+                showError: false,
+            }, generation);
+            if (!this.transitionCoordinator.isCurrent(generation)
+                && this.localPrManager.getActiveReview()?.id === active.id) {
+                // Superseded by something that may not have reloaded it.
+                this.staleReviews.add(active.id);
+            }
+        });
+    }
+
+    /** Run a review operation; stale reloads flush once none remain. */
+    private async track<T>(operation: () => Promise<T>): Promise<T> {
+        this.activeOperations++;
+        try {
+            return await operation();
+        } finally {
+            this.activeOperations--;
+            this.flushStaleReviews();
+        }
+    }
+
+    restore(): Promise<void> {
+        return this.track(() => this.runRestore());
+    }
+
+    transitionToReview(
+        review: LocalPr,
+        options: TransitionOptions = {},
+        reservedGeneration?: number
+    ): Promise<boolean | 'pending'> {
+        return this.track(() => this.runTransitionToReview(review, options, reservedGeneration));
+    }
+
+    clearReviewUi(reservedGeneration?: number, preserveComparison = false): Promise<void> {
+        return this.track(() => this.runClearReviewUi(reservedGeneration, preserveComparison));
+    }
+
+    reviewUncommitted(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
+        return this.track(() => this.runReviewUncommitted(options));
+    }
+
+    reviewActiveBranch(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
+        return this.track(() => this.runReviewActiveBranch(options));
+    }
+
+    /** Includes the modal choice for another branch's uncommitted review. */
+    activateReviewFromUi(review: LocalPr): Promise<void> {
+        return this.track(() => this.runActivateReviewFromUi(review));
+    }
+
+    handleWorktreeSelectionChanged(): Promise<void> {
+        return this.track(() => this.runWorktreeSelectionChanged());
+    }
+
+    handleHeadChanged(): Promise<void> {
+        return this.track(() => this.runHeadChanged());
     }
 
     /** Refresh views that show comment counts after a comment mutation. */
@@ -517,7 +613,7 @@ export class ReviewSession implements vscode.Disposable {
      * The selector changes only the Git review context. VS Code stays in the
      * original workspace while the active mode is reapplied to the new checkout.
      */
-    async handleWorktreeSelectionChanged(): Promise<void> {
+    private async runWorktreeSelectionChanged(): Promise<void> {
         const selectionGeneration = ++this.worktreeSelectionGeneration;
         const initiatingReviewId = this.localPrManager.getActiveReview()?.id;
         if (!initiatingReviewId) {
@@ -592,7 +688,7 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
-    async handleHeadChanged(): Promise<void> {
+    private async runHeadChanged(): Promise<void> {
         if (!this.gitService.isLocalWorktreeSelected()) {
             return;
         }
