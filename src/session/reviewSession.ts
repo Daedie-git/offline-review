@@ -42,7 +42,16 @@ export interface ReviewModeOptions {
 
 type ModeIntent = { kind: 'mode'; mode: ReviewMode; options: ReviewModeOptions };
 /** The checkout a deletion was made against: worktree, branch and HEAD. */
-type DeletionPremise = { root: string; branch: string; head?: string };
+type DeletionPremise = {
+    root: string;
+    branch: string;
+    /** HEAD at deletion, once resolved. */
+    head?: string;
+    /** Follow notices seen up to the deletion: those follows were pending. */
+    notice: number;
+    /** The checkout at deletion was read with no notice in between. */
+    resolved: boolean;
+};
 type CheckoutIntent = { kind: 'checkout'; inherited?: ModeIntent; excluded: Set<string> };
 type Intent = ModeIntent | CheckoutIntent | { kind: 'saved-branch' } | { kind: 'saved-worktree'; root: string; switchingTo?: string };
 type Work = Ownership<Intent>;
@@ -97,6 +106,8 @@ export class ReviewSession implements vscode.Disposable {
     /** When the oldest not-yet-checked repository notice arrived. */
     private refsPendingSince: number | undefined;
     private refsCheckRunning = false;
+    /** Counts notices that trigger background follows (saves, repository state). */
+    private followNotices = 0;
     /** Comparisons deleted while background follows were pending. */
     /**
      * Comparisons deleted while background follows were pending, keyed by
@@ -149,31 +160,14 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Exclude this identity only from checkout work already pending at deletion. */
     /**
-     * Read before deleting: the checkout a pending background follow would
-     * act on, if it is the deleted review's branch. That is the premise an
-     * exclusion is tied to; any other checkout is not excluded.
+     * Called synchronously when a deletion commits, before any await, so no
+     * pending follow can run in between: excludes the review from the
+     * checkout task pending now and, if a background follow is pending,
+     * records a provisional exclusion for the selected worktree. Returns that
+     * entry so resolveDeletionPremise can refine it; tasks created later are
+     * never touched.
      */
-    async deletionPremise(review: Review): Promise<DeletionPremise | undefined> {
-        if (review.mode !== 'uncommitted'
-            || !(this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs'))) return undefined;
-        const root = this.gitService.getSelectedWorktreeRoot();
-        let branch: string | undefined;
-        try {
-            branch = await this.gitService.getCurrentBranch();
-        } catch {
-            // Unreadable: the pending follow may be for this review. Exclude it
-            // until a follow observes the checkout (which pins or ends it).
-            return { root, branch: review.branch };
-        }
-        if (branch !== review.branch) return undefined;
-        try {
-            return { root, branch, head: await this.gitService.getCommitHash('HEAD', root) };
-        } catch {
-            return { root, branch };
-        }
-    }
-
-    reviewDeleted(review: Review, premise?: DeletionPremise): void {
+    reviewDeleted(review: Review): DeletionPremise | undefined {
         const identity = review.mode === 'branch'
             ? comparisonIdentity(review.targetBranch, review.baseBranch)
             : comparisonIdentity(review.branch);
@@ -181,11 +175,46 @@ export class ReviewSession implements vscode.Disposable {
         if (checkout?.kind === 'checkout') {
             checkout.excluded.add(identity);
         }
-        // A background follow already pending for this very checkout (the
-        // worktree is on the deleted review's branch) must not recreate it.
-        if (premise && review.mode === 'uncommitted' && premise.branch === review.branch) {
-            this.deletedComparisons.set(identity, premise);
+        if (review.mode !== 'uncommitted'
+            || !(this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs'))) return undefined;
+        const entry: DeletionPremise = {
+            root: this.gitService.getSelectedWorktreeRoot(),
+            branch: review.branch,
+            notice: this.followNotices,
+            resolved: false,
+        };
+        this.deletedComparisons.set(identity, entry);
+        return entry;
+    }
+
+    /**
+     * Read the checkout the provisional exclusion was made against. Another
+     * branch there drops it; an unreadable checkout keeps it with an unknown
+     * HEAD (pinned at the first observing follow). Only that same entry is
+     * changed: a newer one for the identity is left alone.
+     */
+    async resolveDeletionPremise(review: Review, entry: DeletionPremise | undefined): Promise<void> {
+        if (!entry || review.mode !== 'uncommitted') return;
+        const identity = comparisonIdentity(review.branch);
+        // The read describes the checkout at deletion only if no new notice
+        // (a possible new checkout) arrived while it ran.
+        const unchanged = (): boolean =>
+            this.deletedComparisons.get(identity) === entry && this.followNotices === entry.notice;
+        let branch: string | undefined;
+        let head: string;
+        try {
+            branch = await this.gitService.getCurrentBranch();
+            head = await this.gitService.getCommitHash('HEAD', entry.root);
+        } catch {
+            return; // unresolved: it keeps excluding only the follows pending at deletion
         }
+        if (!unchanged()) return;
+        if (branch !== review.branch) {
+            this.deletedComparisons.delete(identity);
+            return;
+        }
+        entry.head = head;
+        entry.resolved = true;
     }
 
     restore(): Promise<RefreshResult> {
@@ -707,6 +736,7 @@ export class ReviewSession implements vscode.Disposable {
 
     handleRepositoryStateChanged(): void {
         this.refsNotice++;
+        this.followNotices++;
         this.scheduler.wake(HEAD);
         this.scheduler.wake(CHECKOUT);
         // A running check is not restarted by newer notices (steady status
@@ -723,11 +753,12 @@ export class ReviewSession implements vscode.Disposable {
             REFS_CHECK_DEBOUNCE_MS,
             this.refsPendingSince + REFS_CHECK_MAX_WAIT_MS - now
         ));
+        const notice = this.followNotices;
         void this.scheduler.enqueue('refs', async work => {
             this.refsPendingSince = undefined;
             this.refsCheckRunning = true;
             try {
-                return await this.refreshMovedBranchReview(work);
+                return await this.refreshMovedBranchReview(work, notice);
             } finally {
                 this.refsCheckRunning = false;
                 if (this.refsCheckAgain) {  // the scheduler refuses work after dispose
@@ -738,7 +769,7 @@ export class ReviewSession implements vscode.Disposable {
         }, { delay });
     }
 
-    private async refreshMovedBranchReview(work: Work): Promise<RequestResult> {
+    private async refreshMovedBranchReview(work: Work, notice: number): Promise<RequestResult> {
         const active = this.reviewRegistry.getActiveReview();
         const plan = this.changedFilesProvider.getDiffPlan();
         if (active?.mode === 'uncommitted' && plan?.kind === 'worktree' && plan.reviewId === active.id
@@ -754,7 +785,7 @@ export class ReviewSession implements vscode.Disposable {
             // Rebuild only on a confirmed move: an unreadable checkout keeps
             // the plan (and open diffs) as they are until the next notice.
             if (state !== 'moved') return 'applied';
-            return this.followWorktreeCheckout(work, active, plan.worktreeRoot);
+            return this.followWorktreeCheckout(work, active, plan.worktreeRoot, notice);
         }
         if (active?.mode !== 'branch' || plan?.kind !== 'branch' || plan.reviewId !== active.id) return 'applied';
         const moved = await this.branchRefsMoved(plan);
@@ -827,11 +858,12 @@ export class ReviewSession implements vscode.Disposable {
                 this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
             }
         }
+        const notice = ++this.followNotices;
         void this.scheduler.enqueue(`save:${selectedWorktreeRoot}`, async work => {
             const current = this.reviewRegistry.getActiveReview();
             if (current?.mode !== 'uncommitted' || current.id !== active.id
                 || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'applied';
-            return this.followWorktreeCheckout(work, current, selectedWorktreeRoot);
+            return this.followWorktreeCheckout(work, current, selectedWorktreeRoot, notice);
         }, { delay: 500 });
     }
 
@@ -843,11 +875,16 @@ export class ReviewSession implements vscode.Disposable {
     private async followWorktreeCheckout(
         work: Work,
         current: Review,
-        selectedWorktreeRoot: string
+        selectedWorktreeRoot: string,
+        notice: number
     ): Promise<RequestResult> {
         const branch = await this.gitService.getCurrentBranch();
         if (!work.current || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'superseded';
-        if (!branch) return 'failed';
+        if (!branch) {
+            // A confirmed detached HEAD: no named branch is checked out there.
+            this.expireExclusions(selectedWorktreeRoot, undefined);
+            return 'failed';
+        }
         // Observing this branch ends exclusions made for others, whatever is
         // decided next.
         this.expireExclusions(selectedWorktreeRoot, branch);
@@ -858,7 +895,7 @@ export class ReviewSession implements vscode.Disposable {
         // window created since is adopted.
         this.reviewRegistry.reloadFromDisk();
         if (!this.reviewRegistry.findReviewByBranch(branch, 'uncommitted')
-            && await this.excludedByDeletion(branch, selectedWorktreeRoot)) {
+            && await this.excludedByDeletion(branch, selectedWorktreeRoot, notice)) {
             return 'superseded'; // deleted against this same checkout
         }
         if (!work.current) return 'superseded';
@@ -883,24 +920,27 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     /** Whether a deletion still excludes `branch`'s review for this checkout. */
-    private async excludedByDeletion(branch: string, root: string): Promise<boolean> {
+    private async excludedByDeletion(branch: string, root: string, notice: number): Promise<boolean> {
         this.expireExclusions(root, branch);
         const entry = this.deletedComparisons.get(comparisonIdentity(branch));
         if (!entry || entry.root !== root) return false;
+        // Not yet known what was checked out at deletion: exclude only the
+        // follows that were already pending then. A later one may be a new
+        // checkout, which the deletion must not suppress.
+        if (!entry.resolved) return notice <= entry.notice;
         let head: string;
         try {
             head = await this.gitService.getCommitHash('HEAD', root);
         } catch {
             return true; // unknown: keep honouring the deletion
         }
-        entry.head ??= head; // unreadable at deletion: pin it at the first observation
         if (entry.head === head) return true;
         this.deletedComparisons.delete(comparisonIdentity(branch)); // HEAD moved: a new premise
         return false;
     }
 
     /** `root` was observed on `branch`: exclusions made against another branch there end. */
-    private expireExclusions(root: string, branch: string): void {
+    private expireExclusions(root: string, branch: string | undefined): void {
         for (const [key, entry] of this.deletedComparisons) {
             if (entry.root === root && entry.branch !== branch) this.deletedComparisons.delete(key);
         }

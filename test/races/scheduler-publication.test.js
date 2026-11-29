@@ -548,3 +548,73 @@ test('a round trip through a branch with an existing review ends a deletion excl
     await pause(2500);
     assert.equal(ui.provider.getDiffPlan()?.branch, 'next', 'the round trip was a new premise');
 });
+
+test('a request during a slow deletion premise read cannot let a pending follow recreate the review', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry } = seedRegistry(t, repo);
+    const starting = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const session = (await starting).receiver;
+    assert.equal(await ui.command('reviewUncommitted'), 'applied'); // on 'feature'
+    const mainReview = await registry.createUncommittedReview('main', false);
+    session.reviewRegistry.reloadFromDisk();
+    const hash = gitPrototype().getCommitHash;
+    t.mock.method(gitPrototype(), 'getCommitHash', async function (...args) {
+        if (args[0] === 'HEAD') await pause(150); // slow premise read
+        return hash.apply(this, args);
+    });
+    repo.git('switch', 'main');
+    ui.notifyGit(); // checkout follow and refs check pending
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    const deleting = ui.command('deleteReview', mainReview.id);
+    await pause(20);
+    void ui.command('refreshComments'); // revokes the Delete during its premise read
+    await deleting;
+    await pause(2000);
+    const mainReviews = repo.registry().reviews.filter(r => r.mode === 'uncommitted' && r.branch === 'main');
+    assert.equal(mainReviews.length, 0, 'deleted and not recreated');
+});
+
+test('a late deletion premise does not suppress a checkout made after the deletion', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const old = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    ui.notifyGit(); // an unrelated follow is pending; the worktree is on 'linked'
+    const branchRead = gitPrototype().getCurrentBranch;
+    t.mock.method(gitPrototype(), 'getCurrentBranch', async function (...args) {
+        await pause(300); // the premise read is slow
+        return branchRead.apply(this, args);
+    });
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    void ui.command('deleteReview', old.id);
+    await pause(30);
+    t.mock.restoreAll();
+    repo.git('-C', linked, 'switch', 'next'); // a deliberate switch after the deletion
+    ui.notifyGit();
+    await pause(3000);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next');
+});
+
+test('observing a detached HEAD ends an uncertain deletion exclusion', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const old = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', '--detach');
+    ui.notifyGit();
+    const branchRead = gitPrototype().getCurrentBranch;
+    let failOnce = true;
+    t.mock.method(gitPrototype(), 'getCurrentBranch', async function (...args) {
+        if (failOnce) { failOnce = false; throw new Error('index.lock'); } // unreadable at deletion
+        return branchRead.apply(this, args);
+    });
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', old.id);
+    await pause(2000); // a follow observes the detached HEAD
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next');
+});

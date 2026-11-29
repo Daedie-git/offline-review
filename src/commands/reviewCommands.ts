@@ -95,7 +95,9 @@ export function registerReviewCommands({
                         // follow can run while this request owns the session.
                         if (!mutate(() => reviewRegistry.deleteReview(review.id))) return 'failed';
                         if (wasActive) return session.clearReviewUi(work, true);
-                        session.reviewDeleted(review, await session.deletionPremise(review));
+                        // Exclusions are recorded synchronously at the deletion;
+                        // the premise read afterwards only refines them.
+                        await session.resolveDeletionPremise(review, session.reviewDeleted(review));
                         reviewsProvider.refresh();
                         reviewCommentsProvider.refresh();
                         fileDecorationProvider.refresh();
