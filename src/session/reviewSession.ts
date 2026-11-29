@@ -348,7 +348,11 @@ export class ReviewSession implements vscode.Disposable {
             return;
         }
         if (!keepActiveReview) {
-            this.reviewRegistry.deactivateReview();
+            try {
+                this.reviewRegistry.deactivateReview();
+            } catch {
+                // An unwritable registry must not stop the local cleanup below.
+            }
         }
         this.reviewAnchorResolver.clear();
         if (preserveComparison) {

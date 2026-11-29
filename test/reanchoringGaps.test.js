@@ -1429,3 +1429,22 @@ test('a failed file-list check on a checkout that moved does not reload in place
     assert.equal(state.applied.length, 0, 'comments are not resolved against another checkout');
     session.dispose();
 });
+
+test('a registry that cannot be read (not missing) keeps the last valid reviews', async () => {
+    const { manager, review } = await reviewFixture('branch');
+    const originalRead = fs.readFileSync;
+    fs.readFileSync = (file, ...rest) => {
+        if (String(file).endsWith('registry.json')) {
+            const error = new Error('permission denied');
+            error.code = 'EACCES';
+            throw error;
+        }
+        return originalRead(file, ...rest);
+    };
+    try {
+        manager.reloadFromDisk();
+    } finally {
+        fs.readFileSync = originalRead;
+    }
+    assert.equal(manager.getActiveReview()?.id, review.id);
+});

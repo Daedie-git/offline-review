@@ -13,7 +13,7 @@ import {
 } from '../types';
 import { GitService } from '../git/gitService';
 import { withFileLock } from '../util/fileLock';
-import { isRecord, isUuid } from '../util/guards';
+import { isMissing, isRecord, isUuid } from '../util/guards';
 import { writeFileAtomic } from '../util/atomicWrite';
 
 const EMPTY_REGISTRY = (): ReviewRegistryData => ({
@@ -394,10 +394,20 @@ export class ReviewRegistry {
         const previous = this.registry;
         const before = JSON.stringify(previous.reviews);
         try {
-            this.loadRegistry(true);
-        } catch {
-            this.registry = previous;
-            return;
+            // Read directly: existsSync() reports false for an access error
+            // too, which must not look like every review was deleted.
+            const parsed: unknown = JSON.parse(fs.readFileSync(this.registryPath, 'utf8'));
+            if (!isCurrentRegistry(parsed)) {
+                return;
+            }
+            this.registry = parsed;
+        } catch (error: unknown) {
+            if (isMissing(error)) {
+                this.registry = EMPTY_REGISTRY();
+            } else {
+                this.registry = previous;
+                return;
+            }
         }
         if (JSON.stringify(this.registry.reviews) !== before) {
             this._onDidChange.fire();
