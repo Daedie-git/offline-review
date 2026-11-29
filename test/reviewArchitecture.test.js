@@ -2552,15 +2552,28 @@ test('a worktree refresh superseded by a background refresh still retries', asyn
     session.gitService.getSelectedWorktreeRoot = () => '/linked';
     session.branchSelectorProvider.refresh = () => {};
     let opens = 0;
-    session.reviewUncommitted = async () => {
-        opens++;
-        if (opens === 1) {
-            session.pendingOpen = { owner: 99, mode: 'uncommitted', quiet: true }; // a save refresh
-            return 'superseded';
-        }
-        session.pendingOpen = undefined;
-        return 'applied';
+    let appliedRoot = '/local';
+    session.changedFilesProvider.getDiffPlan = () => ({ kind: 'worktree', worktreeRoot: appliedRoot });
+    const runScenario = async saveRefreshApplies => {
+        opens = 0;
+        appliedRoot = '/local';
+        session.reviewUncommitted = async () => {
+            opens++;
+            if (opens === 1) {
+                // A save refresh takes over and ends, applying the selected root or not.
+                const done = Promise.resolve().then(() => {
+                    if (saveRefreshApplies) { appliedRoot = '/linked'; }
+                    session.pendingOpen = undefined;
+                });
+                session.pendingOpen = { owner: 99, mode: 'uncommitted', quiet: true, done };
+                return 'superseded';
+            }
+            return 'applied';
+        };
+        await session.handleWorktreeSelectionChanged();
     };
-    await session.handleWorktreeSelectionChanged();
-    assert.equal(opens, 2, 'the selected worktree stays authoritative');
+    await runScenario(false);
+    assert.equal(opens, 2, 'a failed background refresh: retry so the selection stays authoritative');
+    await runScenario(true);
+    assert.equal(opens, 1, 'a successful background refresh: no redundant retry');
 });

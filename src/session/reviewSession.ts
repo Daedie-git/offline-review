@@ -93,6 +93,8 @@ export class ReviewSession implements vscode.Disposable {
         quiet: boolean;
         /** The review it is opening, once chosen. */
         reviewId?: string;
+        /** Settles when the open ends (never rejects). */
+        done?: Promise<unknown>;
     } | undefined;
     private openOwners = 0;
     /** Callers waiting for the final result of a transition that is retrying. */
@@ -726,8 +728,12 @@ export class ReviewSession implements vscode.Disposable {
                 this.pendingOpen.reviewId = reviewId;
             }
         };
+        const result = open(noteTarget);
+        if (this.pendingOpen?.owner === owner) {
+            this.pendingOpen.done = result.catch(() => undefined);
+        }
         try {
-            return await open(noteTarget);
+            return await result;
         } finally {
             // An older open finishing must not revoke its successor.
             if (this.pendingOpen?.owner === owner) {
@@ -1175,10 +1181,17 @@ export class ReviewSession implements vscode.Disposable {
             return;
         }
 
+        if (result === 'superseded' && this.pendingOpen?.quiet) {
+            // A background refresh took over; it may well apply the selected
+            // checkout. Let it finish before deciding whether to retry.
+            await this.pendingOpen.done;
+            if (selectionGeneration !== this.worktreeSelectionGeneration) {
+                return;
+            }
+        }
         const appliedPlan = this.changedFilesProvider.getDiffPlan();
         if (result === 'superseded'
-            // A newer explicit (clicked) open won: do not retry over it. A
-            // background refresh (quiet) does not count: if it fails, retry.
+            // A newer explicit (clicked) open won: do not retry over it.
             && !(this.pendingOpen && !this.pendingOpen.quiet)
             && appliedPlan?.worktreeRoot !== this.gitService.getSelectedWorktreeRoot()) {
             // A background event raced the selector. Retry once so the
