@@ -428,6 +428,17 @@ export class ReviewRegistry {
     }
 
     /** Clear only the active pointer; saved reviews and comments remain intact. */
+    /**
+     * Forget this window's active review without persisting it, for when the
+     * registry cannot be written. The saved startup review stays as it was.
+     */
+    deactivateLocally(): void {
+        if (this.activeReviewId !== undefined) {
+            this.activeReviewId = undefined;
+            this._onDidChange.fire();
+        }
+    }
+
     deactivateReview(): boolean {
         const id = this.activeReviewId;
         this.mutateRegistry(() => {

@@ -357,8 +357,13 @@ export class ReviewSession implements vscode.Disposable {
         if (!keepActiveReview) {
             try {
                 this.reviewRegistry.deactivateReview();
-            } catch {
-                // An unwritable registry must not stop the local cleanup below.
+            } catch (error: unknown) {
+                // An unwritable registry must not leave an invisible review
+                // active here, nor stop the cleanup below; say it was not saved.
+                this.reviewRegistry.deactivateLocally();
+                vscode.window.showWarningMessage(
+                    `Offline Review: the review was closed here, but this could not be saved: ${errorMessage(error)}`
+                );
             }
         }
         this.reviewAnchorResolver.clear();

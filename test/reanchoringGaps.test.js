@@ -1448,3 +1448,13 @@ test('a registry that cannot be read (not missing) keeps the last valid reviews'
     }
     assert.equal(manager.getActiveReview()?.id, review.id);
 });
+
+test('deactivating locally forgets this window\'s active review without writing', async () => {
+    const { workspace, manager, review } = await reviewFixture('branch');
+    const registryPath = path.join(workspace, '.vscode/offline-reviews/registry.json');
+    const before = fs.readFileSync(registryPath, 'utf8');
+    manager.deactivateLocally();
+    assert.equal(manager.getActiveReview(), undefined);
+    assert.equal(fs.readFileSync(registryPath, 'utf8'), before, 'the saved startup review is untouched');
+    assert.ok(manager.getReviewById(review.id));
+});
