@@ -101,6 +101,8 @@ export class ReviewSession implements vscode.Disposable {
     private staleReloadDeferred = false;
     /** A HEAD change arrived while a request was unsettled. */
     private headCheckDeferred = false;
+    /** A HEAD refresh could not ask Git; retry on the next repository event. */
+    private headCheckAfterRepositoryChange = false;
     private disposed = false;
 
     constructor(dependencies: ReviewSessionDependencies) {
@@ -428,9 +430,15 @@ export class ReviewSession implements vscode.Disposable {
         try {
             branch = await this.gitService.getCurrentBranch();
         } catch (error: unknown) {
-            // Git is unavailable: this request is over, not pending.
+            // Git is unavailable: this request is over, not pending. Report it
+            // as a failure (activation's quiet restore must not reject).
             this.settleTransition(generation);
-            throw error;
+            if (!options.quiet) {
+                vscode.window.showErrorMessage(
+                    `Could not open ${failureLabel}: ${errorMessage(error)}`
+                );
+            }
+            return 'failed';
         }
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return 'superseded';
@@ -910,6 +918,10 @@ export class ReviewSession implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
+        if (this.headCheckAfterRepositoryChange) {
+            this.headCheckAfterRepositoryChange = false;
+            void this.handleHeadChanged();
+        }
         if (this.refsCheckTimer) {
             clearTimeout(this.refsCheckTimer);
         }
@@ -1113,8 +1125,15 @@ export class ReviewSession implements vscode.Disposable {
         }
         const generation = this.transitionCoordinator.currentGeneration;
         const plan = this.changedFilesProvider.getDiffPlan();
-        const detached = active.mode === 'uncommitted'
-            && !await this.gitService.getCurrentBranch();
+        let detached: boolean;
+        try {
+            detached = active.mode === 'uncommitted'
+                && !await this.gitService.getCurrentBranch();
+        } catch {
+            // Git is unavailable; asking again now would fail the same way.
+            this.headCheckAfterRepositoryChange = true;
+            return;
+        }
         if (this.disposed) {
             return;
         }

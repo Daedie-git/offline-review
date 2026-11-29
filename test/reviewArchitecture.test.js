@@ -2215,9 +2215,32 @@ test('a mode switch whose first Git lookup fails does not leave the session busy
         branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},
         fileDecorationProvider: {}, gitFileContentProvider: {},
     });
-    await assert.rejects(session.reviewUncommitted({ quiet: true }), /unavailable/);
+    assert.equal(await session.reviewUncommitted({ quiet: true }), 'failed', 'a quiet caller gets a result, not a rejection');
     assert.equal(session.isIdle(), true);
     await session.activateReviewFromUi({ id: 'u', mode: 'uncommitted', branch: 'feature' });
     assert.equal(session.isIdle(), true);
+    session.dispose();
+});
+
+test('a HEAD refresh that cannot reach Git retries on the next repository event', async () => {
+    installVscodeMock('/tmp/offline-review-head-unavailable');
+    const uncommitted = { id: 'u', mode: 'uncommitted', branch: 'feature' };
+    let gitUp = false;
+    const { session, calls } = bugFixSession({
+        registry: { active: uncommitted },
+        gitService: {
+            isLocalWorktreeSelected: () => true,
+            getCurrentBranch: async () => {
+                if (!gitUp) { throw new Error('repository unavailable'); }
+                return 'feature';
+            },
+        },
+    });
+    await session.handleHeadChanged(); // must not reject
+    assert.deepEqual(calls, []);
+    gitUp = true;
+    session.handleRepositoryStateChanged();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(calls, [['transition', 'u', { persistSelection: false }]]);
     session.dispose();
 });
