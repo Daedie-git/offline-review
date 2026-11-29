@@ -34,7 +34,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
 
     constructor(
         private readonly gitService: GitService,
-        _storageService: StorageService,
+        private readonly storageService: StorageService,
         private readonly reviewRegistry: ReviewRegistry,
         private readonly anchorResolver?: ReviewAnchorResolver
     ) {
@@ -221,8 +221,11 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
         const review = isDiffPlan(input)
             ? this.reviewRegistry.listReviews().find(candidate => candidate.id === plan.reviewId)
             : input;
+        const annotatedFiles = plan.kind === 'worktree' ? new Set(
+            this.storageService.loadCommentsForReview(plan.reviewId)?.threads.map(thread => thread.filePath)
+        ) : undefined;
         const [files, commits] = await Promise.all([
-            this.gitService.getChangedFiles(plan, signal),
+            this.gitService.getChangedFiles(plan, signal, annotatedFiles),
             this.gitService.getCommitsForDiff(plan),
         ]);
 

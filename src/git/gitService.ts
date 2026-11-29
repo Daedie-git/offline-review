@@ -781,7 +781,7 @@ export class GitService {
         });
     }
 
-    async getChangedFiles(plan: DiffPlan, signal?: AbortSignal): Promise<FileChange[]> {
+    async getChangedFiles(plan: DiffPlan, signal?: AbortSignal, annotatedFiles?: ReadonlySet<string>): Promise<FileChange[]> {
         signal?.throwIfAborted();
         this.assertValidPlan(plan);
         await this.requireLinkedWorktreeRoot(plan.worktreeRoot);
@@ -829,18 +829,16 @@ export class GitService {
                     seen.add(filePath);
                 }
             }
-            for (let index = 0; index < files.length; index += 16) {
+            for (const file of files) {
+                if (file.status === 'deleted' || !annotatedFiles?.has(file.filePath)) continue;
                 signal?.throwIfAborted();
-                await Promise.all(files.slice(index, index + 16).map(async file => {
-                    if (file.status === 'deleted' || !isSafeRelativeGitPath(file.filePath)) return;
-                    try {
-                        // Detect rewrites even when Git's path and status are unchanged. No file bytes are read.
-                        const stat = await fs.promises.lstat(path.join(plan.worktreeRoot, file.filePath), { bigint: true });
-                        file.worktreeFingerprint = `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
-                    } catch {
-                        // A concurrently removed or unreadable target has no fingerprint.
-                    }
-                }));
+                // Hash exact bytes, without buffering even very large annotated files.
+                file.contentHash = await this.readWorkingTreePath(plan.worktreeRoot, file.filePath,
+                    async filePath => {
+                        const hash = crypto.createHash('sha256');
+                        for await (const chunk of fs.createReadStream(filePath, { signal })) hash.update(chunk);
+                        return hash.digest('hex');
+                    }, async linkPath => crypto.createHash('sha256').update(await fs.promises.readlink(linkPath, 'buffer')).digest('hex'));
             }
         }
         signal?.throwIfAborted();

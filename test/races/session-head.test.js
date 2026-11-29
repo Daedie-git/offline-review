@@ -145,12 +145,21 @@ for (const samePath of [false, true]) {
     });
 }
 
-test('a superseded worktree scan stops after the current stat batch', async t => {
+test('a superseded worktree scan stops after the current annotated file', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
-    await seedRegistry(t, repo).review();
+    const { registry, review } = seedRegistry(t, repo);
+    await review();
+    const saved = await registry.createUncommittedReview('feature', false);
+    const { StorageService } = built('storage/storageService');
+    const storage = new StorageService(registry);
+    for (let index = 0; index < 3; index++) {
+        const file = `asset-${index}`;
+        repo.write(file, 'asset');
+        storage.addThread(saved.id, { kind: 'worktree', reviewId: saved.id, headCommit: repo.feature,
+            planId: saved.id, filePath: file }, file, 0, 0, 'comment', 'Reviewer', 'asset');
+    }
     await ui.activate();
-    for (let index = 0; index < 34; index++) repo.write(`asset-${index}`, 'asset');
     const reading = gate();
     const stat = fs.promises.lstat;
     let calls = 0;
@@ -173,7 +182,7 @@ test('a superseded worktree scan stops after the current stat batch', async t =>
         reading.release();
     }
     const error = await settled;
-    assert.equal(calls, 16);
+    assert.equal(calls, 1);
     assert.equal(error?.name, 'AbortError');
 });
 

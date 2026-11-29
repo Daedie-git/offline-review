@@ -13,6 +13,7 @@ import {
     DiffPlan,
     formatReviewLabel,
     PreparedDiffState,
+    PreparedReviewCommentState,
     Review,
     ReviewMode,
     WorktreeDiffPlan,
@@ -266,8 +267,15 @@ export class ReviewSession implements vscode.Disposable {
     ): Promise<RequestResult> {
         work.targetReviewId = review.id;
         let publishing = false;
+        let pendingComments: PreparedReviewCommentState | undefined;
+        const discardComments = () => {
+            if (pendingComments) this.reviewAnchorResolver.discardPreparedState?.(pendingComments);
+            pendingComments = undefined;
+        };
+        work.signal.addEventListener('abort', discardComments);
         try {
             const prepare = async () => {
+                discardComments();
                 const notice = this.refsNotice;
                 const current = this.gitService.getCurrentBranch();
                 const [prepared, currentBranch] = await Promise.all([
@@ -276,6 +284,8 @@ export class ReviewSession implements vscode.Disposable {
                 ]);
                 if (!work.current) return undefined;
                 const preparedComments = await this.reviewAnchorResolver.prepare(prepared.plan, prepared.files);
+                pendingComments = preparedComments;
+                if (!work.current) discardComments();
                 return { prepared, currentBranch, preparedComments, notice };
             };
             let guarded;
@@ -293,6 +303,7 @@ export class ReviewSession implements vscode.Disposable {
                 });
                 if (!ownsRoot() || guarded.status === 'superseded') return 'superseded';
                 if (guarded.status === 'retry') {
+                    discardComments();
                     await work.delay(100);
                     continue;
                 }
@@ -313,6 +324,7 @@ export class ReviewSession implements vscode.Disposable {
                     if (!ownsRoot()) return 'superseded';
                 }
                 if (matches && this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) break;
+                discardComments();
                 await work.delay(100);
             }
             if (!this.reviewRegistry.getReviewById(review.id)) return 'failed';
@@ -385,6 +397,9 @@ export class ReviewSession implements vscode.Disposable {
                 vscode.window.showErrorMessage(`Offline Review refresh failed: ${errorMessage(error)}`);
             }
             return 'failed';
+        } finally {
+            work.signal.removeEventListener('abort', discardComments);
+            discardComments();
         }
     }
 
@@ -692,7 +707,7 @@ export class ReviewSession implements vscode.Disposable {
         // JSON keeps paths containing separators distinct; the plain sort
         // compares code units, so distinct Unicode spellings stay distinct.
         const key = (list: PreparedDiffState['files']): string => list
-            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath, file.worktreeFingerprint ?? null]))
+            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath, file.contentHash ?? null]))
             .sort()
             .join('\n');
         return fresh.plan.kind === 'worktree'
@@ -712,17 +727,21 @@ export class ReviewSession implements vscode.Disposable {
         active: Review, plan: DiffPlan, files: PreparedDiffState['files'], inputs: ReviewInputSnapshot, work: Work
     ): Promise<boolean> {
         const comments = await this.reviewAnchorResolver.prepare(plan, files);
-        if (!this.ownsComparison(work, active, plan) || !this.transitionCoordinator.inputsAreCurrent(inputs)) {
-            return false;
+        try {
+            if (!this.ownsComparison(work, active, plan) || !this.transitionCoordinator.inputsAreCurrent(inputs)) {
+                return false;
+            }
+            if (plan.kind === 'worktree') {
+                // Document changes reproject their anchors when VS Code delivers the new text.
+                this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
+            }
+            this.commentController.loadAllThreads(plan, this.reviewAnchorResolver.applyPreparedState(comments));
+            this.appliedCommentsRevisions.set(active.id, inputs.commentsRevision);
+            this.refreshCommentUi();
+            return true;
+        } finally {
+            this.reviewAnchorResolver.discardPreparedState?.(comments);
         }
-        if (plan.kind === 'worktree') {
-            // Document changes reproject their anchors when VS Code delivers the new text.
-            this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
-        }
-        this.commentController.loadAllThreads(plan, this.reviewAnchorResolver.applyPreparedState(comments));
-        this.appliedCommentsRevisions.set(active.id, inputs.commentsRevision);
-        this.refreshCommentUi();
-        return true;
     }
 
     handleBaseSelected(base: string): Promise<RequestResult> {

@@ -337,6 +337,8 @@ test('controller, changed files, decorations, and tool consume the same applied 
     const { ChangedFilesProvider } = built('views/changedFilesProvider');
     const changedFiles = new ChangedFilesProvider(gitService, storage, manager, resolver);
     assert.equal(await changedFiles.refresh(plan), true);
+    assert.equal(uiStorageLoads, 1, 'preparation reads which files are annotated');
+    uiStorageLoads = 0;
     changedFiles.getChildren();
     assert.equal(changedFiles.getAllFileItems()[0].commentCount, 1);
 

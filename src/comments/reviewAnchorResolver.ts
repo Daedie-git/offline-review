@@ -41,13 +41,16 @@ interface WorktreeRead {
 interface ProjectedWorktreeAnchor {
     readonly anchor: WorktreeAnchor;
     readonly stamp?: DocumentStamp;
-    readonly waitingForDisk?: boolean;
+    readonly diskRead?: symbol;
 }
 
 export class ReviewAnchorResolver {
     private appliedState: PreparedReviewCommentState | undefined;
     private appliedFiles: readonly FileChange[] = [];
-    private readonly preparedFiles = new WeakMap<PreparedReviewCommentState, readonly FileChange[]>();
+    private readonly preparations = new WeakMap<PreparedReviewCommentState, {
+        files: readonly FileChange[];
+        release: () => void;
+    }>();
     private readonly worktreeAnchors = new WeakMap<ReviewThreadProjection, ProjectedWorktreeAnchor>();
     private documentRevision = 0;
     private readonly documentRevisions = new Map<string, TrackedDocument>();
@@ -98,34 +101,54 @@ export class ReviewAnchorResolver {
 
         const openUris = new Set(this.openDocuments().keys());
         const worktreeReads = new Map<string, Promise<WorktreeRead>>();
+        const releases: Array<() => void> = [];
+        let abandoned = false;
+        const release = () => {
+            abandoned = true;
+            for (const done of releases.splice(0)) done();
+        };
         const worktreeRead = (candidate: Candidate, filePath: string) => {
             let pending = worktreeReads.get(candidate.uri);
             if (!pending) {
                 // Open documents supply their current text synchronously at publication.
-                if (openUris.has(candidate.uri)) {
+                if (abandoned || openUris.has(candidate.uri)) {
                     pending = Promise.resolve({});
                 } else {
-                    const release = this.retainDocumentRead(candidate.uri);
+                    releases.push(this.retainDocumentRead(candidate.uri));
                     const stamp = this.documentStamp(candidate.uri);
                     pending = Promise.resolve().then(() => read(candidate.document, filePath)).then(result => ({
                         stamp, lines: result.status === 'available' ? splitExactLines(result.content) : undefined,
-                    })).finally(release);
+                    }));
                 }
                 worktreeReads.set(candidate.uri, pending);
             }
             return pending;
         };
-        const projections = await Promise.all(threads.map(thread =>
-            this.resolveThread(plan, thread, candidates, read, worktreeRead)
-        ));
-        const state = freezeState(plan, projections);
-        this.preparedFiles.set(state, files);
-        return state;
+        try {
+            const projections = await Promise.all(threads.map(thread =>
+                this.resolveThread(plan, thread, candidates, read, worktreeRead)
+            ));
+            const state = freezeState(plan, projections);
+            this.preparations.set(state, { files, release });
+            return state;
+        } catch (error) {
+            release();
+            throw error;
+        }
+    }
+
+    discardPreparedState(state: PreparedReviewCommentState): void {
+        this.preparations.get(state)?.release();
+        this.preparations.delete(state);
     }
 
     applyPreparedState(state: PreparedReviewCommentState): PreparedReviewCommentState {
-        this.appliedFiles = this.preparedFiles.get(state) ?? [];
-        return this.publish(state);
+        this.appliedFiles = this.preparations.get(state)?.files ?? [];
+        try {
+            return this.publish(state);
+        } finally {
+            this.discardPreparedState(state);
+        }
     }
 
     getAppliedState(plan?: DiffPlan): PreparedReviewCommentState | undefined {
@@ -189,12 +212,16 @@ export class ReviewAnchorResolver {
         const applied = this.publish(freezeState(state.plan, projections));
         if (missing.length) {
             void this.prepare(state.plan, this.appliedFiles, missing).then(prepared => {
-                const current = this.appliedState;
-                if (current?.plan !== state.plan || this.storageService.getReviewRevision(plan.reviewId) !== revision) return;
-                const added = new Set(current.projections.map(projection => projection.thread.id));
-                this.publish(freezeState(state.plan, [...current.projections,
-                    ...prepared.projections.filter(projection => !added.has(projection.thread.id))]));
-                this.projectionChanged.fire();
+                try {
+                    const current = this.appliedState;
+                    if (current?.plan !== state.plan || this.storageService.getReviewRevision(plan.reviewId) !== revision) return;
+                    const added = new Set(current.projections.map(projection => projection.thread.id));
+                    this.publish(freezeState(state.plan, [...current.projections,
+                        ...prepared.projections.filter(projection => !added.has(projection.thread.id))]));
+                    this.projectionChanged.fire();
+                } finally {
+                    this.discardPreparedState(prepared);
+                }
             }).catch(() => { /* A subsequent refresh can retry the missing projections. */ });
         }
         return applied;
@@ -219,8 +246,6 @@ export class ReviewAnchorResolver {
     }
 
     private documentStamp(uri: string, document?: vscode.TextDocument): DocumentStamp {
-        // A prepared result may outlive its disk read. If its URI retired,
-        // compare against the global revision to conservatively reject old data.
         return { revision: this.documentRevisions.get(uri)?.revision ?? this.documentRevision, version: document?.version };
     }
 
@@ -250,7 +275,7 @@ export class ReviewAnchorResolver {
     }
 
     private projectWorktree(
-        anchor: WorktreeAnchor, stamp?: DocumentStamp, lines?: readonly string[], waitingForDisk = false
+        anchor: WorktreeAnchor, stamp?: DocumentStamp, lines?: readonly string[], diskRead?: symbol
     ): ReviewThreadProjection {
         const { base, sourceAnchor } = anchor;
         const { startLine, endLine } = base.thread;
@@ -262,7 +287,7 @@ export class ReviewAnchorResolver {
                 projection = { ...base, anchorStatus: 'legacyCurrent', effectiveStartLine: startLine, effectiveEndLine: endLine };
             }
         }
-        this.worktreeAnchors.set(projection, { anchor, stamp, waitingForDisk });
+        this.worktreeAnchors.set(projection, { anchor, stamp, diskRead });
         return projection;
     }
 
@@ -277,7 +302,7 @@ export class ReviewAnchorResolver {
             if (this.activeDocumentUris.size) documents = this.openDocuments();
         }
         const inputs = new Map<string, { stamp: DocumentStamp; document?: vscode.TextDocument; lines?: readonly string[] }>();
-        const stale = new Map<string, { filePath: string; stamp: DocumentStamp }>();
+        const stale = new Map<string, { filePath: string; stamp: DocumentStamp; owner: symbol }>();
         const projections = state.projections.map(projection => {
             const source = this.worktreeAnchors.get(projection);
             const uri = projection.currentPlanUri;
@@ -290,20 +315,24 @@ export class ReviewAnchorResolver {
             }
             if (sameStamp(source.stamp, input.stamp)) return projection;
             if (input.document) input.lines ??= splitExactLines(input.document.getText());
-            if (!input.document) stale.set(uri, { filePath: projection.thread.filePath, stamp: input.stamp });
-            return this.projectWorktree(source.anchor, input.stamp, input.lines, !input.document);
+            if (!input.document && !stale.has(uri)) {
+                stale.set(uri, { filePath: projection.thread.filePath, stamp: input.stamp, owner: Symbol() });
+            }
+            return this.projectWorktree(source.anchor, input.stamp, input.lines, stale.get(uri)?.owner);
         });
         const applied = projections.some((projection, index) => projection !== state.projections[index])
             ? freezeState(state.plan, projections) : state;
         this.appliedState = applied;
         if (applied.plan.kind === 'worktree') {
-            for (const [uri, { filePath, stamp }] of stale) void this.refreshClosedDocument(applied.plan, uri, filePath, stamp);
+            for (const [uri, { filePath, stamp, owner }] of stale) {
+                void this.refreshClosedDocument(applied.plan, uri, filePath, stamp, owner);
+            }
         }
         return applied;
     }
 
     private async refreshClosedDocument(
-        plan: Extract<DiffPlan, { kind: 'worktree' }>, uri: string, filePath: string, stamp: DocumentStamp
+        plan: Extract<DiffPlan, { kind: 'worktree' }>, uri: string, filePath: string, stamp: DocumentStamp, owner: symbol
     ): Promise<void> {
         const release = this.retainDocumentRead(uri);
         try {
@@ -314,7 +343,7 @@ export class ReviewAnchorResolver {
             let changed = false;
             const projections = current.projections.map(projection => {
                 const source = this.worktreeAnchors.get(projection);
-                if (projection.currentPlanUri !== uri || !source?.waitingForDisk || !sameStamp(source.stamp, stamp)) return projection;
+                if (source?.diskRead !== owner) return projection;
                 changed = true;
                 return this.projectWorktree(source.anchor, stamp, lines);
             });
