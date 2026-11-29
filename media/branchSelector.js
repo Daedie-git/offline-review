@@ -7,6 +7,7 @@
     let selectedWorktreeRoot = '';
     let activeIndex = -1;
     let currentValue = '';
+    let searching = false;
     let mode = 'branch';
     let currentBranch = '';
     let compareBranch = '';
@@ -103,7 +104,7 @@
         btnUncommitted.classList.toggle('active', mode === 'uncommitted');
         btnActive.classList.toggle('active', mode === 'branch');
         baseField.classList.toggle('disabled', mode === 'uncommitted');
-        activeSub.textContent = baseInput.value ? 'vs ' + baseInput.value : 'vs base';
+        activeSub.textContent = currentValue ? 'vs ' + currentValue : 'vs base';
         retryGit.hidden = !gitUnavailable && !remotesUnavailable;
         if (gitUnavailable) {
             setStatus('Git unavailable');
@@ -113,12 +114,12 @@
         if (mode === 'uncommitted') {
             setStatus('Active: ', { strong: 'uncommitted' }, ' on ', { strong: compare || '?' },
                 '. Comments stay with this review.');
-        } else if (compare && baseInput.value === compare) {
+        } else if (compare && currentValue === compare) {
             setStatus({ strong: 'Primary branch self-review' },
                 ': intentionally empty. Use Uncommitted for working-tree changes.');
         } else {
             setStatus('Active: ', { strong: compare || '?' }, ' vs ',
-                { strong: baseInput.value || '?' }, '. Saved branch reviews work from any checkout.');
+                { strong: currentValue || '?' }, '. Saved branch reviews work from any checkout.');
         }
         if (remotesUnavailable) status.append(document.createTextNode(' Remote branches unavailable.'));
     }
@@ -135,12 +136,17 @@
     btnActive.onclick = () => vscode.postMessage({ type: 'reviewActiveBranch' });
 
     baseInput.onfocus = () => {
+        searching = true;
         activeIndex = -1;
         vscode.postMessage({ type: 'refreshBranches' });
         render();
     };
     baseInput.oninput = render;
-    baseInput.onblur = () => setTimeout(hide, 150);
+    baseInput.onblur = () => {
+        searching = false;
+        baseInput.value = currentValue;
+        setTimeout(hide, 150);
+    };
     baseInput.onkeydown = event => {
         const items = [...baseDropdown.querySelectorAll('.dropdown-item')];
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -181,7 +187,7 @@
             remotesUnavailable = Boolean(msg.remotesUnavailable);
             if (msg.base !== undefined) {
                 currentValue = msg.base || '';
-                baseInput.value = currentValue;
+                if (!searching) baseInput.value = currentValue;
             }
             if (msg.mode) {
                 mode = msg.mode;

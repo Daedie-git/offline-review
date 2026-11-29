@@ -471,6 +471,125 @@ test('late repository discovery refreshes the unavailable selector before restor
     assert.equal(ui.provider.getDiffPlan().targetBranch, 'feature');
 });
 
+test('an old dropdown failure cannot mark a successful review open unavailable', async t => {
+    const ui = editor(t, repository(t));
+    await ui.activate();
+    await ui.message({ type: 'requestState' });
+    const git = built('git/gitService').GitService.prototype;
+    const list = git.getBranches;
+    const pending = gate();
+    let first = true;
+    t.mock.method(git, 'getBranches', async function (...args) {
+        if (first) { first = false; await pending.wait(); throw new Error('old list failure'); }
+        return list.apply(this, args);
+    });
+    const dropdown = ui.message({ type: 'refreshBranches' });
+    await pending.entered;
+    try {
+        assert.equal(await ui.command('reviewActiveBranch'), 'applied');
+        assert.equal(ui.state.gitUnavailable, false);
+    } finally {
+        pending.release();
+    }
+    await dropdown;
+    assert.equal(ui.state.gitUnavailable, false);
+    assert.deepEqual(ui.branches, ['feature', 'main']);
+});
+
+async function startSelectorOutage(t) {
+    const ui = editor(t, repository(t));
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const selector = (await restoring).receiver.branchSelectorProvider;
+    const git = built('git/gitService').GitService.prototype;
+    const list = git.getBranches;
+    let down = true;
+    const control = { reads: 0, read: async listNow => listNow() };
+    t.mock.method(git, 'getBranches', async function (...args) {
+        if (down) throw new Error('Git unavailable');
+        control.reads++;
+        return control.read(() => list.apply(this, args));
+    });
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.state.gitUnavailable, true);
+    down = false;
+    return { ui, selector, control };
+}
+
+test('a superseded automatic retry cannot replace a manual Retry', async t => {
+    const { ui, selector, control } = await startSelectorOutage(t);
+    const automatic = gate();
+    const manual = gate();
+    const reads = t.mock.method(selector, 'pushFullState');
+    control.read = async list => {
+        if (control.reads === 1) { await automatic.wait(); throw new Error('old outage'); }
+        if (control.reads === 2) await manual.wait();
+        return list();
+    };
+    ui.notifyGit();
+    await automatic.entered;
+    const retry = ui.message({ type: 'requestState' });
+    await manual.entered;
+    automatic.release();
+    await reads.mock.calls[0].result;
+    await new Promise(resolve => setImmediate(resolve));
+    manual.release();
+    await retry;
+    assert.equal(control.reads, 2);
+    assert.equal(ui.state.gitUnavailable, false);
+    assert.deepEqual(ui.branches, ['feature', 'main']);
+});
+
+test('a healthy selector publication drops notices coalesced during recovery', async t => {
+    const { ui, selector, control } = await startSelectorOutage(t);
+    const pending = gate();
+    control.read = async list => {
+        if (control.reads === 1) await pending.wait();
+        return list();
+    };
+    const reads = t.mock.method(selector, 'pushFullState');
+    ui.notifyGit();
+    await pending.entered;
+    for (let index = 0; index < 8; index++) ui.notifyGit();
+    pending.release();
+    await reads.mock.calls[0].result;
+    await new Promise(resolve => setImmediate(resolve));
+    ui.notifyGit();
+    assert.equal(control.reads, 1);
+    assert.equal(ui.state.gitUnavailable, false);
+});
+
+test('a dropdown focus during initial load still infers a base without replacing search text', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    seedRegistry(t, repo, { seen: true });
+    await ui.activate();
+    const git = built('git/gitService').GitService.prototype;
+    const branch = git.getCurrentBranch;
+    const pending = gate();
+    let first = true;
+    t.mock.method(git, 'getCurrentBranch', async function (...args) {
+        if (first) { first = false; await pending.wait(); }
+        return branch.apply(this, args);
+    });
+    const initial = ui.message({ type: 'requestState' });
+    await pending.entered;
+    const sidebar = renderSelector();
+    sidebar.input.onfocus();
+    sidebar.input.value = 'fea';
+    sidebar.input.oninput();
+    try {
+        await ui.message(sidebar.messages.at(-1));
+    } finally {
+        pending.release();
+    }
+    await initial;
+    sidebar.render(ui.state);
+    assert.equal(ui.state.base, 'main');
+    assert.deepEqual(ui.branches, ['feature', 'main']);
+    assert.equal(sidebar.input.value, 'fea');
+});
+
 test('an unavailable upstream lookup is distinguishable from no upstream', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
