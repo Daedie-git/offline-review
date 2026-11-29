@@ -1325,3 +1325,27 @@ test('a review deleted during the outage retry delay is not recreated by the fol
     assert.equal(nextReviews().length, 0, 'the follow honours the deletion');
     assert.notEqual(ui.provider.getDiffPlan()?.branch, 'next');
 });
+
+test('an outage interruption in one worktree does not suppress a follow in another', async t => {
+    const env = await openWorktreeComment(t, { linked: true });
+    const { repo, ui } = env;
+    const other = path.join(repo.root, '.git', 'other');
+    repo.git('worktree', 'add', '-b', 'other', other, 'feature');
+    repo.git('branch', 'next', 'feature');
+    const { registry } = seedRegistry(t, repo);
+    const destination = await registry.createUncommittedReview('next', false);
+    env.session.reviewRegistry.reloadFromDisk();
+    await interruptCommentReload(t, env); // worktree A keeps a delayed retry
+    const selecting = observe(t, 'session/reviewSession', 'ReviewSession', 'handleWorktreeSelectionChanged')();
+    await ui.message({ type: 'selectWorktree', root: other });
+    await (await selecting).result;
+    repo.git('-C', other, 'switch', '-q', 'next');
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    assert.equal(await ui.command('deleteReview', destination.id), 'applied');
+    await new Promise(resolve => setTimeout(resolve, 2300)); // A's retry expires
+    const notice = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview')();
+    ui.notifyGit();
+    await (await notice).result;
+    assert.equal(ui.provider.getDiffPlan()?.branch, repo.git('-C', other, 'branch', '--show-current').trim(),
+        'worktree B shows its own checkout');
+});

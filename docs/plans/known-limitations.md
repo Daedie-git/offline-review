@@ -194,6 +194,13 @@ computed from.
    check (however many threads) and never reads closed unannotated files.
    HEAD reconciliation's refresh of open diffs is separate.
 
+**Accepted limit (found in review, pre-existing):** if a linked checkout
+moves to a branch during a Git outage and that branch's review is deleted
+*before Git recovers*, the recovery follow can recreate it. The deletion
+cannot read the checkout, and the follow raised on recovery carries a newer
+notice than the provisional exclusion. Deleting after recovery, or during
+the retry delay, is honoured.
+
 ## Step 5 — honest selector during Git outages
 
 GitService distinguishes "Git unavailable" from detached HEAD and empty

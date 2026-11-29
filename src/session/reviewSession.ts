@@ -124,7 +124,8 @@ export class ReviewSession implements vscode.Disposable {
     private comparisonReview: Review | undefined;
     private readonly choiceTargets = new WeakMap<Work, ReadonlyMap<string, string>>();
     private readonly appliedCommentsRevisions = new Map<string, number>();
-    private readonly interruptedCommentReloads = new Set<string>();
+    /** Outage-interrupted comment reloads: review id to the worktree root it can follow. */
+    private readonly interruptedCommentReloads = new Map<string, string>();
 
     constructor(dependencies: ReviewSessionDependencies) {
         this.gitService = dependencies.gitService;
@@ -184,7 +185,7 @@ export class ReviewSession implements vscode.Disposable {
         // An outage-interrupted comment reload can follow a checkout move it
         // finds on recovery, so it is pending follow work too.
         const followPending = this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs')
-            || this.interruptedCommentReloads.size > 0;
+            || [...this.interruptedCommentReloads.values()].includes(this.gitService.getSelectedWorktreeRoot());
         if (review.mode !== 'uncommitted' || !followPending) return undefined;
         const entry: DeletionPremise = {
             root: this.gitService.getSelectedWorktreeRoot(),
@@ -672,8 +673,8 @@ export class ReviewSession implements vscode.Disposable {
         });
     }
 
-    private retryInterruptedComments(reviewId: string): RequestResult {
-        this.interruptedCommentReloads.add(reviewId);
+    private retryInterruptedComments(reviewId: string, worktreeRoot: string): RequestResult {
+        this.interruptedCommentReloads.set(reviewId, worktreeRoot);
         // Git can recover without sending another notice. Delay outside the scheduler slot.
         void this.markCommentsStale(reviewId, REFS_CHECK_MAX_WAIT_MS, true);
         return 'superseded';
@@ -695,7 +696,7 @@ export class ReviewSession implements vscode.Disposable {
         if (interrupted && plan.kind === 'worktree') {
             const checkout = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
             if (!this.ownsComparison(work, active, plan)) return 'superseded';
-            if (checkout === 'unknown') return this.retryInterruptedComments(reviewId);
+            if (checkout === 'unknown') return this.retryInterruptedComments(reviewId, plan.worktreeRoot);
             if (checkout === 'moved') {
                 this.interruptedCommentReloads.delete(reviewId);
                 // The move may have happened during the outage, unseen by the
@@ -714,7 +715,9 @@ export class ReviewSession implements vscode.Disposable {
                     return this.prepareAndApply(active, { ensureCommentsFile: false, showError: false, persistSelection: false }, work);
                 }
                 const applied = await this.reloadCommentsInPlace(active, plan, files, inputs, work, false, notice);
-                if (applied === 'checkout-unknown') return this.retryInterruptedComments(reviewId);
+                if (applied === 'checkout-unknown') {
+                    return plan.kind === 'worktree' ? this.retryInterruptedComments(reviewId, plan.worktreeRoot) : 'superseded';
+                }
                 if (applied === 'checkout-moved') return 'superseded';
                 if (applied) return 'applied';
             }
