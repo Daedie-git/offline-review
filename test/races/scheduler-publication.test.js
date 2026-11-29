@@ -577,9 +577,11 @@ test('a request during a slow deletion premise read cannot let a pending follow 
 });
 
 test('a slow deletion premise does not suppress a checkout made after the deletion', async t => {
-    // Known limit: a switch to the deleted branch *during* a slow premise
-    // read is indistinguishable from status noise on the same checkout and
-    // stays excluded until another branch or HEAD is observed.
+    // Known limit: a switch to the deleted branch before the follow pending
+    // at the deletion has run (during a slow premise read, or within the
+    // sub-second follow debounce after Delete) is indistinguishable from
+    // status noise on the same checkout, such as the deletion's own file
+    // removal, and stays excluded until another branch or HEAD is observed.
     const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
     repo.git('branch', 'next', 'feature');
     const old = await registry.createUncommittedReview('next', false);
@@ -692,4 +694,23 @@ test('a deletion on another branch than the checkout reads no HEAD', async t => 
     const before = headReads;
     await ui.command('deleteReview', old.id);
     assert.equal(headReads, before, 'the branch mismatch settles it');
+});
+
+test('an explicit open on another branch ends an old deletion exclusion', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    repo.git('branch', 'third', 'feature');
+    const next = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', next.id);
+    await pause(1500);
+    repo.git('-C', linked, 'switch', 'third');
+    assert.equal(await ui.command('reviewUncommitted'), 'applied'); // explicit open observes 'third'
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next');
 });

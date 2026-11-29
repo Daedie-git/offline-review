@@ -476,6 +476,9 @@ export class ReviewSession implements vscode.Disposable {
             if (work.intent?.kind === 'checkout' && work.intent.excluded.has(comparisonIdentity(branch, base))) {
                 return 'superseded';
             }
+            // An explicit open observed this checkout's branch: exclusions made
+            // there for another branch end.
+            this.expireExclusions(this.gitService.getSelectedWorktreeRoot(), branch);
             const review = base ? await this.getOrCreateBranchReview(base, branch, work)
                 : await this.getOrCreateUncommittedReview(branch, work);
             if (!work.current) return 'superseded';
