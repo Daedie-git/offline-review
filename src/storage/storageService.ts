@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as crypto from 'crypto';
 import * as path from 'path';
 import {
     CommentFileDiscovery,
@@ -11,7 +12,7 @@ import {
     ReviewThreadTarget,
 } from '../types';
 import { LocalPrManager } from '../services/localPrManager';
-import { isFullObjectId, isRecord, isUuid } from '../util/guards';
+import { isFullObjectId, isMissing, isRecord, isUuid } from '../util/guards';
 import { OwnWriteTracker } from '../util/ownWrites';
 import { writeFileAtomic } from '../util/atomicWrite';
 
@@ -57,8 +58,9 @@ export class StorageService {
 
         const filePath = this.localPrManager.getCommentsFilePath(review);
         try {
-            if (fs.existsSync(filePath)) {
-                const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            const contents = this.readCommentsFile(filePath);
+            if (contents !== undefined) {
+                const parsed: unknown = JSON.parse(contents.toString('utf8'));
                 if (isCurrentCommentsFile(parsed)) {
                     return parsed;
                 }
@@ -71,6 +73,20 @@ export class StorageService {
         return this.createCommentsShell(review);
     }
 
+    /** Read a comments file (undefined when absent), noting the bytes for watch classification. */
+    private readCommentsFile(filePath: string): Buffer | undefined {
+        let contents: Buffer | undefined;
+        try {
+            contents = fs.readFileSync(filePath);
+        } catch (error: unknown) {
+            if (!isMissing(error)) {
+                throw error;
+            }
+        }
+        this.ownWrites.observe(filePath, contents);
+        return contents;
+    }
+
     /** Mutations must never replace a present malformed or unsupported file. */
     private loadCommentsForMutation(reviewId: string): CommentsFile {
         const review = this.localPrManager.getReviewById(reviewId);
@@ -78,11 +94,13 @@ export class StorageService {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
         }
         const filePath = this.localPrManager.getCommentsFilePath(review);
-        if (!fs.existsSync(filePath)) {
-            return this.createCommentsShell(review);
-        }
+        let contents: Buffer | undefined;
         try {
-            const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            contents = this.readCommentsFile(filePath);
+            if (contents === undefined) {
+                return this.createCommentsShell(review);
+            }
+            const parsed: unknown = JSON.parse(contents.toString('utf8'));
             if (isCurrentCommentsFile(parsed)) {
                 return parsed;
             }
@@ -105,9 +123,9 @@ export class StorageService {
 
         // Empty comments remove only this review's UUID-owned file/directory.
         if (comments.threads.length === 0) {
-            this.ownWrites.recordDeletion(filePath);
             if (fs.existsSync(filePath)) {
                 fs.unlinkSync(filePath);
+                this.ownWrites.recordDeletion(filePath);
                 const reviewDir = path.dirname(filePath);
                 if (fs.existsSync(reviewDir) && fs.readdirSync(reviewDir).length === 0) {
                     fs.rmdirSync(reviewDir);
@@ -151,8 +169,8 @@ export class StorageService {
         if (!fs.existsSync(filePath)) {
             return false;
         }
-        this.ownWrites.recordDeletion(filePath);
         fs.unlinkSync(filePath);
+        this.ownWrites.recordDeletion(filePath);
         const reviewDir = path.dirname(filePath);
         if (fs.existsSync(reviewDir) && fs.readdirSync(reviewDir).length === 0) {
             fs.rmdirSync(reviewDir);

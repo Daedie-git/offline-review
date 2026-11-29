@@ -440,7 +440,7 @@ test('review watcher recognises own hash and absence, forgetting them after exte
     watcher.notify(review.id, commentsPath);
     storage.deleteCommentsForReview(review.id);
     await settle();
-    assert.equal(refreshes, 3, 'an own write after an external event supersedes the pending refresh');
+    assert.equal(refreshes, 4, 'a local write during the debounce does not cancel the external refresh');
     watcher.dispose();
 });
 
@@ -960,4 +960,53 @@ test('a failed review comments write leaves the previous file intact and no temp
         []
     );
     assert.equal(storage.isOwnWrite(commentsPath), true, 'the failed write did not replace the own-write record');
+});
+
+test('a read that sees external bytes forgets the own-write record before an A/B/A revert', async () => {
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'A', 'tester', 'line');
+    const commentsPath = path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    );
+    const bytesA = fs.readFileSync(commentsPath);
+    const externalB = JSON.parse(bytesA.toString('utf8'));
+    externalB.threads[0].comments[0].body = 'B';
+    fs.writeFileSync(commentsPath, JSON.stringify(externalB, null, 2));
+    // A transition preparation reads B before any watcher event arrives...
+    assert.equal(storage.loadCommentsForReview(review.id).threads[0].comments[0].body, 'B');
+    // ...then the external writer restores A, and only now are events delivered.
+    fs.writeFileSync(commentsPath, bytesA);
+    const { ReviewCommentsWatcherCoordinator } = built('services/reviewCommentsWatcherCoordinator');
+    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => {}, 2);
+    const revision = storage.getReviewRevision(review.id);
+    watcher.notify(review.id, commentsPath);
+    watcher.dispose();
+    assert.equal(
+        storage.getReviewRevision(review.id),
+        revision + 1,
+        'the revert is external, so the preparation that consumed B is invalidated'
+    );
+});
+
+test('a failed comments deletion does not claim a later external deletion', async () => {
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'kept', 'tester', 'line');
+    const commentsPath = path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    );
+    const originalUnlink = fs.unlinkSync;
+    fs.unlinkSync = () => {
+        const error = new Error('permission denied');
+        error.code = 'EACCES';
+        throw error;
+    };
+    try {
+        assert.throws(() => storage.deleteCommentsForReview(review.id), /permission denied/);
+    } finally {
+        fs.unlinkSync = originalUnlink;
+    }
+    fs.unlinkSync(commentsPath);
+    assert.equal(storage.isOwnWrite(commentsPath), false, 'the later deletion is external');
 });

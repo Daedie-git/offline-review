@@ -256,10 +256,12 @@ export class WorkspaceCommentStorage {
                 this.recoverInterruptedSave(recoveryEntries, directory);
             }
             if (!pathEntryExists(storePath)) {
+                this.ownWrites.observe(this.filePath, undefined);
                 return { comments: { version: 1, threads: [] }, fingerprint: ABSENT_FINGERPRINT };
             }
             assertOrdinaryPath(storePath, 'file');
             const { contents, parsed } = this.readAndValidate(storePath);
+            this.ownWrites.observe(this.filePath, contents);
             return { comments: parsed, fingerprint: hash(contents) };
         } finally {
             if (!heldDirectory) {

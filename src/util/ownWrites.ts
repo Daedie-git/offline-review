@@ -25,6 +25,20 @@ export class OwnWriteTracker {
         this.expected.set(fsPath, ABSENT);
     }
 
+    /**
+     * Note bytes this process just read (`undefined` for absence). If they are
+     * not what it last wrote, someone else changed the path, and the record is
+     * forgotten: a later revert to the old bytes must count as external, even
+     * when its watcher events arrive only after that revert.
+     */
+    observe(fsPath: string, contents: Buffer | undefined): void {
+        const expected = this.expected.get(fsPath);
+        if (expected !== undefined
+            && expected !== (contents === undefined ? ABSENT : hash(contents))) {
+            this.expected.delete(fsPath);
+        }
+    }
+
     /** True while `fsPath` is exactly as this process last left it. */
     isOwnWrite(fsPath: string): boolean {
         const expected = this.expected.get(fsPath);

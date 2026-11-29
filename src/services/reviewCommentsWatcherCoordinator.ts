@@ -23,10 +23,9 @@ export class ReviewCommentsWatcherCoordinator {
         }
         this.timers.set(fsPath, setTimeout(() => {
             this.timers.delete(fsPath);
-            // An own write since the event already reflects the newest state.
-            if (!this.storageService.isOwnWrite(fsPath)) {
-                this.refresh(reviewId);
-            }
+            // Always reload: a local mutation since the event updates only what
+            // it touched, not the external change that started the timer.
+            this.refresh(reviewId);
         }, this.debounceMs));
     }
 

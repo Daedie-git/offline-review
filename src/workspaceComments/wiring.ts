@@ -60,10 +60,9 @@ export class WorkspaceCommentsWatcherCoordinator {
         }
         this.timer = setTimeout(() => {
             this.timer = undefined;
-            // An own write since the event already reflects the newest state.
-            if (!this.storage.isOwnWrite(fsPath)) {
-                this.refresh();
-            }
+            // Always reload: a local mutation since the event updates only what
+            // it touched, not the external change that started the timer.
+            this.refresh();
         }, this.debounceMs);
     }
 

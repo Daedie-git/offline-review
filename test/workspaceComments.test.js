@@ -1309,3 +1309,23 @@ test('workspace exact projections are read-only, cached, and hide stale or ambig
     provider.dispose();
     controller.dispose();
 });
+
+test('a local workspace mutation during the debounce keeps the refresh for an external change', async () => {
+    const { workspace, resolver, storage } = fixture();
+    write(workspace, 'src/race.ts', 'race\n');
+    const thread = storage.addThread('src/race.ts', 0, 0, 'race', 'original', 'tester');
+    const { WorkspaceCommentStorage } = built('workspaceComments/storage');
+    const { WorkspaceCommentsWatcherCoordinator } = built('workspaceComments/wiring');
+    // Another window replies through its own storage instance.
+    const otherWindow = new WorkspaceCommentStorage(workspace, resolver);
+    otherWindow.addReply(thread.id, 'from another window', 'other');
+    let refreshes = 0;
+    const watcher = new WorkspaceCommentsWatcherCoordinator(storage, () => refreshes++, 2);
+    watcher.notify(storage.filePath);
+    // This window resolves the thread before the debounce fires.
+    storage.resolveThread(thread.id);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    watcher.dispose();
+    assert.equal(refreshes, 1, 'the other window\'s reply is still reloaded');
+    assert.equal(storage.load().threads[0].comments.length, 2);
+});
