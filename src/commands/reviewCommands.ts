@@ -182,6 +182,8 @@ export function registerReviewCommands({
                         if (transitionCoordinator.isCurrent(generation)) {
                             vscode.window.showErrorMessage(`Could not refresh comparison: ${errorMessage(error)}`);
                         }
+                    } finally {
+                        session.settleTransition(generation);
                     }
                     return;
                 }
@@ -374,14 +376,15 @@ export function registerReviewCommands({
                 if (answer !== 'Delete') {
                     return;
                 }
-                transitionCoordinator.beginTransition();
+                const generation = transitionCoordinator.beginTransition();
                 storageService.deleteCommentsForReview(reviewId);
                 if (reviewRegistry.getActiveReview()?.id === reviewId) {
                     await session.transitionToReview(review, {
                         ensureCommentsFile: false,
-                    });
+                    }, generation);
                 } else {
                     reviewCommentsProvider.refresh();
+                    session.settleTransition(generation);
                 }
             }
         );

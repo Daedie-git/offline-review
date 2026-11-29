@@ -1275,25 +1275,29 @@ test('a stale reload whose read fails does not retry in a loop', async () => {
     session.dispose();
 });
 
-test('a stale uncommitted review reloads by a full transition, only when nothing is pending', async () => {
+test('a stale uncommitted review reloads in place and refreshes its open documents', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
     const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
     state.plan = { kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload' };
-    const transitions = [];
-    session.prepareAndApply = async (review, _options, generation) => {
-        transitions.push(review.id);
-        session.noteCommentsApplied(review.id, state.revision);
-        return transitionCoordinator.isCurrent(generation);
-    };
-    transitionCoordinator.beginTransition(); // a user request is still unsettled
-    state.revision = 1;
+    const generation = transitionCoordinator.currentGeneration;
     session.markCommentsStale('review-a');
     await ticks();
-    assert.deepEqual(transitions, [], 'no generation is reserved over the pending request');
-    session.settle(transitionCoordinator.currentGeneration); // it finishes
-    await new Promise(resolve => setTimeout(resolve, 230));
-    assert.deepEqual(transitions, ['review-a']);
-    assert.equal(state.applied.length, 0, 'documents and anchors come from one fresh transition');
+    assert.equal(state.applied.length, 1);
+    assert.deepEqual(state.contentRefreshes, ['/tmp/offline-review-stale-reload']);
+    assert.equal(transitionCoordinator.currentGeneration, generation, 'no transition, no registry write');
+    session.dispose();
+});
+
+test('a detached checkout in branch mode leaves the session idle', () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a', mode: 'branch' });
+    session.gitService.isLocalWorktreeSelected = () => true;
+    session.gitService.getSelectedWorktreeRoot = () => '/tmp/offline-review-stale-reload';
+    session.reviewRegistry.getActiveMode = () => 'branch';
+    session.gitFileContentProvider.refreshAllWorkingTree = () => {};
+    assert.ok(state.active);
+    session.handleCheckoutChanged({ previousBranch: 'feature', branch: undefined });
+    assert.equal(session.isIdle(), true, 'its reservation is settled, so background refreshes are not blocked');
     session.dispose();
 });
 

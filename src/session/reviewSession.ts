@@ -82,6 +82,8 @@ export class ReviewSession implements vscode.Disposable {
     private staleReloadRunning = false;
     private staleReloadTimer: ReturnType<typeof setTimeout> | undefined;
     private refsCheckTimer: ReturnType<typeof setTimeout> | undefined;
+    /** A ref check found the session busy; run it when the request settles. */
+    private refsCheckDeferred = false;
     private disposed = false;
 
     constructor(dependencies: ReviewSessionDependencies) {
@@ -106,6 +108,8 @@ export class ReviewSession implements vscode.Disposable {
 
     dispose(): void {
         this.disposed = true;
+        // Supersede in-flight preparations so none publishes after teardown.
+        this.transitionCoordinator.beginTransition();
         this.staleReviews.clear();
         this.appliedCommentsRevisions.clear();
         if (this.staleReloadTimer) {
@@ -165,7 +169,7 @@ export class ReviewSession implements vscode.Disposable {
         const generation = reservedGeneration ?? this.transitionCoordinator.beginTransition();
         const result = await this.prepareAndApply(review, options, generation);
         if (result !== 'pending') {
-            this.settle(generation);
+            this.settleTransition(generation);
         }
         return result;
     }
@@ -176,9 +180,13 @@ export class ReviewSession implements vscode.Disposable {
      * preparing, waiting on a retry or on a dialog, and background refreshes
      * must not reserve a newer generation over it.
      */
-    private settle(generation: number): void {
+    settleTransition(generation: number): void {
         if (this.transitionCoordinator.isCurrent(generation)) {
             this.settledGeneration = generation;
+            if (this.refsCheckDeferred) {
+                this.refsCheckDeferred = false;
+                this.handleRepositoryStateChanged();
+            }
         }
     }
 
@@ -234,6 +242,9 @@ export class ReviewSession implements vscode.Disposable {
                 return false;
             }
 
+            if (this.disposed) {
+                return false;
+            }
             const { prepared, currentBranch, preparedComments } = guarded.value;
             if (options.ensureCommentsFile !== false) {
                 this.storageService.ensureCommentsFileForReview(review.id);
@@ -308,7 +319,7 @@ export class ReviewSession implements vscode.Disposable {
         this.reviewCommentsProvider.refresh();
         this.fileDecorationProvider.refresh();
         if (preserveComparison) {
-            this.settle(generation);
+            this.settleTransition(generation);
             return;
         }
         const currentBranch = await this.gitService.getCurrentBranch();
@@ -319,7 +330,7 @@ export class ReviewSession implements vscode.Disposable {
                 mode: this.reviewRegistry.getActiveMode(),
             });
         }
-        this.settle(generation);
+        this.settleTransition(generation);
     }
 
     private async getOrCreateUncommittedReview(branch: string): Promise<Review> {
@@ -363,7 +374,7 @@ export class ReviewSession implements vscode.Disposable {
                     'Offline Review: no current Git branch (detached HEAD?).'
                 );
             }
-            this.settle(generation);
+            this.settleTransition(generation);
             return 'failed';
         }
         try {
@@ -375,7 +386,7 @@ export class ReviewSession implements vscode.Disposable {
                 if (found && !options.quiet) {
                     vscode.window.showWarningMessage(found.warning);
                 }
-                this.settle(generation);
+                this.settleTransition(generation);
                 return 'failed';
             }
             const { review } = found;
@@ -404,7 +415,7 @@ export class ReviewSession implements vscode.Disposable {
                     `Could not open ${failureLabel}: ${errorMessage(error)}`
                 );
             }
-            this.settle(generation);
+            this.settleTransition(generation);
             return 'failed';
         }
     }
@@ -527,7 +538,19 @@ export class ReviewSession implements vscode.Disposable {
             }
         }
         // Cancelled, or the checkout failed: this request is over.
-        this.settle(generation);
+        this.settleTransition(generation);
+    }
+
+    /**
+     * The repository opened after startup gave up waiting. Restore only if
+     * the user has not meanwhile established a comparison or started a
+     * request: an explicit action always wins over the late restore.
+     */
+    async restoreLate(): Promise<void> {
+        if (this.disposed || !this.isIdle() || this.changedFilesProvider.getDiffPlan()) {
+            return;
+        }
+        await this.restore();
     }
 
     /** Explicit refresh: reload the active review's comments now. */
@@ -594,9 +617,7 @@ export class ReviewSession implements vscode.Disposable {
         this.staleReloadRunning = true;
         let reloaded: boolean;
         try {
-            reloaded = plan.kind === 'branch'
-                ? await this.reloadCommentsInPlace(active, plan, prepared.files)
-                : await this.reloadByIdleTransition(active);
+            reloaded = await this.reloadCommentsInPlace(active, plan, prepared.files);
         } catch {
             // A failed read is not a race, and retrying it would loop. Drop
             // only what it attempted; a newer notice still reloads.
@@ -613,9 +634,10 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     /**
-     * Branch documents are immutable Git objects, so only the comments need
-     * re-reading: no new generation, no new plan, nothing superseded.
-     * Returns false when something moved during the read.
+     * Re-read only the comments of the applied plan: no new generation, no
+     * new plan and no registry write, so nothing is superseded, open diffs
+     * stay valid and other windows' selections are untouched. Returns false
+     * when something moved during the read.
      */
     private async reloadCommentsInPlace(
         active: Review,
@@ -623,7 +645,10 @@ export class ReviewSession implements vscode.Disposable {
         files: PreparedDiffState['files']
     ): Promise<boolean> {
         const generation = this.transitionCoordinator.currentGeneration;
-        const inputs = this.transitionCoordinator.captureInputs(active.id);
+        const inputs = this.transitionCoordinator.captureInputs(
+            active.id,
+            plan.kind === 'worktree' ? plan.worktreeRoot : undefined
+        );
         const comments = await this.reviewAnchorResolver.prepare(plan, files);
         if (this.disposed
             || !this.transitionCoordinator.isCurrent(generation)
@@ -632,32 +657,17 @@ export class ReviewSession implements vscode.Disposable {
             || this.reviewRegistry.getActiveReview()?.id !== active.id) {
             return false;
         }
+        if (plan.kind === 'worktree') {
+            // Show open working-tree documents with the bytes on disk now, which
+            // the anchors were just resolved against. (A file changing between
+            // the two reads can still mismatch, as with any transition.)
+            this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
+        }
         this.reviewAnchorResolver.applyPreparedState(comments);
         this.commentController.loadAllThreads(plan, comments);
         this.noteCommentsApplied(active.id, inputs.commentsRevision);
         this.refreshCommentUi();
         return true;
-    }
-
-    /**
-     * Working-tree documents can change under the reader, so an uncommitted
-     * review reloads through a full transition (fresh documents and anchors
-     * from one preparation), but only when no other request is unsettled.
-     */
-    private async reloadByIdleTransition(active: Review): Promise<boolean> {
-        if (!this.isIdle()) {
-            return false;
-        }
-        const generation = this.transitionCoordinator.beginTransition();
-        const result = await this.transitionToReview(active, {
-            ensureCommentsFile: false,
-            showError: false,
-        }, generation);
-        if (result === false && this.transitionCoordinator.isCurrent(generation)) {
-            // Failed outright (not superseded): handled like a failed read.
-            throw new Error('Reloading the review failed');
-        }
-        return result !== false;
     }
 
     private scheduleStaleReload(): void {
@@ -688,7 +698,9 @@ export class ReviewSession implements vscode.Disposable {
         // Change one endpoint only: keep the saved review's target even when
         // another branch is checked out.
         const base = this.branchSelectorProvider.getSourceBranch();
-        if (!base || base === active.baseBranch) {
+        // Reselecting the shown base is a no-op only if no other change is
+        // pending; otherwise it must win over that change.
+        if (!base || (base === active.baseBranch && this.isIdle())) {
             return;
         }
         const generation = this.transitionCoordinator.beginTransition();
@@ -696,7 +708,9 @@ export class ReviewSession implements vscode.Disposable {
             const review = await this.getOrCreateBranchReview(base, active.targetBranch);
             await this.transitionToReview(review, {}, generation);
         } catch (error: unknown) {
-            this.settle(generation);
+            this.settleTransition(generation);
+            // Keep the selector describing the comparison that is shown.
+            this.branchSelectorProvider.setSourceBranch(active.baseBranch);
             vscode.window.showErrorMessage(
                 `Could not compare against ${base}: ${errorMessage(error)}`
             );
@@ -740,7 +754,7 @@ export class ReviewSession implements vscode.Disposable {
         }
         if (!this.isIdle()) {
             // A request is still preparing; check its result once it settles.
-            this.handleRepositoryStateChanged();
+            this.refsCheckDeferred = true;
             return;
         }
         const active = this.reviewRegistry.getActiveReview();
@@ -757,10 +771,19 @@ export class ReviewSession implements vscode.Disposable {
             resolve(plan.baseBranch, plan.baseCommit),
             resolve(plan.targetBranch, plan.targetCommit),
         ]);
-        if (!this.disposed
-            && this.transitionCoordinator.isCurrent(generation)
-            && this.isIdle()
-            && this.changedFilesProvider.getDiffPlan() === plan
+        if (this.disposed) {
+            return;
+        }
+        if (!this.transitionCoordinator.isCurrent(generation) || !this.isIdle()) {
+            // Something started meanwhile: discard this result, not the notice.
+            if (this.isIdle()) {
+                this.handleRepositoryStateChanged();
+            } else {
+                this.refsCheckDeferred = true;
+            }
+            return;
+        }
+        if (this.changedFilesProvider.getDiffPlan() === plan
             && (baseCommit !== plan.baseCommit || targetCommit !== plan.targetCommit)) {
             await this.transitionToReview(active, { showError: false });
         }
@@ -878,13 +901,15 @@ export class ReviewSession implements vscode.Disposable {
         if (!branch) {
             // Reserve immediately so any in-flight transition for the former
             // branch cannot publish after the checkout becomes detached.
-            this.transitionCoordinator.beginTransition();
+            const generation = this.transitionCoordinator.beginTransition();
             if (this.reviewRegistry.getActiveMode() === 'uncommitted') {
-                void this.clearReviewUi();
+                void this.clearReviewUi(generation);
                 void vscode.window.showWarningMessage(
                     'Offline Review: uncommitted reviews are unavailable while HEAD is detached. '
                         + 'Check out a branch to continue.'
                 );
+            } else {
+                this.settleTransition(generation);
             }
             return;
         }

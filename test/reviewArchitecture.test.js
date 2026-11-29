@@ -1978,7 +1978,7 @@ test('a ref check waits while a user request is unsettled, and survives a delete
     session.handleRepositoryStateChanged();
     await new Promise(resolve => setTimeout(resolve, 560));
     assert.deepEqual(calls, [], 'no generation is reserved over the pending request');
-    session.settle(coordinator.currentGeneration);
+    session.settleTransition(coordinator.currentGeneration);
     await new Promise(resolve => setTimeout(resolve, 560));
     assert.deepEqual(calls, [['transition', 'r', { showError: false }]],
         'the surviving endpoint is followed even though the other was deleted');
@@ -2018,4 +2018,80 @@ test('first use ends with the first registry change, so a cleared review is not 
     registry.deleteReview(review.id);
     assert.equal(registry.listReviews().length, 0);
     assert.equal(registry.isFirstUse(), false);
+});
+
+test('reselecting the shown base cancels a base change that is still pending', async () => {
+    installVscodeMock('/tmp/offline-review-reselect');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const { session, calls } = bugFixSession({ registry: { active: saved } });
+    session.getOrCreateBranchReview = async base => ({ ...saved, id: base, baseBranch: base });
+    session.transitionCoordinator.beginTransition(); // origin/main is still preparing
+    session.branchSelectorProvider.getSourceBranch = () => 'main';
+    await session.handleBaseSelected();
+    assert.deepEqual(calls, [['transition', 'main', {}]], 'the latest choice reserves the winning generation');
+});
+
+test('a base change that cannot be applied puts the selector back on the shown base', async () => {
+    installVscodeMock('/tmp/offline-review-deleted-target');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'deleted' };
+    const { session } = bugFixSession({ registry: { active: saved } });
+    let shownBase;
+    session.branchSelectorProvider.getSourceBranch = () => 'origin/main';
+    session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
+    session.getOrCreateBranchReview = async () => { throw new Error('fatal: Needed a single revision'); };
+    await session.handleBaseSelected();
+    assert.equal(shownBase, 'main');
+});
+
+test('a late repository open does not replace a comparison the user already has', async () => {
+    installVscodeMock('/tmp/offline-review-late-restore');
+    const { session, calls } = bugFixSession({
+        registry: { firstUse: false },
+        changedFilesProvider: { getDiffPlan: () => ({ kind: 'worktree', reviewId: 'kept' }) },
+    });
+    let restored = 0;
+    session.restore = async () => { restored++; };
+    await session.restoreLate();
+    assert.equal(restored, 0, 'an established comparison (even after Clear) stays');
+    session.changedFilesProvider.getDiffPlan = () => undefined;
+    session.transitionCoordinator.beginTransition(); // a user request is in flight
+    await session.restoreLate();
+    assert.equal(restored, 0, 'an in-flight user request wins');
+    session.settleTransition(session.transitionCoordinator.currentGeneration);
+    await session.restoreLate();
+    assert.equal(restored, 1);
+    assert.deepEqual(calls, []);
+});
+
+test('a ref check deferred by a pending request runs when that request settles', async () => {
+    installVscodeMock('/tmp/offline-review-refs-deferred');
+    const review = { id: 'r', mode: 'branch', baseBranch: 'origin/main', targetBranch: 'feature' };
+    const plan = {
+        kind: 'branch', reviewId: 'r', baseBranch: 'origin/main', targetBranch: 'feature',
+        baseCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40),
+    };
+    let release;
+    const lookups = [];
+    const { session, calls } = bugFixSession({
+        registry: { active: review },
+        gitService: {
+            getCommitHash: ref => {
+                lookups.push(ref);
+                return ref === 'origin/main' && lookups.length === 1
+                    ? new Promise(resolve => { release = () => resolve('c'.repeat(40)); })
+                    : Promise.resolve(ref === 'origin/main' ? 'c'.repeat(40) : 'b'.repeat(40));
+            },
+        },
+        changedFilesProvider: { getDiffPlan: () => plan },
+    });
+    session.handleRepositoryStateChanged();
+    await new Promise(resolve => setTimeout(resolve, 520));
+    const generation = session.transitionCoordinator.beginTransition(); // a dialog opens...
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, [], 'the outdated lookup is discarded');
+    session.settleTransition(generation); // ...and is cancelled
+    await new Promise(resolve => setTimeout(resolve, 560));
+    assert.deepEqual(calls, [['transition', 'r', { showError: false }]], 'the notice was kept');
+    session.dispose();
 });

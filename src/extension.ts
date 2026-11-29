@@ -242,7 +242,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             void session.handleHeadChanged();
         }),
         gitService.onDidOpenRepositoryLate(() => {
-            void session.restore();
+            void session.restoreLate();
         }),
         branchSelectorProvider.onDidSelectBranches(() => {
             void session.handleBaseSelected();
