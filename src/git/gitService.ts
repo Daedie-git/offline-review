@@ -195,13 +195,24 @@ export class GitService {
     private _lastBranch: string | undefined;
     private _lastCommit: string | undefined;
 
-    constructor(private readonly context: vscode.ExtensionContext) {
-        this.localWorkspaceRoot = normalizeRoot(
-            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ''
-        );
+    private readonly disposables: vscode.Disposable[] = [
+        this._onDidChangeWorktreeSelection,
+        this._onDidChangeBranch,
+        this._onDidChangeCheckout,
+        this._onDidChangeHead,
+    ];
+
+    /** @param workspaceRoot The workspace folder the extension was opened on. */
+    constructor(workspaceRoot: string) {
+        this.localWorkspaceRoot = normalizeRoot(workspaceRoot);
         this.localWorktreeRoot = this.localWorkspaceRoot;
         this.selectedWorktreeRoot = this.localWorkspaceRoot;
-        this.context.subscriptions.push(this._onDidChangeWorktreeSelection);
+    }
+
+    dispose(): void {
+        for (const disposable of this.disposables.splice(0)) {
+            disposable.dispose();
+        }
     }
 
     async initialize(): Promise<boolean> {
@@ -286,7 +297,7 @@ export class GitService {
                 this._onDidChangeHead.fire();
             }
         });
-        this.context.subscriptions.push(disposable);
+        this.disposables.push(disposable);
     }
 
     getLocalWorkspaceRoot(): string {

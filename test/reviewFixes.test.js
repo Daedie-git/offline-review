@@ -210,7 +210,7 @@ test('subfolder workspaces exclude storage from tracked, untracked, branch, and 
     git('-c', 'user.name=Review Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'initial');
     const { GitService } = built('git/gitService');
     const { LocalPrManager } = built('services/localPrManager');
-    const service = new GitService({ subscriptions: [] });
+    const service = new GitService(workspace);
     await service.initializeLocalWorktreeRoot();
     const manager = new LocalPrManager(service, workspace);
     const review = await manager.createUncommittedReview('main');

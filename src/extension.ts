@@ -55,7 +55,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
     }
 
-    const gitService = new GitService(context);
+    const gitService = new GitService(workspaceRoot);
+    context.subscriptions.push(gitService);
     const localPrManager = new LocalPrManager(gitService, workspaceRoot);
     const storageService = new StorageService(localPrManager);
     const transitionCoordinator = new ReviewTransitionCoordinator(storageService);

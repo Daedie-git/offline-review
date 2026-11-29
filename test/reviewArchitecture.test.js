@@ -127,8 +127,7 @@ test('branch plans exclude worktree edits while worktree plans include them', as
     const firstFeatureCommit = commit(repository, 'feature');
 
     const { GitService } = built('git/gitService');
-    const context = { subscriptions: [] };
-    const service = new GitService(context);
+    const service = new GitService(repository);
     service.repo = repositoryState('feature', ['main', 'feature']);
 
     const branchReview = {
@@ -218,7 +217,7 @@ test('linked worktree selection drives both modes and prepared URIs retain their
     write(repository, 'local-dirty.txt', 'uncommitted in Local\n');
 
     const { GitService, parseDiffDocumentUri, parseWorktreeList } = built('git/gitService');
-    const service = new GitService({ subscriptions: [] });
+    const service = new GitService(repository);
     assert.equal(service.getSelectedWorktreeRoot(), repository, 'Local is the session default');
 
     const listed = await service.listWorktrees();
@@ -319,7 +318,7 @@ test('linked worktree selection drives both modes and prepared URIs retain their
         ''
     );
 
-    const reactivatedService = new GitService({ subscriptions: [] });
+    const reactivatedService = new GitService(repository);
     assert.equal(reactivatedService.getSelectedWorktreeRoot(), repository);
 });
 
@@ -330,7 +329,7 @@ test('overlapping worktree selections keep the latest requested checkout', async
     installVscodeMock(local);
 
     const { GitService } = built('git/gitService');
-    const service = new GitService({ subscriptions: [] });
+    const service = new GitService(local);
     const info = root => ({
         root,
         headCommit: 'a'.repeat(40),
@@ -478,8 +477,7 @@ test('checkout events include same-commit detach and reattach transitions', () =
     };
 
     const { GitService } = built('git/gitService');
-    const context = { subscriptions: [] };
-    const service = new GitService(context);
+    const service = new GitService('/tmp/offline-review-checkout-test');
     service.repo = repository;
     service.trackBranchChanges();
 
@@ -505,9 +503,7 @@ test('checkout events include same-commit detach and reattach transitions', () =
     checkoutDisposable.dispose();
     branchDisposable.dispose();
     headDisposable.dispose();
-    for (const disposable of context.subscriptions) {
-        disposable.dispose();
-    }
+    service.dispose();
 });
 
 test('latest applied branch tips persist as fallbacks after target deletion', async () => {
@@ -525,7 +521,7 @@ test('latest applied branch tips persist as fallbacks after target deletion', as
 
     const { GitService } = built('git/gitService');
     const { LocalPrManager } = built('services/localPrManager');
-    const service = new GitService({ subscriptions: [] });
+    const service = new GitService(repository);
     service.repo = repositoryState('feature', ['main', 'feature']);
     const manager = new LocalPrManager(service, repository);
     const review = await manager.createBranchReview('main', 'feature', false);

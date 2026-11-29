@@ -652,7 +652,7 @@ test('GitService content results distinguish empty and unavailable immutable/wor
     write(repository, 'empty.txt', '');
     const commitId = commit(repository, 'empty');
     const { GitService } = built('git/gitService');
-    const service = new GitService({ subscriptions: [] });
+    const service = new GitService(repository);
     service.repo = repositoryState(['main']);
 
     assert.deepEqual(
@@ -704,7 +704,7 @@ test('real Git branch projections reanchor modified and original sides without w
     const { LocalPrManager } = built('services/localPrManager');
     const { StorageService } = built('storage/storageService');
     const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
-    const service = new GitService({ subscriptions: [] });
+    const service = new GitService(repository);
     service.repo = repositoryState(['main', 'feature']);
     const manager = new LocalPrManager(service, repository);
     const review = await manager.createBranchReview('main', 'feature', false);
@@ -769,7 +769,7 @@ test('linked-worktree content reads the prepared root and becomes unavailable wh
     write(linkedRoot, 'same.txt', 'linked current\n');
 
     const { GitService } = built('git/gitService');
-    const service = new GitService({ subscriptions: [] });
+    const service = new GitService(repository);
     await service.selectWorktree(linkedRoot);
     const review = {
         id: '44444444-4444-4444-8444-444444444444', mode: 'uncommitted',
