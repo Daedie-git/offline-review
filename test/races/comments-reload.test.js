@@ -1,0 +1,191 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { test } = require('node:test');
+const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
+
+const watchReload = t => observe(t, 'session/reviewSession', 'ReviewSession', 'reloadStaleComments');
+
+function worktreeThread(storage, plan, file, line = 'number one') {
+    return storage.addThread(plan.reviewId, {
+        kind: 'worktree', reviewId: plan.reviewId, planId: plan.planId,
+        headCommit: plan.headCommit, filePath: file,
+    }, file, 0, 0, 'from another window', 'Reviewer', line);
+}
+
+for (const scenario of ['new file', 'linked checkout', 'distinct paths', 'mode switch', 'checkbox']) {
+    test(`an external comments reload handles ${scenario}`, { timeout: 1900 }, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        const linkedRoot = path.join(repo.root, '.git', 'linked');
+        const linked = scenario === 'linked checkout';
+        const distinct = scenario === 'distinct paths';
+        if (linked) {
+            repo.git('worktree', 'add', '-b', 'linked', linkedRoot, 'feature');
+            fs.writeFileSync(path.join(linkedRoot, 'draft.txt'), 'number one\n');
+        } else if (distinct) {
+            repo.write('a\nadded::b', 'old\n');
+        } else {
+            repo.write('base.txt', 'dirty tracked\n');
+        }
+        await ui.activate();
+        if (linked) {
+            const switching = observe(t, 'session/reviewSession', 'ReviewSession', 'handleWorktreeSelectionChanged')();
+            await ui.message({ type: 'selectWorktree', root: linkedRoot });
+            await (await switching).result;
+        }
+        await ui.command('reviewUncommitted');
+        const previous = ui.provider.getDiffPlan();
+        const { registry } = seedRegistry(t, repo);
+        const { StorageService } = built('storage/storageService');
+        const storage = new StorageService(registry);
+        const file = distinct ? 'a' : 'draft.txt';
+        if (distinct) {
+            fs.unlinkSync(path.join(repo.root, 'a\nadded::b'));
+            repo.write('b', 'b\n');
+        }
+        if (!linked) repo.write(file, 'number one\n');
+        worktreeThread(storage, previous, file);
+        if (linked) repo.git('-C', linkedRoot, 'switch', '--detach', 'main');
+        const scan = gate();
+        if (scenario === 'mode switch' || scenario === 'checkbox') {
+            const git = built('git/gitService').GitService.prototype;
+            const original = git.getChangedFiles;
+            let first = true;
+            t.mock.method(git, 'getChangedFiles', async function (plan, ...args) {
+                const result = await original.call(this, plan, ...args);
+                if (first && plan.kind === 'worktree') { first = false; await scan.wait(); }
+                return result;
+            });
+        }
+        const reloading = watchReload(t)();
+        ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
+        if (scenario === 'mode switch' || scenario === 'checkbox') {
+            await scan.entered;
+            if (scenario === 'mode switch') await ui.command('reviewActiveBranch');
+            else ui.check(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'base.txt'));
+            scan.release();
+        }
+        const reload = await reloading;
+        await reload.result;
+        const plan = ui.provider.getDiffPlan();
+        const projections = reload.receiver.reviewAnchorResolver.getAppliedState().projections;
+        if (linked) {
+            assert.equal(plan, previous, 'a detached linked checkout cannot publish under the old branch');
+            assert.deepEqual(projections, []);
+        } else if (scenario === 'mode switch') {
+            assert.equal(plan.kind, 'branch');
+            assert.equal(ui.state.mode, 'branch');
+            assert.equal(repo.registry().activeReviewId, plan.reviewId);
+            assert.deepEqual(projections, []);
+        } else {
+            assert.ok(ui.provider.getAllFilePaths().includes(file));
+            if (distinct) assert.deepEqual(ui.provider.getAllFilePaths().sort(), ['a', 'b']);
+            assert.equal(projections.find(projection => projection.thread.filePath === file).anchorStatus, 'current');
+            if (scenario === 'checkbox') {
+                const item = name => ui.provider.getAllFileItems().find(candidate => candidate.fileChange.filePath === name);
+                assert.equal(item('base.txt').checkboxState, ui.vscode.TreeItemCheckboxState.Checked);
+                ui.check(item(file));
+                assert.deepEqual(repo.registry().reviews.find(review => review.id === plan.reviewId).reviewedFiles.sort(), ['base.txt', file]);
+            }
+        }
+    });
+}
+
+for (const duringReply of [false, true]) {
+    test(`a first local reply includes a foreign reply ${duringReply ? 'after delayed watcher events' : 'immediately'}`, {
+        todo: !duringReply && 'limitation: the first local reply hides a foreign reply until reloaded',
+    }, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        const { registry, review } = seedRegistry(t, repo);
+        const saved = await review();
+        const { StorageService } = built('storage/storageService');
+        const foreign = new StorageService(registry);
+        const thread = foreign.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt', side: 'modified' },
+            'feature.txt', 0, 0, 'initial', 'Reviewer', 'feature.txt');
+        await ui.activate();
+        const visibleThread = () => ui.vscode.__createdCommentThreads.filter(item => !item.disposed).at(-1);
+        const bodies = () => visibleThread().comments.map(comment => comment.body.value);
+        assert.deepEqual(bodies(), ['initial']);
+        foreign.addReplyToThread(saved.id, thread.id, 'foreign', 'Other reviewer');
+        await ui.command('replyComment', { thread: visibleThread(), text: 'local' });
+        assert.deepEqual(foreign.loadComments().threads[0].comments.map(comment => comment.body), ['initial', 'foreign', 'local']);
+        if (duringReply) {
+            // The editor can batch the two filesystem events until after the local write.
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+            t.mock.timers.tick(750);
+            const reloading = watchReload(t)();
+            const file = registry.getCommentsFilePath(saved);
+            ui.notifyComments(file);
+            ui.notifyComments(file);
+            t.mock.timers.tick(400);
+            await (await reloading).result;
+        }
+        assert.deepEqual(bodies(), ['initial', 'foreign', 'local']);
+    });
+}
+
+test('a virtual worktree document opened during projection uses the displayed bytes for anchors', {
+    todo: 'limitation: anchors can be prepared from bytes other than the displayed document',
+}, async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.write('draft.txt', 'number one\n');
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const { registry } = seedRegistry(t, repo);
+    const { StorageService } = built('storage/storageService');
+    worktreeThread(new StorageService(registry), ui.provider.getDiffPlan(), 'draft.txt');
+    await ui.command('refreshFiles');
+    const uri = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').rightUri;
+    const prepared = gate();
+    const resolver = built('comments/reviewAnchorResolver').ReviewAnchorResolver.prototype;
+    const original = resolver.prepare;
+    t.mock.method(resolver, 'prepare', async function (...args) {
+        const projection = await original.apply(this, args);
+        await prepared.wait();
+        return projection;
+    });
+    const reloading = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
+    await prepared.entered;
+    repo.write('draft.txt', 'inserted\nnumber one\n');
+    const document = await ui.openVirtualDocument(uri);
+    assert.equal(document.getText(), 'inserted\nnumber one\n');
+    prepared.release();
+    const reload = await reloading;
+    await reload.result;
+    const [projection] = reload.receiver.reviewAnchorResolver.getAppliedState().projections;
+    assert.equal(projection.effectiveStartLine, 1);
+});
+
+test('a failed Clear unlocks watcher reload after the registry recovers', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    const previous = ui.provider.getDiffPlan();
+    const backup = fs.readFileSync(repo.registryPath);
+    ui.vscode.window.showWarningMessage = async () => {
+        fs.writeFileSync(repo.registryPath, '{');
+        return 'Clear';
+    };
+    await ui.command('clearActiveReview');
+    assert.ok(ui.notices.some(message => /registry/i.test(message)));
+    assert.equal(ui.provider.getDiffPlan(), previous);
+    fs.writeFileSync(repo.registryPath, backup);
+    const { registry } = seedRegistry(t, repo);
+    const { StorageService } = built('storage/storageService');
+    const review = registry.getActiveReview();
+    new StorageService(registry).addThread(review.id, {
+        kind: 'git', ref: previous.targetCommit, filePath: 'feature.txt', side: 'modified',
+    }, 'feature.txt', 0, 0, 'external', 'Reviewer', 'feature.txt');
+    const reloading = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(review));
+    const reload = await reloading;
+    await reload.result;
+    assert.equal(reload.receiver.isIdle(), true);
+    assert.equal(reload.receiver.reviewAnchorResolver.getAppliedState().projections[0].anchorStatus, 'current');
+});

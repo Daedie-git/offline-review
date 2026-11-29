@@ -1,0 +1,315 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { test } = require('node:test');
+const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
+
+const headCheck = t => observe(t, 'session/reviewSession', 'ReviewSession', 'handleHeadChanged');
+
+function blockFirst(t, prototype, method, matches, { fails = false } = {}) {
+    const blocked = gate();
+    const original = prototype[method];
+    let first = true;
+    t.mock.method(prototype, method, async function (...args) {
+        if (first && matches(...args)) {
+            first = false;
+            await blocked.wait();
+            if (fails) throw new Error('transient Git lookup failure');
+        }
+        return original.apply(this, args);
+    });
+    return blocked;
+}
+
+for (const branchFirst of [false, true]) {
+    test(`an explicit ${branchFirst ? 'Uncommitted' : 'Active branch'} switch beats a delayed HEAD check`, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        await seedRegistry(t, repo).review();
+        repo.write('dirty.txt', 'worktree change\n');
+        await ui.activate();
+        if (!branchFirst) await ui.command('reviewUncommitted');
+        const git = built('git/gitService').GitService.prototype;
+        const blocked = branchFirst ? blockFirst(t, git, 'resolveCommit', ref => ref === 'feature')
+            : blockFirst(t, git, 'getCurrentBranch', () => true);
+        const check = headCheck(t)();
+        const current = repo.commit('tip.txt');
+        ui.notifyGit();
+        await blocked.entered;
+        await ui.command(branchFirst ? 'reviewUncommitted' : 'reviewActiveBranch');
+        const explicit = ui.provider.getDiffPlan();
+        blocked.release();
+        await (await check).result;
+        assert.equal(ui.provider.getDiffPlan(), explicit);
+        assert.equal(repo.registry().activeMode, branchFirst ? 'uncommitted' : 'branch');
+        assert.equal(ui.state.mode, repo.registry().activeMode);
+        assert.equal(branchFirst ? explicit.headCommit : explicit.targetCommit, current);
+        const file = branchFirst ? 'dirty.txt' : 'tip.txt';
+        ui.check(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === file));
+        assert.ok(repo.registry().reviews.find(review => review.id === explicit.reviewId).reviewedFiles.includes(file));
+    });
+}
+
+test('a HEAD check overtaken by a cancelled saved-review dialog still refreshes', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const other = await seedRegistry(t, repo).registry.createUncommittedReview('main', false);
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const git = built('git/gitService').GitService.prototype;
+    const blocked = blockFirst(t, git, 'getCurrentBranch', () => true);
+    const observeHead = headCheck(t);
+    const check = observeHead();
+    const current = repo.commit('tip.txt');
+    ui.notifyGit();
+    await blocked.entered;
+    ui.vscode.window.showWarningMessage = async () => 'Cancel';
+    await ui.command('activateReview', other.id);
+    const resumed = observeHead();
+    blocked.release();
+    await (await check).result;
+    await (await resumed).result;
+    assert.equal(ui.provider.getDiffPlan().headCommit, current);
+});
+
+test('a commit during a pending Active branch click updates the new branch review', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const git = built('git/gitService').GitService.prototype;
+    const blocked = blockFirst(t, git, 'getChangedFiles', plan => plan.kind === 'branch');
+    const clicking = ui.command('reviewActiveBranch');
+    await blocked.entered;
+    const current = repo.commit('tip.txt');
+    const onHead = headCheck(t);
+    const deferred = onHead();
+    ui.notifyGit();
+    await (await deferred).result;
+    const resumed = onHead();
+    blocked.release();
+    await clicking;
+    await (await resumed).result;
+    assert.equal(ui.provider.getDiffPlan().targetCommit, current);
+    assert.equal(repo.registry().activeMode, 'branch');
+    assert.ok(ui.provider.getAllFilePaths().includes('tip.txt'));
+});
+
+for (const samePath of [false, true]) {
+    test(`a reset pair during a cancelled dialog ${samePath ? 'reanchors comments on the same changed path' : 'removes discarded tracked edits'}`, {
+        todo: samePath && 'limitation: a reset pair retains stale anchors when the changed path and status match',
+    }, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        const { registry } = seedRegistry(t, repo);
+        const other = await registry.createUncommittedReview('main', false);
+        repo.git('switch', '-c', 'alternate');
+        repo.commit('base.txt', samePath ? 'inserted line\ndirty line\n' : 'replacement line\n');
+        repo.git('switch', 'feature');
+        repo.write('base.txt', 'dirty line\n');
+        repo.git('add', 'base.txt');
+        await ui.activate();
+        await ui.command('reviewUncommitted');
+        const previous = ui.provider.getDiffPlan();
+        const { StorageService } = built('storage/storageService');
+        if (samePath) {
+            registry.reloadFromDisk();
+            const storage = new StorageService(registry);
+            storage.addThread(previous.reviewId, {
+                kind: 'worktree', reviewId: previous.reviewId, planId: previous.planId,
+                headCommit: previous.headCommit, filePath: 'base.txt',
+            }, 'base.txt', 0, 0, 'original line', 'Reviewer', 'dirty line');
+            await ui.command('refreshFiles');
+        }
+        const dialog = gate();
+        ui.vscode.window.showWarningMessage = async () => { await dialog.wait(); return 'Cancel'; };
+        const picking = ui.command('activateReview', other.id);
+        await dialog.entered;
+        const onHead = headCheck(t);
+        repo.git('reset', '--hard', samePath ? 'alternate' : 'main');
+        ui.notifyGit();
+        repo.git('reset', samePath ? '--soft' : '--hard', repo.feature);
+        ui.notifyGit();
+        const resumed = onHead();
+        dialog.release();
+        await picking;
+        const check = await resumed;
+        await check.result;
+        if (samePath) {
+            const anchorStatus = () => check.receiver.reviewAnchorResolver.getAppliedState().projections[0].anchorStatus;
+            const automatic = anchorStatus();
+            await ui.command('refreshFiles');
+            assert.equal(anchorStatus(), 'reanchored');
+            assert.equal(automatic, anchorStatus(), 'automatic refresh should resolve the same bytes as Refresh');
+        } else {
+            assert.deepEqual(ui.provider.getAllFilePaths(), []);
+        }
+    });
+}
+
+test('a moved HEAD triggers one changed-files scan, not a redundant comparison scan', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    for (let i = 0; i < 12; i++) repo.write(`untracked/${i}.txt`, 'draft\n');
+    await ui.command('reviewUncommitted');
+    const git = built('git/gitService').GitService.prototype;
+    const scan = t.mock.method(git, 'getChangedFiles');
+    const onHead = headCheck(t)();
+    const current = repo.commit('tip.txt');
+    ui.notifyGit();
+    await (await onHead).result;
+    assert.equal(ui.provider.getDiffPlan().headCommit, current);
+    assert.equal(scan.mock.calls.filter(call => call.arguments[0].kind === 'worktree').length, 1);
+    assert.equal(ui.provider.getAllFilePaths().length, 12);
+});
+
+test('a HEAD refresh leaves another window’s active review selection intact', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    const second = await seedRegistry(t, repo).registry.createUncommittedReview('feature');
+    const onHead = headCheck(t)();
+    const current = repo.commit('tip.txt');
+    ui.notifyGit();
+    await (await onHead).result;
+    assert.equal(ui.provider.getDiffPlan().targetCommit, current);
+    assert.equal(repo.registry().activeReviewId, second.id);
+});
+
+test('a detached checkout clears the local worktree plan even if the registry is unreadable', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const original = fs.readFileSync(repo.registryPath);
+    fs.writeFileSync(repo.registryPath, '{');
+    const clearing = observe(t, 'session/reviewSession', 'ReviewSession', 'clearReviewUi');
+    const nextClear = clearing();
+    repo.git('switch', '--detach');
+    ui.notifyGit();
+    const { receiver, result } = await nextClear;
+    await result;
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+    assert.equal(receiver.reviewRegistry.getActiveReview(), undefined);
+    fs.writeFileSync(repo.registryPath, original);
+    const reattaching = clearing();
+    repo.git('switch', 'feature');
+    ui.notifyGit();
+    await (await reattaching).result;
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+});
+
+for (const manuallyRefreshed of [false, true]) {
+    test(`the next Git event ${manuallyRefreshed ? 'does not rescan a manually recovered plan' : 'retries a failed HEAD lookup'}`, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        repo.write('dirty.txt', 'draft\n');
+        await ui.activate();
+        await ui.command('reviewUncommitted');
+        const blocked = blockFirst(t, built('git/gitService').GitService.prototype, 'getCurrentBranch', () => true, { fails: true });
+        const onHead = headCheck(t);
+        const first = onHead();
+        const current = repo.commit('tip.txt');
+        ui.notifyGit();
+        await blocked.entered;
+        blocked.release();
+        await (await first).result;
+        if (manuallyRefreshed) await ui.command('refreshFiles');
+        const before = ui.provider.getDiffPlan();
+        const retry = onHead();
+        ui.notifyGit(); // Same branch and SHA: a Git status-only event.
+        await (await retry).result;
+        assert.equal(ui.provider.getDiffPlan().headCommit, current);
+        if (manuallyRefreshed) {
+            assert.equal(ui.provider.getDiffPlan(), before);
+            const draft = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'dirty.txt');
+            const { receiver } = await retry;
+            assert.equal(receiver.commentController.captureNewThreadReviewId(draft.rightUri, 'dirty.txt'), before.reviewId);
+        }
+    });
+}
+
+test('a mode click whose branch lookup fails leaves HEAD refreshes recoverable', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const blocked = blockFirst(t, built('git/gitService').GitService.prototype, 'getCurrentBranch', () => true, { fails: true });
+    const clicking = ui.command('reviewActiveBranch');
+    await blocked.entered;
+    blocked.release();
+    await clicking;
+    assert.ok(ui.notices.some(message => message.includes('transient Git lookup failure')));
+    const check = headCheck(t)();
+    const current = repo.commit('tip.txt');
+    ui.notifyGit();
+    await (await check).result;
+    assert.equal(ui.provider.getDiffPlan().headCommit, current);
+});
+
+test('a commit noticed during a failing mode lookup is not lost', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const git = built('git/gitService').GitService.prototype;
+    const blocked = blockFirst(t, git, 'getCurrentBranch', () => true, { fails: true });
+    const clicking = ui.command('reviewActiveBranch');
+    await blocked.entered;
+    const onHead = headCheck(t);
+    const deferred = onHead();
+    const current = repo.commit('tip.txt');
+    ui.notifyGit();
+    await (await deferred).result;
+    const resumed = onHead();
+    blocked.release();
+    await clicking;
+    await (await resumed).result;
+    assert.equal(ui.provider.getDiffPlan().headCommit, current);
+    assert.equal(repo.registry().activeMode, 'uncommitted');
+});
+
+test('an older mode lookup rejection does not clear a newer successful switch', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await ui.activate();
+    const blocked = blockFirst(t, built('git/gitService').GitService.prototype, 'getCurrentBranch', () => true, { fails: true });
+    const old = ui.command('reviewActiveBranch');
+    await blocked.entered;
+    await ui.command('reviewUncommitted');
+    const applied = ui.provider.getDiffPlan();
+    blocked.release();
+    await old;
+    assert.equal(applied.kind, 'worktree');
+    assert.equal(ui.provider.getDiffPlan(), applied);
+    assert.equal(repo.registry().activeReviewId, applied.reviewId);
+});
+
+test('a recovered registry does not revive a comparison for the wrong checkout', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo).review();
+    repo.trackMain();
+    repo.git('branch', 'other', 'main');
+    await ui.activate();
+    const backup = fs.readFileSync(repo.registryPath);
+    fs.unlinkSync(repo.registryPath);
+    const checking = headCheck(t)();
+    repo.commit('tip.txt');
+    ui.notifyGit();
+    await (await checking).result;
+    const opening = observe(t, 'session/reviewSession', 'ReviewSession', 'reviewActiveBranch')();
+    const clearing = observe(t, 'session/reviewSession', 'ReviewSession', 'clearReviewUi')();
+    repo.git('switch', 'other');
+    ui.notifyGit();
+    await (await Promise.race([opening, clearing])).result;
+    fs.mkdirSync(path.dirname(repo.registryPath), { recursive: true });
+    fs.writeFileSync(repo.registryPath, backup);
+    const selecting = observe(t, 'session/reviewSession', 'ReviewSession', 'handleBaseSelected')();
+    await ui.message({ type: 'selectBase', branch: 'origin/main' });
+    await (await selecting).result;
+    assert.equal(ui.provider.getDiffPlan().targetBranch, 'other');
+});

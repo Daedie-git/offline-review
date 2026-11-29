@@ -507,7 +507,7 @@
     "watch": "tsc -watch -p ./",
     "typecheck": "tsc -p ./ --noEmit",
     "lint": "eslint src test media eslint.config.js",
-    "test": "node --test test/*.test.js",
+    "test": "node --test test/*.test.js test/races/*.test.js",
     "check": "npm run typecheck && npm run lint && npm run build && npm test",
     "vscode:prepublish": "npm run check",
     "package:vsix": "vsce package"
