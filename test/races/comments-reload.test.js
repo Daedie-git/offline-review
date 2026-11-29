@@ -1230,3 +1230,81 @@ test('a failed Clear unlocks watcher reload after the registry recovers', async 
     await reload.result;
     assert.equal(reload.receiver.reviewAnchorResolver.getAppliedState().projections[0].anchorStatus, 'current');
 });
+
+/** Interrupt the next comment reload with a linked-checkout outage. */
+async function interruptCommentReload(t, env, { duringOutage = () => {} } = {}) {
+    const { repo, root, ui, saved, resolver } = env;
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    const plan = ui.provider.getDiffPlan();
+    const reading = gate();
+    let paused = false;
+    const prepare = resolver.prepare;
+    t.mock.method(resolver, 'prepare', async function (...args) {
+        const state = await prepare.apply(this, args);
+        if (!paused) { paused = true; await reading.wait(); }
+        return state;
+    });
+    const git = built('git/gitService').GitService.prototype;
+    const lookup = git.getCurrentBranchAt;
+    const outage = { on: false };
+    t.mock.method(git, 'getCurrentBranchAt', function (worktreeRoot, ...args) {
+        if (outage.on && worktreeRoot === root) throw new Error('temporary Git outage');
+        return lookup.call(this, worktreeRoot, ...args);
+    });
+    storage.addReplyToThread(plan.reviewId, saved.id, 'foreign reply', 'Reviewer');
+    const initial = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(registry.getReviewById(plan.reviewId)));
+    await reading.entered;
+    const check = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview');
+    const failedCheck = check();
+    outage.on = true;
+    duringOutage();
+    ui.notifyGit();
+    reading.release();
+    assert.equal(await (await initial).result, 'superseded');
+    await (await failedCheck).result;
+    outage.on = false;
+    return { storage, plan, check };
+}
+
+test('the delayed outage retry does nothing once a recovery notice completed the reload', async t => {
+    const env = await openWorktreeComment(t, { linked: true });
+    const { root, ui, session, saved } = env;
+    // A second annotated file stays unavailable (over the read cap), so the
+    // review keeps a pending placement after recovery.
+    const large = path.join(root, 'large.txt');
+    fs.writeFileSync(large, '');
+    fs.truncateSync(large, 65 * 1024 * 1024);
+    const plan = ui.provider.getDiffPlan();
+    const { registry } = seedRegistry(t, env.repo);
+    worktreeThread(new (built('storage/storageService').StorageService)(registry), plan, 'large.txt');
+    await ui.command('refreshFiles');
+    const { check } = await interruptCommentReload(t, env);
+    const recovered = check();
+    ui.notifyGit();
+    assert.equal(await (await recovered).result, 'applied');
+    const visible = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed && thread.__threadData?.threadId === saved.id);
+    const thread = visible();
+    const comment = thread.comments[0];
+    await ui.command('editComment', comment);
+    comment.body = new ui.vscode.MarkdownString('unfinished edit');
+    const reloads = t.mock.method(session, 'reloadStaleComments');
+    await new Promise(resolve => setTimeout(resolve, 2300)); // past the 2 s retry
+    assert.equal(reloads.mock.callCount(), 0, 'the retry must not run a second full reload');
+    assert.equal(thread.disposed, false);
+    assert.equal(visible().comments[0].body.value, 'unfinished edit');
+});
+
+test('a checkout move during an outage is followed when the delayed retry finds it', async t => {
+    const env = await openWorktreeComment(t, { linked: true });
+    const { repo, root, ui } = env;
+    await interruptCommentReload(t, env, { duringOutage: () => repo.git('-C', root, 'checkout', '-q', '-b', 'moved-away') });
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'linked', 'the outage hid the move');
+    const deadline = Date.now() + 5000;
+    while (ui.provider.getDiffPlan()?.branch !== 'moved-away' && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'moved-away');
+    assert.equal(env.session.interruptedCommentReloads.size, 0);
+});

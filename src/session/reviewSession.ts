@@ -655,9 +655,16 @@ export class ReviewSession implements vscode.Disposable {
         });
     }
 
-    markCommentsStale(reviewId: string, delay = 0): Promise<RefreshResult> {
+    /**
+     * `onlyInterrupted` marks the delayed outage retry: it finishes that
+     * interruption only, and does nothing once a notice completed the reload.
+     */
+    markCommentsStale(reviewId: string, delay = 0, onlyInterrupted = false): Promise<RefreshResult> {
         const revision = this.storageService.getReviewRevision(reviewId);
-        return this.scheduler.enqueue(`comments:${reviewId}`, work => this.reloadStaleComments(reviewId, revision, work), {
+        return this.scheduler.enqueue(`comments:${reviewId}`, async work =>
+            onlyInterrupted && !this.interruptedCommentReloads.has(reviewId)
+                ? 'applied'
+                : this.reloadStaleComments(reviewId, revision, work), {
             delay, serialize: true,
         });
     }
@@ -665,7 +672,7 @@ export class ReviewSession implements vscode.Disposable {
     private retryInterruptedComments(reviewId: string): RequestResult {
         this.interruptedCommentReloads.add(reviewId);
         // Git can recover without sending another notice. Delay outside the scheduler slot.
-        void this.markCommentsStale(reviewId, REFS_CHECK_MAX_WAIT_MS);
+        void this.markCommentsStale(reviewId, REFS_CHECK_MAX_WAIT_MS, true);
         return 'superseded';
     }
 
@@ -688,6 +695,9 @@ export class ReviewSession implements vscode.Disposable {
             if (checkout === 'unknown') return this.retryInterruptedComments(reviewId);
             if (checkout === 'moved') {
                 this.interruptedCommentReloads.delete(reviewId);
+                // The move may have happened during the outage, unseen by the
+                // refs check; let it follow the checkout now.
+                this.handleRepositoryStateChanged();
                 return 'superseded';
             }
         }
