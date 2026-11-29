@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import { errorMessage, isAlreadyExists, isMissing, isUuid } from '../util/guards';
+import { errorMessage, isAlreadyExists, isMissing, isProcessDead, isUuid } from '../util/guards';
 
 const RETRY_MS = 25;
 const TIMEOUT_MS = 1000;
@@ -91,7 +91,7 @@ function tryReclaimDeadStaleLock(lockPath: string): void {
     }
     const record = readLockRecord(lockPath);
     const reclaimable = record
-        ? Date.now() - record.createdAt >= STALE_MS && isDemonstrablyDead(record.pid)
+        ? Date.now() - record.createdAt >= STALE_MS && isProcessDead(record.pid)
         : Date.now() - identity.mtimeMs >= STALE_MS;
     if (!reclaimable) {
         return;
@@ -181,16 +181,6 @@ function readLockRecord(lockPath: string): LockRecord | undefined {
         return undefined;
     }
     return candidate as unknown as LockRecord;
-}
-
-function isDemonstrablyDead(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return false;
-    } catch (error: unknown) {
-        return error instanceof Error && 'code' in error
-            && (error as NodeJS.ErrnoException).code === 'ESRCH';
-    }
 }
 
 function inspectLockEntry(lockPath: string): LockEntryIdentity | undefined {

@@ -14,7 +14,7 @@ import {
 import { LocalPrManager } from '../services/localPrManager';
 import { isFullObjectId, isMissing, isRecord, isUuid } from '../util/guards';
 import { OwnWriteTracker } from '../util/ownWrites';
-import { writeFileAtomic } from '../util/atomicWrite';
+import { removeAbandonedTemporaries, writeFileAtomic } from '../util/atomicWrite';
 
 export class StorageService {
     private readonly ownWrites = new OwnWriteTracker();
@@ -123,14 +123,7 @@ export class StorageService {
 
         // Empty comments remove only this review's UUID-owned file/directory.
         if (comments.threads.length === 0) {
-            if (fs.existsSync(filePath)) {
-                fs.unlinkSync(filePath);
-                this.ownWrites.recordDeletion(filePath);
-                const reviewDir = path.dirname(filePath);
-                if (fs.existsSync(reviewDir) && fs.readdirSync(reviewDir).length === 0) {
-                    fs.rmdirSync(reviewDir);
-                }
-            }
+            this.removeCommentsFile(filePath);
             this.markReviewChanged(reviewId);
             return;
         }
@@ -165,18 +158,30 @@ export class StorageService {
         if (!review) {
             return false;
         }
-        const filePath = this.localPrManager.getCommentsFilePath(review);
-        if (!fs.existsSync(filePath)) {
+        if (!this.removeCommentsFile(this.localPrManager.getCommentsFilePath(review))) {
             return false;
         }
-        fs.unlinkSync(filePath);
-        this.ownWrites.recordDeletion(filePath);
+        this.markReviewChanged(reviewId);
+        return true;
+    }
+
+    /**
+     * Delete a review's comments file, any temporaries a killed writer left
+     * (they hold comment text too), and the then-empty review directory.
+     * Returns whether a comments file existed.
+     */
+    private removeCommentsFile(filePath: string): boolean {
+        removeAbandonedTemporaries(filePath);
+        const existed = fs.existsSync(filePath);
+        if (existed) {
+            fs.unlinkSync(filePath);
+            this.ownWrites.recordDeletion(filePath);
+        }
         const reviewDir = path.dirname(filePath);
         if (fs.existsSync(reviewDir) && fs.readdirSync(reviewDir).length === 0) {
             fs.rmdirSync(reviewDir);
         }
-        this.markReviewChanged(reviewId);
-        return true;
+        return existed;
     }
 
     private createCommentsShell(review: LocalPr): CommentsFile {

@@ -1329,3 +1329,108 @@ test('a local workspace mutation during the debounce keeps the refresh for an ex
     assert.equal(refreshes, 1, 'the other window\'s reply is still reloaded');
     assert.equal(storage.load().threads[0].comments.length, 2);
 });
+
+function withoutHardLinks(callback) {
+    const originalLink = fs.linkSync;
+    fs.linkSync = () => {
+        const error = new Error('hard links unsupported');
+        error.code = 'EPERM';
+        throw error;
+    };
+    try {
+        return callback();
+    } finally {
+        fs.linkSync = originalLink;
+    }
+}
+
+function failingNextPublishRename(storage, callback) {
+    const originalRename = fs.renameSync;
+    fs.renameSync = (oldPath, newPath) => {
+        if (String(oldPath).endsWith('.tmp')
+            && path.basename(String(newPath)) === path.basename(storage.filePath)) {
+            fs.renameSync = originalRename;
+            const error = new Error('simulated crash at publication');
+            error.code = 'EIO';
+            throw error;
+        }
+        return originalRename(oldPath, newPath);
+    };
+    try {
+        return callback();
+    } finally {
+        fs.renameSync = originalRename;
+    }
+}
+
+test('without hard links, interrupted first saves and updates recover on the next load', () => {
+    const { workspace, resolver } = fixture();
+    write(workspace, 'src/recover.ts', 'recover\n');
+    const { WorkspaceCommentStorage } = built('workspaceComments/storage');
+    const recoveryEntries = storage => fs.readdirSync(path.dirname(storage.filePath))
+        .filter(name => /\.(tmp|backup)$/.test(name));
+
+    withoutHardLinks(() => {
+        const first = new WorkspaceCommentStorage(workspace, resolver);
+        assert.throws(
+            () => failingNextPublishRename(first, () =>
+                first.addThread('src/recover.ts', 0, 0, 'recover', 'first save', 'tester')),
+            /simulated crash/
+        );
+        const reloaded = new WorkspaceCommentStorage(workspace, resolver);
+        assert.deepEqual(
+            reloaded.load().threads.map(thread => thread.comments[0].body),
+            ['first save'],
+            'the durable temporary becomes the canonical file'
+        );
+        assert.deepEqual(recoveryEntries(reloaded), []);
+
+        const threadId = reloaded.load().threads[0].id;
+        const updater = new WorkspaceCommentStorage(workspace, resolver);
+        assert.throws(
+            () => failingNextPublishRename(updater, () =>
+                updater.addReply(threadId, 'interrupted reply', 'tester')),
+            /simulated crash/
+        );
+        const afterUpdate = new WorkspaceCommentStorage(workspace, resolver);
+        assert.deepEqual(
+            afterUpdate.load().threads[0].comments.map(comment => comment.body),
+            ['first save'],
+            'the backup is restored when publication was interrupted'
+        );
+        assert.deepEqual(recoveryEntries(afterUpdate), []);
+    });
+});
+
+test('a transient hard-link probe error fails the write without disabling link publication', () => {
+    const { workspace, resolver } = fixture();
+    write(workspace, 'src/probe.ts', 'probe\n');
+    const { WorkspaceCommentStorage } = built('workspaceComments/storage');
+    const storage = new WorkspaceCommentStorage(workspace, resolver);
+    const originalLink = fs.linkSync;
+    let probeFailures = 0;
+    let publishLinks = 0;
+    fs.linkSync = (existingPath, newPath) => {
+        if (String(newPath).endsWith('.link-probe.linked') && probeFailures === 0) {
+            probeFailures++;
+            const error = new Error('transient I/O error');
+            error.code = 'EIO';
+            throw error;
+        }
+        if (path.basename(String(newPath)) === path.basename(storage.filePath)) {
+            publishLinks++;
+        }
+        return originalLink(existingPath, newPath);
+    };
+    try {
+        assert.throws(
+            () => storage.addThread('src/probe.ts', 0, 0, 'probe', 'first', 'tester'),
+            /could not probe hard-link support/
+        );
+        assert.equal(fs.existsSync(storage.filePath), false, 'nothing was published');
+        storage.addThread('src/probe.ts', 0, 0, 'probe', 'second', 'tester');
+    } finally {
+        fs.linkSync = originalLink;
+    }
+    assert.equal(publishLinks, 1, 'the retried probe succeeded and publication used a hard link');
+});

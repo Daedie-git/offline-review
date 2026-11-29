@@ -1010,3 +1010,38 @@ test('a failed comments deletion does not claim a later external deletion', asyn
     fs.unlinkSync(commentsPath);
     assert.equal(storage.isOwnWrite(commentsPath), false, 'the later deletion is external');
 });
+
+test('rewriting review comments keeps the existing file mode', async (t) => {
+    if (process.platform === 'win32') {
+        t.skip('POSIX permission bits');
+        return;
+    }
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'one', 'tester', 'line');
+    const commentsPath = path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    );
+    fs.chmodSync(commentsPath, 0o600);
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'two', 'tester', 'line');
+    assert.equal(fs.statSync(commentsPath).mode & 0o777, 0o600);
+});
+
+test('deleting review comments also removes temporaries a killed writer left', async () => {
+    const { spawnSync } = require('node:child_process');
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'kept', 'tester', 'line');
+    const commentsPath = path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    );
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+    const orphan = path.join(
+        path.dirname(commentsPath),
+        `.comments.json.${deadPid}.33333333-3333-4333-8333-333333333333.tmp`
+    );
+    fs.writeFileSync(orphan, 'secret comment text');
+    assert.equal(storage.deleteCommentsForReview(review.id), true);
+    assert.equal(fs.existsSync(orphan), false);
+    assert.equal(fs.existsSync(path.dirname(commentsPath)), false, 'the empty review directory is removed');
+});

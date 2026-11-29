@@ -32,3 +32,13 @@ export function isMissing(error: unknown): boolean {
 export function isAlreadyExists(error: unknown): boolean {
     return hasErrorCode(error, 'EEXIST');
 }
+
+/** True only when `pid` provably no longer exists (not merely inaccessible). */
+export function isProcessDead(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return false;
+    } catch (error: unknown) {
+        return hasErrorCode(error, 'ESRCH');
+    }
+}
