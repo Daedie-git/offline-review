@@ -81,6 +81,8 @@ export class ReviewSession implements vscode.Disposable {
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private worktreeSelectionGeneration = 0;
     private settledGeneration = 0;
+    /** restore() is opening the default mode on first use. */
+    private firstUseOpening = false;
     /** Callers waiting for the final result of a transition that is retrying. */
     private retryWaiters: Array<(applied: boolean) => void> = [];
     private retryGeneration: number | undefined;
@@ -163,9 +165,13 @@ export class ReviewSession implements vscode.Disposable {
         const active = this.reviewRegistry.getActiveReview();
         if (!active) {
             if (this.reviewRegistry.isFirstUse()) {
-                const attempt = this.reviewRegistry.getActiveMode() === 'uncommitted'
-                    ? await this.reviewUncommitted({ quiet: true })
-                    : await this.reviewActiveBranch({ quiet: true });
+                this.firstUseOpening = true;
+                let attempt: ReviewAttempt;
+                try {
+                    attempt = await this.openDefaultMode();
+                } finally {
+                    this.firstUseOpening = false;
+                }
                 if (attempt !== 'failed') {
                     return;
                 }
@@ -288,7 +294,9 @@ export class ReviewSession implements vscode.Disposable {
                 if (this.transitionRetryTimer) {
                     clearTimeout(this.transitionRetryTimer);
                 }
-                this.resolveRetryWaiters(undefined, false); // an older retry lost
+                if (this.retryGeneration !== undefined && this.retryGeneration !== generation) {
+                    this.resolveRetryWaiters(undefined, false); // an older request's retry lost
+                }
                 this.transitionRetryTimer = setTimeout(() => {
                     this.transitionRetryTimer = undefined;
                     if (!this.transitionCoordinator.isCurrent(generation)) {
@@ -573,7 +581,13 @@ export class ReviewSession implements vscode.Disposable {
             });
         }
         if (!base) {
-            base = await this.gitService.getSoleLocalBranch(compareBranch);
+            const sole = await this.gitService.getSoleLocalBranch(compareBranch);
+            // Like a pull request, compare against what the local branch
+            // tracks when that ref is available locally (no network needed).
+            const upstream = sole ? await this.gitService.getUpstreamBranch(sole) : undefined;
+            base = upstream && upstream !== compareBranch && branches.includes(upstream)
+                ? upstream
+                : sole;
         }
         if (!base) {
             const localBranches = await this.gitService.getBranches(false);
@@ -682,6 +696,12 @@ export class ReviewSession implements vscode.Disposable {
      * the user has not meanwhile established a comparison or started a
      * request: an explicit action always wins over the late restore.
      */
+    private openDefaultMode(): Promise<ReviewAttempt> {
+        return this.reviewRegistry.getActiveMode() === 'uncommitted'
+            ? this.reviewUncommitted({ quiet: true })
+            : this.reviewActiveBranch({ quiet: true });
+    }
+
     async restoreLate(): Promise<void> {
         if (this.disposed || this.changedFilesProvider.getDiffPlan()) {
             return;
@@ -1139,6 +1159,11 @@ export class ReviewSession implements vscode.Disposable {
             this.gitService.getSelectedWorktreeRoot()
         );
         if (!this.reviewRegistry.getActiveReview()) {
+            if (this.firstUseOpening && branch) {
+                // The first-use open was for the previous branch: open the new one.
+                void this.openDefaultMode();
+                return;
+            }
             void this.clearReviewUi();
             return;
         }

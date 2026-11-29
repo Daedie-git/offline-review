@@ -606,6 +606,18 @@ export class GitService {
         return localFallback ? this.getSoleLocalBranch(excludeBranch) : undefined;
     }
 
+    /** The remote-tracking branch `branch` is configured to track (a local lookup). */
+    async getUpstreamBranch(branch: string): Promise<string | undefined> {
+        try {
+            const upstream = (await this.execGit(
+                ['rev-parse', '--abbrev-ref', '--symbolic-full-name', `${branch}@{upstream}`]
+            )).trim();
+            return upstream || undefined;
+        } catch {
+            return undefined; // no upstream configured
+        }
+    }
+
     async getSoleLocalBranch(excludeBranch?: string): Promise<string | undefined> {
         const localBranches = await this.getBranches(false);
         const alternatives = excludeBranch

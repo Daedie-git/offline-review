@@ -2386,3 +2386,66 @@ test('a base change that fails on its delayed retry still rolls the selector bac
     await session.handleBaseSelected();
     assert.equal(shownBase, 'main');
 });
+
+test('a base change survives a second retry of the same request', async () => {
+    installVscodeMock('/tmp/offline-review-retry-twice');
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    const coordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
+    const session = new ReviewSession({
+        gitService: {}, reviewRegistry: { getReviewById: () => ({ id: 'b' }) },
+        storageService: {}, transitionCoordinator: coordinator,
+        reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
+        branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},
+        fileDecorationProvider: {}, gitFileContentProvider: {},
+    });
+    let batches = 0;
+    coordinator.prepareStable = async () => {
+        batches++;
+        return batches < 3 ? { status: 'retry', attempts: 3 } : { status: 'superseded', attempts: 1 };
+    };
+    const generation = coordinator.beginTransition();
+    assert.equal(await session.transitionToReview({ id: 'b', mode: 'branch' }, {}, generation), 'pending');
+    let resolved;
+    session.awaitRetry(generation).then(value => { resolved = value; });
+    await new Promise(resolve => setTimeout(resolve, 130)); // first retry: retries again
+    assert.equal(resolved, undefined, 'rescheduling the same request keeps its waiter');
+    await new Promise(resolve => setTimeout(resolve, 130));
+    assert.equal(resolved, false, 'only the terminal result resolves it');
+    session.dispose();
+});
+
+test('a sole local base is replaced by the upstream it tracks when that ref is local', async () => {
+    installVscodeMock('/tmp/offline-review-upstream-base');
+    const { session } = bugFixSession();
+    session.gitService.getBranches = async () => ['main', 'origin/main', 'feature'];
+    session.gitService.getPrimaryBranch = async () => undefined; // no cached origin/HEAD, offline
+    session.gitService.getSoleLocalBranch = async () => 'main';
+    session.gitService.getUpstreamBranch = async branch => (branch === 'main' ? 'origin/main' : undefined);
+    session.branchSelectorProvider.getSourceBranch = () => '';
+    session.reviewRegistry.getPreferredBaseBranch = () => undefined;
+    assert.equal(await session.resolveBaseBranch('feature', undefined, { offline: true }), 'origin/main');
+});
+
+test('a checkout during the first-use open opens the new branch instead of clearing', async () => {
+    installVscodeMock('/tmp/offline-review-first-use-checkout');
+    const { session, calls } = bugFixSession({ registry: { firstUse: true } });
+    session.gitService.isLocalWorktreeSelected = () => true;
+    session.gitService.getSelectedWorktreeRoot = () => '/tmp/offline-review-first-use-checkout';
+    session.gitFileContentProvider.refreshAllWorkingTree = () => {};
+    let finishFirstOpen;
+    let opens = 0;
+    session.reviewActiveBranch = options => {
+        opens++;
+        calls.push(['branch', options]);
+        return opens === 1
+            ? new Promise(resolve => { finishFirstOpen = () => resolve('superseded'); })
+            : Promise.resolve('applied');
+    };
+    const restoring = session.restore();
+    await new Promise(resolve => setImmediate(resolve));
+    session.handleCheckoutChanged({ previousBranch: 'feature-a', branch: 'feature-b' });
+    finishFirstOpen();
+    await restoring;
+    assert.deepEqual(calls, [['branch', { quiet: true }], ['branch', { quiet: true }]]);
+});
