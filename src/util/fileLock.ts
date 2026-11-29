@@ -131,6 +131,7 @@ function acquire(lockPath: string, verifyDirectory: () => void): AcquiredLock {
     const started = Date.now();
     while (true) {
         verifyDirectory();
+        retryPendingRelease(lockPath);
         if (!inspectEntry(marker)) {
             let acquired: AcquiredLock | undefined;
             try {
@@ -195,12 +196,29 @@ function tryReclaim(lockPath: string, marker: string, verifyDirectory: () => voi
     }
 }
 
+/**
+ * Releases that could not run (for example EMFILE while reading the record),
+ * by lock path. The token proves the entry is still ours, so the next acquire
+ * of that path in this process retries the release instead of reporting
+ * itself as a live, busy owner.
+ */
+const pendingReleases = new Map<string, string>();
+
+function retryPendingRelease(lockPath: string): void {
+    const token = pendingReleases.get(lockPath);
+    if (token === undefined) return;
+    pendingReleases.delete(lockPath);
+    release(lockPath, { token });
+}
+
 function release(filePath: string, acquired: AcquiredLock): void {
     // Use a quarantine on release so a replacement is never quietly unlinked.
+    let renamed = false;
     try {
         if (inspectFileLock(filePath)?.record?.token !== acquired.token) return;
         const quarantine = `${filePath}.${process.pid}.${crypto.randomUUID()}.quarantine`;
         fs.renameSync(filePath, quarantine);
+        renamed = true;
         if (inspectFileLock(quarantine)?.record?.token === acquired.token) {
             fs.unlinkSync(quarantine);
         } else {
@@ -208,7 +226,9 @@ function release(filePath: string, acquired: AcquiredLock): void {
             fs.unlinkSync(quarantine);
         }
     } catch {
-        // Best effort after the protected operation. A remaining entry fails closed.
+        // Best effort after the protected operation. If the entry may still be
+        // ours at the lock path, retry on this process's next acquire of it.
+        if (!renamed) pendingReleases.set(filePath, acquired.token);
     }
 }
 

@@ -444,3 +444,21 @@ test('held locks keep no descriptors open, so Clear All scales past the fd limit
     assert.deepEqual(held, { entries: 300, descriptors: 0 });
     assert.equal(paths.some(file => fs.existsSync(file)), false, 'every lock is released by token');
 });
+
+test('a release that hits the descriptor limit is retried by the next acquire', t => {
+    const { withFileLock } = built('util/fileLock');
+    const lock = path.join(temporaryDirectory(t), '.registry.lock');
+    const openSync = fs.openSync;
+    let exhausted = false;
+    t.mock.method(fs, 'openSync', (file, flags, ...rest) => {
+        if (exhausted && file === lock && flags !== 'wx') {
+            exhausted = false;
+            throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+        }
+        return openSync(file, flags, ...rest);
+    });
+    assert.equal(withFileLock(lock, () => { exhausted = true; return 'committed'; }), 'committed');
+    assert.equal(fs.existsSync(lock), true, 'the failed release leaves the entry');
+    assert.equal(withFileLock(lock, () => 'committed'), 'committed', 'the next acquire is not blocked by itself');
+    assert.equal(fs.existsSync(lock), false);
+});
