@@ -331,6 +331,15 @@ test('a linked review deleted during a pending linked follow stays deleted', asy
     await pause(1500);
     const count = repo.registry().reviews.filter(r => r.mode === 'uncommitted' && r.branch === 'next').length;
     assert.equal(count, 0, 'the pending linked follow does not recreate it');
+    // Later notices with the same checkout (a save and status traffic) are
+    // not a new premise either.
+    ui.save(path.join(linked, 'touched.txt'));
+    ui.notifyGit();
+    await pause(1500);
+    ui.notifyGit();
+    await pause(1500);
+    const later = repo.registry().reviews.filter(r => r.mode === 'uncommitted' && r.branch === 'next').length;
+    assert.equal(later, 0, 'nor do later follows of the same checkout');
 });
 
 test('a failed saved-branch pick still lets the shown review follow a local checkout', async t => {
