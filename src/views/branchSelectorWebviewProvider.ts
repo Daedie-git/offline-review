@@ -19,6 +19,7 @@ interface ReviewViewState {
 }
 
 export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider {
+    private refreshFailureReported = false;
     public static readonly viewType = 'localPrReview.branchSelector';
 
     private view: vscode.WebviewView | undefined;
@@ -94,10 +95,10 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     await vscode.commands.executeCommand('localPrReview.reviewActiveBranch');
                     break;
                 case 'refreshBranches':
-                    await this.postBranches();
+                    await this.postBranches().catch(error => this.reportRefreshFailure('branches', error));
                     break;
                 case 'refreshWorktrees':
-                    await this.postWorktrees();
+                    await this.postWorktrees().catch(error => this.reportRefreshFailure('worktrees', error));
                     break;
             }
         });
@@ -139,8 +140,19 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
     }
 
+    /** A failed list refresh keeps the last list and says so (once per failure streak). */
+    private reportRefreshFailure(what: string, error: unknown): void {
+        if (!this.refreshFailureReported) {
+            this.refreshFailureReported = true;
+            vscode.window.showWarningMessage(
+                `Offline Review: could not refresh ${what}: ${errorMessage(error)}`
+            );
+        }
+    }
+
     private async postBranches(): Promise<void> {
         this.branches = await this.gitService.getBranches(true);
+        this.refreshFailureReported = false;
         await this.view?.webview.postMessage({ type: 'branches', branches: this.branches });
     }
 

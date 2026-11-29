@@ -22,6 +22,8 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
     private files: readonly FileChange[] = [];
     private commits: readonly CommitInfo[] = [];
     private plan: DiffPlan | undefined;
+    /** Folder of each nested file item, for getParent (reveal, expand). */
+    private readonly fileParents = new WeakMap<FileChangeItem, FolderItem>();
     private preparedState: PreparedDiffState | undefined;
     private reviewedFiles = new Set<string>();
     private filesSection: SectionItem | undefined;
@@ -55,7 +57,11 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
     }
 
     getParent(element: ChangedFileTreeItem): ChangedFileTreeItem | undefined {
-        if (element instanceof FileChangeItem || element instanceof FolderItem) {
+        if (element instanceof FileChangeItem) {
+            // A nested file's parent is its folder, not the Files section.
+            return this.fileParents.get(element) ?? this.filesSection;
+        }
+        if (element instanceof FolderItem) {
             return this.filesSection;
         }
         if (element instanceof CommitItem) {
@@ -112,7 +118,11 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
             const children = (groups.get(directory) ?? [])
                 .sort((left, right) => left.filePath.localeCompare(right.filePath))
                 .map(file => this.createFileItem(file, commentCounts, true));
-            items.push(new FolderItem(directory, children, this.plan?.worktreeRoot));
+            const folder = new FolderItem(directory, children, this.plan?.worktreeRoot);
+            for (const child of children) {
+                this.fileParents.set(child, folder);
+            }
+            items.push(folder);
         }
         for (const file of rootFiles.sort((left, right) => left.filePath.localeCompare(right.filePath))) {
             items.push(this.createFileItem(file, commentCounts, false));
