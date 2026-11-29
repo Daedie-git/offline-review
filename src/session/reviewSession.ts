@@ -81,8 +81,13 @@ export class ReviewSession implements vscode.Disposable {
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private worktreeSelectionGeneration = 0;
     private settledGeneration = 0;
-    /** restore() is opening the default mode on first use. */
-    private firstUseOpening = false;
+    /**
+     * Owner of the automatic first-use open, if one is running. A checkout
+     * during it hands ownership to a reopen for the new branch; clearing the
+     * UI or an explicit request revokes it.
+     */
+    private firstUseOwner: number | undefined;
+    private firstUseOwners = 0;
     /** Callers waiting for the final result of a transition that is retrying. */
     private retryWaiters: Array<(applied: boolean) => void> = [];
     private retryGeneration: number | undefined;
@@ -165,13 +170,7 @@ export class ReviewSession implements vscode.Disposable {
         const active = this.reviewRegistry.getActiveReview();
         if (!active) {
             if (this.reviewRegistry.isFirstUse()) {
-                this.firstUseOpening = true;
-                let attempt: ReviewAttempt;
-                try {
-                    attempt = await this.openDefaultMode();
-                } finally {
-                    this.firstUseOpening = false;
-                }
+                const attempt = await this.runFirstUseOpen();
                 if (attempt !== 'failed') {
                     return;
                 }
@@ -399,6 +398,9 @@ export class ReviewSession implements vscode.Disposable {
         { keepActiveReview = false }: { keepActiveReview?: boolean } = {}
     ): Promise<void> {
         const generation = reservedGeneration ?? this.transitionCoordinator.beginTransition();
+        // The view is being cleared on purpose (Clear All, Delete, ...): no
+        // automatic first-use open may recreate a review afterwards.
+        this.firstUseOwner = undefined;
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return;
         }
@@ -478,6 +480,9 @@ export class ReviewSession implements vscode.Disposable {
         describe: (review: Review, branch: string, fileCount: number) => string
     ): Promise<ReviewAttempt> {
         const generation = this.transitionCoordinator.beginTransition();
+        if (!options.quiet) {
+            this.firstUseOwner = undefined; // an explicit request takes over
+        }
         let branch: string | undefined;
         try {
             branch = await this.gitService.getCurrentBranch();
@@ -696,6 +701,19 @@ export class ReviewSession implements vscode.Disposable {
      * the user has not meanwhile established a comparison or started a
      * request: an explicit action always wins over the late restore.
      */
+    private async runFirstUseOpen(): Promise<ReviewAttempt> {
+        const owner = ++this.firstUseOwners;
+        this.firstUseOwner = owner;
+        try {
+            return await this.openDefaultMode();
+        } finally {
+            // An older open finishing must not revoke its successor.
+            if (this.firstUseOwner === owner) {
+                this.firstUseOwner = undefined;
+            }
+        }
+    }
+
     private openDefaultMode(): Promise<ReviewAttempt> {
         return this.reviewRegistry.getActiveMode() === 'uncommitted'
             ? this.reviewUncommitted({ quiet: true })
@@ -1159,9 +1177,9 @@ export class ReviewSession implements vscode.Disposable {
             this.gitService.getSelectedWorktreeRoot()
         );
         if (!this.reviewRegistry.getActiveReview()) {
-            if (this.firstUseOpening && branch) {
+            if (this.firstUseOwner !== undefined && branch) {
                 // The first-use open was for the previous branch: open the new one.
-                void this.openDefaultMode();
+                void this.runFirstUseOpen();
                 return;
             }
             void this.clearReviewUi();

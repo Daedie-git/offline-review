@@ -183,7 +183,12 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         if (primary) {
             return primary;
         }
-        return this.gitService.getSoleLocalBranch(current);
+        // As in the review session: a local base yields to the upstream it
+        // tracks when that ref is local, so opening the sidebar cannot save a
+        // stale local main as the preferred base.
+        const sole = await this.gitService.getSoleLocalBranch(current);
+        const upstream = sole ? await this.gitService.getUpstreamBranch(sole) : undefined;
+        return upstream && upstream !== current && branches.includes(upstream) ? upstream : sole;
     }
 
     private updateWebview(): void {

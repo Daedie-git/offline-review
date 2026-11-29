@@ -2449,3 +2449,43 @@ test('a checkout during the first-use open opens the new branch instead of clear
     await restoring;
     assert.deepEqual(calls, [['branch', { quiet: true }], ['branch', { quiet: true }]]);
 });
+
+function firstUseCheckoutSession() {
+    const context = bugFixSession({ registry: { firstUse: true } });
+    const { session } = context;
+    session.gitService.isLocalWorktreeSelected = () => true;
+    session.gitService.getSelectedWorktreeRoot = () => '/tmp/offline-review-first-use';
+    session.gitFileContentProvider.refreshAllWorkingTree = () => {};
+    const pending = [];
+    session.reviewActiveBranch = options => {
+        context.calls.push(['branch', options]);
+        return new Promise(resolve => pending.push(resolve));
+    };
+    return { ...context, pending };
+}
+
+test('a checkout after Clear All during the first-use open does not recreate a review', async () => {
+    installVscodeMock('/tmp/offline-review-first-use');
+    const { session, calls, pending } = firstUseCheckoutSession();
+    const restoring = session.restore();
+    await new Promise(resolve => setImmediate(resolve));
+    await session.clearReviewUi(undefined, true); // Clear All keeps the comparison, ends first use
+    session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' });
+    pending[0]('superseded');
+    await restoring;
+    assert.deepEqual(calls.filter(call => Array.isArray(call) && call[0] === 'branch').length, 1);
+});
+
+test('first-use ownership passes along successive checkouts', async () => {
+    installVscodeMock('/tmp/offline-review-first-use');
+    const { session, calls, pending } = firstUseCheckoutSession();
+    const restoring = session.restore();
+    await new Promise(resolve => setImmediate(resolve));
+    session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' }); // reopen for B
+    pending[0]('superseded'); // A's open ends; it must not revoke B's ownership
+    await restoring;
+    session.handleCheckoutChanged({ previousBranch: 'b', branch: 'c' }); // B still preparing
+    assert.equal(calls.filter(call => Array.isArray(call) && call[0] === 'branch').length, 3);
+    pending[1]('superseded');
+    pending[2]('applied');
+});
