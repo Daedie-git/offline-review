@@ -99,6 +99,8 @@ export class ReviewSession implements vscode.Disposable {
     private lateRestoreDeferred = false;
     /** A stale reload found the session busy; run it when the request settles. */
     private staleReloadDeferred = false;
+    /** A HEAD change arrived while a request was unsettled. */
+    private headCheckDeferred = false;
     private disposed = false;
 
     constructor(dependencies: ReviewSessionDependencies) {
@@ -124,6 +126,7 @@ export class ReviewSession implements vscode.Disposable {
     dispose(): void {
         this.disposed = true;
         this.staleReloadDeferred = false;
+        this.headCheckDeferred = false;
         this.refsCheckDeferred = false;
         this.lateRestoreDeferred = false;
         // Supersede in-flight preparations so none publishes after teardown.
@@ -212,6 +215,10 @@ export class ReviewSession implements vscode.Disposable {
             if (this.staleReloadDeferred) {
                 this.staleReloadDeferred = false;
                 void this.reloadStaleComments();
+            }
+            if (this.headCheckDeferred) {
+                this.headCheckDeferred = false;
+                void this.handleHeadChanged();
             }
         }
     }
@@ -1071,6 +1078,14 @@ export class ReviewSession implements vscode.Disposable {
         if (!this.gitService.isLocalWorktreeSelected()) {
             return;
         }
+        if (this.disposed) {
+            return;
+        }
+        if (!this.isIdle()) {
+            // A request is preparing (or waiting on a dialog): decide once it settles.
+            this.headCheckDeferred = true;
+            return;
+        }
         const active = this.reviewRegistry.getActiveReview();
         if (!active) {
             return;
@@ -1079,11 +1094,22 @@ export class ReviewSession implements vscode.Disposable {
         const plan = this.changedFilesProvider.getDiffPlan();
         const detached = active.mode === 'uncommitted'
             && !await this.gitService.getCurrentBranch();
-        // A request that started while Git answered (say, a switch to
-        // another review) owns the view now; this callback is outdated.
-        if (!this.transitionCoordinator.isCurrent(generation)
-            || this.reviewRegistry.getActiveReview()?.id !== active.id
+        if (this.disposed) {
+            return;
+        }
+        // Another review won meanwhile: this notice no longer applies.
+        if (this.reviewRegistry.getActiveReview()?.id !== active.id
             || this.changedFilesProvider.getDiffPlan() !== plan) {
+            return;
+        }
+        // Same review, but a request started (and maybe was cancelled) while
+        // Git answered: discard this lookup, keep the notice.
+        if (!this.transitionCoordinator.isCurrent(generation) || !this.isIdle()) {
+            if (this.isIdle()) {
+                void this.handleHeadChanged();
+            } else {
+                this.headCheckDeferred = true;
+            }
             return;
         }
         if (detached) {

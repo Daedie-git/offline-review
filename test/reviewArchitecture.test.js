@@ -2186,3 +2186,18 @@ test('a HEAD refresh that a review switch overtook is discarded', async () => {
     await refreshing;
     assert.deepEqual(calls, []);
 });
+
+test('a HEAD change during a pending request is handled once that request settles', async () => {
+    installVscodeMock('/tmp/offline-review-head-deferred');
+    const uncommitted = { id: 'u', mode: 'uncommitted', branch: 'feature' };
+    const { session, calls } = bugFixSession({
+        registry: { active: uncommitted },
+        gitService: { isLocalWorktreeSelected: () => true, getCurrentBranch: async () => 'feature' },
+    });
+    const generation = session.transitionCoordinator.beginTransition(); // a checkout prompt is open
+    await session.handleHeadChanged();
+    assert.deepEqual(calls, [], 'no transition is reserved over the pending request');
+    session.settleTransition(generation); // the prompt is cancelled
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(calls, [['transition', 'u', { persistSelection: false }]]);
+});
