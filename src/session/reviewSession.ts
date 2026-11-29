@@ -181,8 +181,11 @@ export class ReviewSession implements vscode.Disposable {
         if (checkout?.kind === 'checkout') {
             checkout.excluded.add(identity);
         }
-        if (review.mode !== 'uncommitted'
-            || !(this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs'))) return undefined;
+        // An outage-interrupted comment reload can follow a checkout move it
+        // finds on recovery, so it is pending follow work too.
+        const followPending = this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs')
+            || this.interruptedCommentReloads.size > 0;
+        if (review.mode !== 'uncommitted' || !followPending) return undefined;
         const entry: DeletionPremise = {
             root: this.gitService.getSelectedWorktreeRoot(),
             branch: review.branch,

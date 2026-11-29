@@ -1308,3 +1308,20 @@ test('a checkout move during an outage is followed when the delayed retry finds 
     assert.equal(ui.provider.getDiffPlan()?.branch, 'moved-away');
     assert.equal(env.session.interruptedCommentReloads.size, 0);
 });
+
+test('a review deleted during the outage retry delay is not recreated by the followed move', async t => {
+    const env = await openWorktreeComment(t, { linked: true });
+    const { repo, root, ui, session } = env;
+    repo.git('branch', 'next', 'feature');
+    const { registry } = seedRegistry(t, repo);
+    const destination = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    await interruptCommentReload(t, env, { duringOutage: () => repo.git('-C', root, 'switch', '-q', 'next') });
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    assert.equal(await ui.command('deleteReview', destination.id), 'applied');
+    const nextReviews = () => repo.registry().reviews.filter(review => review.mode === 'uncommitted' && review.branch === 'next');
+    assert.equal(nextReviews().length, 0);
+    await new Promise(resolve => setTimeout(resolve, 3500)); // past the 2 s retry and its follow
+    assert.equal(nextReviews().length, 0, 'the follow honours the deletion');
+    assert.notEqual(ui.provider.getDiffPlan()?.branch, 'next');
+});
