@@ -66,7 +66,7 @@ export interface FileChange {
     status: FileChangeStatus;
     filePath: string;
     oldFilePath?: string; // for renames
-    contentHash?: string; // exact bytes of an annotated worktree target, when readable
+    contentHash?: string | null; // null if an annotated target could not be hashed
 }
 
 export type FileChangeStatus = 'added' | 'modified' | 'deleted' | 'renamed';

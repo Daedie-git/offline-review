@@ -833,12 +833,12 @@ export class GitService {
                 if (file.status === 'deleted' || !annotatedFiles?.has(file.filePath)) continue;
                 signal?.throwIfAborted();
                 // Hash exact bytes, without buffering even very large annotated files.
-                file.contentHash = await this.readWorkingTreePath(plan.worktreeRoot, file.filePath,
+                file.contentHash = (await this.readWorkingTreePath(plan.worktreeRoot, file.filePath,
                     async filePath => {
                         const hash = crypto.createHash('sha256');
                         for await (const chunk of fs.createReadStream(filePath, { signal })) hash.update(chunk);
                         return hash.digest('hex');
-                    }, async linkPath => crypto.createHash('sha256').update(await fs.promises.readlink(linkPath, 'buffer')).digest('hex'));
+                    }, async linkPath => crypto.createHash('sha256').update(await fs.promises.readlink(linkPath, 'buffer')).digest('hex'))) ?? null;
             }
         }
         signal?.throwIfAborted();

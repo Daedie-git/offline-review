@@ -157,6 +157,17 @@ export class ReviewAnchorResolver {
         }
     }
 
+    /** Replace only these files' projections, keeping the current plan and other documents. */
+    applyFileProjections(state: PreparedReviewCommentState, files: readonly FileChange[]): void {
+        const current = this.appliedState;
+        if (current?.plan !== state.plan) return;
+        const paths = new Set(files.map(file => file.filePath));
+        this.publish(freezeState(state.plan, [
+            ...current.projections.filter(projection => !paths.has(projection.thread.filePath)),
+            ...state.projections,
+        ]));
+    }
+
     getAppliedState(plan?: DiffPlan): PreparedReviewCommentState | undefined {
         if (!this.appliedState) {
             return undefined;

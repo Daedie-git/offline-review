@@ -340,7 +340,8 @@ async function openWorktreeComment(t) {
     await ui.command('refreshFiles');
     const uri = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').rightUri;
     const document = await ui.openVirtualDocument(uri);
-    return { repo, ui, document, saved, resolver: (await restoring).receiver.reviewAnchorResolver };
+    const session = (await restoring).receiver;
+    return { repo, ui, document, saved, session, resolver: session.reviewAnchorResolver };
 }
 
 test('a reply still uses the editor after a language change reopens the same document', async t => {
@@ -577,6 +578,63 @@ test('the first foreign annotation keeps the open comparison and records a hash 
     await reload();
     assert.notEqual(ui.provider.getDiffPlan(), plan, 'a later byte change is compared with the newly learned baseline');
     assert.equal(visible().range.start.line, 1);
+});
+
+test('learning a local annotation baseline reprojects the closed file without replacing its plan', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    repo.write('draft.txt', 'one\ntwo\n');
+    await ui.activate();
+    const session = (await restoring).receiver;
+    await ui.command('reviewUncommitted');
+    const plan = ui.provider.getDiffPlan();
+    const document = await ui.openVirtualDocument(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').rightUri);
+    const draft = { uri: document.uri, range: new ui.vscode.Range(0, 0, 0, 0), comments: [], dispose() {} };
+    await ui.command('replyComment', { thread: draft, text: 'first local annotation' });
+    const closing = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument')();
+    ui.closeVirtualDocument(document);
+    await (await closing).result;
+    const line = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed).range.start.line;
+    const hash = () => ui.provider.getPreparedState().files.find(file => file.filePath === 'draft.txt').contentHash;
+    assert.equal(line(), 0);
+    assert.equal(hash(), undefined);
+    repo.write('draft.txt', 'two\none\n');
+    await session.handleHeadChanged();
+    assert.equal(ui.provider.getDiffPlan(), plan);
+    assert.equal(line(), 1);
+    assert.match(hash(), /^[0-9a-f]{64}$/);
+});
+
+test('a transient hash failure preserves the last baseline until the next HEAD check', async t => {
+    const { repo, ui, document, resolver, session } = await openWorktreeComment(t);
+    const closing = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument')();
+    ui.closeVirtualDocument(document);
+    await (await closing).result;
+    const head = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshHead');
+    const reading = fs.createReadStream;
+    let failed = false;
+    t.mock.method(fs, 'createReadStream', (file, ...args) => {
+        if (!failed && file === path.join(repo.root, 'draft.txt')) {
+            failed = true;
+            throw Object.assign(new Error('transient I/O failure'), { code: 'EIO' });
+        }
+        return reading(file, ...args);
+    });
+    const plan = ui.provider.getDiffPlan();
+    const hash = () => ui.provider.getPreparedState().files.find(file => file.filePath === 'draft.txt').contentHash;
+    const before = hash();
+    repo.write('draft.txt', 'inserted\nnumber one\n');
+    await session.handleHeadChanged();
+    assert.equal(failed, true);
+    assert.equal(hash(), before);
+    assert.equal(ui.provider.getDiffPlan(), plan);
+    const next = head();
+    ui.notifyGit();
+    await (await next).result;
+    assert.notEqual(ui.provider.getDiffPlan(), plan);
+    assert.notEqual(hash(), before);
+    assert.equal(resolver.getAppliedState().projections[0].effectiveStartLine, 1);
 });
 
 test('superseding comment preparation releases completed files before a stalled read returns', async t => {
