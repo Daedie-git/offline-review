@@ -1,59 +1,45 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { AuthorIdentity } from './authorIdentity';
-import { GitService } from './git/gitService';
+import {
+    addOrReplyWorkspaceComment,
+    createReviewThread,
+    registerCommentCommands,
+} from './commands/commentCommands';
+import { registerReviewCommands } from './commands/reviewCommands';
+import { registerWorkspaceCommentViewCommands } from './commands/workspaceCommentViewCommands';
+import { ReviewAnchorResolver } from './comments/reviewAnchorResolver';
+import { ReviewCommentController } from './comments/commentController';
+import { ReviewFileDecorationProvider } from './decorations/fileDecorationProvider';
 import { GitFileContentProvider } from './git/gitFileContentProvider';
+import { GitService } from './git/gitService';
+import { registerVirtualDocLanguageFeatures } from './language/virtualDocLanguageFeatures';
 import { LocalPrManager } from './services/localPrManager';
-import { ReviewTransitionCoordinator } from './services/reviewTransitionCoordinator';
 import { ReviewCommentsWatcherCoordinator } from './services/reviewCommentsWatcherCoordinator';
+import { ReviewTransitionCoordinator } from './services/reviewTransitionCoordinator';
+import { ReviewSession } from './session/reviewSession';
 import { StorageService } from './storage/storageService';
+import { LocalReviewTool } from './tools/localReviewTool';
+import { errorMessage } from './util/guards';
 import { BranchSelectorWebviewProvider } from './views/branchSelectorWebviewProvider';
 import { ChangedFilesProvider, FileChangeItem } from './views/changedFilesProvider';
-import { LocalPrsProvider, LocalPrItem } from './views/localPrsProvider';
-import { LocalCommentsProvider, CommentFileItem } from './views/localCommentsProvider';
-import { ReviewCommentController } from './comments/commentController';
-import { ReviewAnchorResolver } from './comments/reviewAnchorResolver';
-import { LocalReviewTool } from './tools/localReviewTool';
-import { ReviewFileDecorationProvider } from './decorations/fileDecorationProvider';
-import { SuggestChangePanel } from './views/suggestChangePanel';
-import { registerVirtualDocLanguageFeatures } from './language/virtualDocLanguageFeatures';
-import { WorkspacePathResolver } from './workspaceComments/pathResolver';
-import { WorkspaceCommentStorage } from './workspaceComments/storage';
+import { LocalCommentsProvider } from './views/localCommentsProvider';
+import { LocalPrsProvider } from './views/localPrsProvider';
 import { WorkspaceCommentController } from './workspaceComments/controller';
-import {
-    CodeCommentThreadItem,
-    WorkspaceCommentsProvider,
-} from './workspaceComments/provider';
+import { WorkspacePathResolver } from './workspaceComments/pathResolver';
+import { WorkspaceCommentsProvider } from './workspaceComments/provider';
+import { WorkspaceCommentStorage } from './workspaceComments/storage';
 import { WorkspaceCommentsTool } from './workspaceComments/tool';
 import {
     WorkspaceCommentOpener,
     WorkspaceCommentRefresher,
     WorkspaceCommentsWatcherCoordinator,
 } from './workspaceComments/wiring';
-import {
-    formatReviewLabel,
-    LocalPr,
-} from './types';
-import { errorMessage } from './util/guards';
-import {
-    addOrReplyWorkspaceComment,
-    commentFilePath,
-    createReviewThread,
-    registerCommentCommands,
-} from './commands/commentCommands';
-import { findOpenDocument } from './util/editor';
 
-interface TransitionOptions {
-    ensureCommentsFile?: boolean;
-    showError?: boolean;
-}
-
-interface ReviewModeOptions {
-    quiet?: boolean;
-}
-
-type ReviewAttempt = 'applied' | 'superseded' | 'failed' | 'pending';
-
+/**
+ * Composition root: build the services and views, connect events to the
+ * review session, and register commands. Behaviour lives in the modules.
+ */
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!workspaceRoot) {
@@ -210,359 +196,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         );
     }
 
-    // Every review switch/refresh runs through this generation. Preparation does
-    // not mutate visible state; one synchronous apply publishes only the winner.
-    let transitionRetryTimer: ReturnType<typeof setTimeout> | undefined;
-    let comparisonReview: LocalPr | undefined;
-    const transitionToReview = async (
-        review: LocalPr,
-        options: TransitionOptions = {},
-        reservedGeneration?: number
-    ): Promise<boolean | 'pending'> => {
-        const generation = reservedGeneration ?? transitionCoordinator.beginTransition();
-        if (!transitionCoordinator.isCurrent(generation)) {
-            return false;
-        }
-        try {
-            const guarded = await transitionCoordinator.prepareStable({
-                generation,
-                reviewId: review.id,
-                worktreeRoot: review.mode === 'uncommitted'
-                    ? gitService.getSelectedWorktreeRoot()
-                    : undefined,
-                prepare: async () => {
-                    const [prepared, currentBranch] = await Promise.all([
-                        changedFilesProvider.prepareRefresh(review),
-                        gitService.getCurrentBranch(),
-                    ]);
-                    const preparedComments = await reviewAnchorResolver.prepare(
-                        prepared.plan,
-                        prepared.files
-                    );
-                    return { prepared, currentBranch, preparedComments };
-                },
-            });
-            if (guarded.status === 'superseded'
-                || !localPrManager.getReviewById(review.id)) {
-                return false;
-            }
-            if (guarded.status === 'retry') {
-                if (transitionRetryTimer) {
-                    clearTimeout(transitionRetryTimer);
-                }
-                transitionRetryTimer = setTimeout(() => {
-                    if (transitionCoordinator.isCurrent(generation)
-                        && localPrManager.getReviewById(review.id)) {
-                        void transitionToReview(review, options, generation);
-                    }
-                }, 100);
-                return 'pending';
-            }
-            if (!transitionCoordinator.isCurrent(generation)
-                || !transitionCoordinator.inputsAreCurrent(guarded.snapshot)) {
-                return false;
-            }
-
-            const { prepared, currentBranch, preparedComments } = guarded.value;
-            if (options.ensureCommentsFile !== false) {
-                storageService.ensureCommentsFileForReview(review.id);
-            }
-            if (!transitionCoordinator.isCurrent(generation)
-                || !transitionCoordinator.inputsAreCurrent(guarded.snapshot)) {
-                return false;
-            }
-            if (!localPrManager.setActiveReview(review.id)) {
-                return false;
-            }
-            reviewAnchorResolver.applyPreparedState(preparedComments);
-            changedFilesProvider.applyPreparedState(prepared);
-            if (prepared.plan.kind === 'branch') {
-                localPrManager.updateBranchReviewFallbackCommits(
-                    prepared.plan.reviewId,
-                    prepared.plan.baseCommit,
-                    prepared.plan.targetCommit
-                );
-            }
-            comparisonReview = localPrManager.getReviewById(review.id);
-            commentController.setReviewableFiles(
-                prepared.files.map(file => file.filePath),
-                prepared.files
-                    .filter(file => file.status === 'deleted')
-                    .map(file => file.filePath)
-            );
-            commentController.loadAllThreads(prepared.plan, preparedComments);
-            branchSelectorProvider.setReviewState({
-                review,
-                currentBranch: currentBranch ?? '',
-            });
-            localPrsProvider.refresh();
-            localCommentsProvider.refresh();
-            fileDecorationProvider.refresh();
-            return true;
-        } catch (error: unknown) {
-            if (transitionCoordinator.isCurrent(generation) && options.showError !== false) {
-                vscode.window.showErrorMessage(
-                    `Offline Review refresh failed: ${errorMessage(error)}`
-                );
-            }
-            return false;
-        }
-    };
-
-    const clearReviewUi = async (
-        reservedGeneration?: number,
-        preserveComparison = false
-    ): Promise<void> => {
-        const generation = reservedGeneration ?? transitionCoordinator.beginTransition();
-        if (!transitionCoordinator.isCurrent(generation)) {
-            return;
-        }
-        localPrManager.deactivateReview();
-        reviewAnchorResolver.clear();
-        if (preserveComparison) {
-            changedFilesProvider.clearReviewProgress();
-        } else {
-            comparisonReview = undefined;
-            changedFilesProvider.clear();
-        }
-        commentController.setReviewableFiles([]);
-        commentController.loadAllThreads();
-        localPrsProvider.refresh();
-        localCommentsProvider.refresh();
-        fileDecorationProvider.refresh();
-        if (preserveComparison) {
-            return;
-        }
-        const currentBranch = await gitService.getCurrentBranch();
-        if (transitionCoordinator.isCurrent(generation)) {
-            branchSelectorProvider.setReviewState({
-                currentBranch: currentBranch ?? '',
-                compare: currentBranch ?? '',
-                mode: localPrManager.getActiveMode(),
-            });
-        }
-    };
-
-    const getOrCreateUncommittedReview = async (branch: string): Promise<LocalPr> => {
-        const existing = localPrManager.findReviewByBranch(branch, 'uncommitted');
-        return existing ?? localPrManager.createUncommittedReview(branch, false);
-    };
-
-    const getOrCreateBranchReview = async (
-        baseBranch: string,
-        targetBranch: string
-    ): Promise<LocalPr> => {
-        const existing = localPrManager.listReviews().find(review =>
-            review.mode === 'branch'
-            && review.baseBranch === baseBranch
-            && review.targetBranch === targetBranch
-        );
-        return existing
-            ?? localPrManager.createBranchReview(baseBranch, targetBranch, false);
-    };
-
-    /**
-     * Open (or create) a review for the checked-out branch. `findReview` returns
-     * the review, a warning when none can be chosen, or undefined when
-     * superseded; `describe` builds the success message.
-     */
-    const openReviewForCurrentBranch = async (
-        options: ReviewModeOptions,
-        failureLabel: string,
-        findReview: (branch: string, generation: number) =>
-            Promise<{ review: LocalPr } | { warning: string } | undefined>,
-        describe: (review: LocalPr, branch: string, fileCount: number) => string
-    ): Promise<ReviewAttempt> => {
-        const generation = transitionCoordinator.beginTransition();
-        const branch = await gitService.getCurrentBranch();
-        if (!transitionCoordinator.isCurrent(generation)) {
-            return 'superseded';
-        }
-        if (!branch) {
-            if (!options.quiet) {
-                vscode.window.showWarningMessage(
-                    'Offline Review: no current Git branch (detached HEAD?).'
-                );
-            }
-            return 'failed';
-        }
-        try {
-            const found = await findReview(branch, generation);
-            if (!transitionCoordinator.isCurrent(generation)) {
-                return 'superseded';
-            }
-            if (!found || 'warning' in found) {
-                if (found && !options.quiet) {
-                    vscode.window.showWarningMessage(found.warning);
-                }
-                return 'failed';
-            }
-            const { review } = found;
-            const applied = await transitionToReview(
-                review,
-                { showError: !options.quiet },
-                generation
-            );
-            if (applied === 'pending') {
-                return 'pending';
-            }
-            if (!applied) {
-                return transitionCoordinator.isCurrent(generation) ? 'failed' : 'superseded';
-            }
-            if (!options.quiet) {
-                const count = changedFilesProvider.getAllFilePaths().length;
-                vscode.window.showInformationMessage(describe(review, branch, count));
-            }
-            return 'applied';
-        } catch (error: unknown) {
-            if (!transitionCoordinator.isCurrent(generation)) {
-                return 'superseded';
-            }
-            if (!options.quiet) {
-                vscode.window.showErrorMessage(
-                    `Could not open ${failureLabel}: ${errorMessage(error)}`
-                );
-            }
-            return 'failed';
-        }
-    };
-
-    const fileCountLabel = (count: number): string =>
-        `${count} file${count === 1 ? '' : 's'}`;
-
-    const reviewUncommitted = (options: ReviewModeOptions = {}): Promise<ReviewAttempt> =>
-        openReviewForCurrentBranch(
-            options,
-            'uncommitted review',
-            async branch => ({ review: await getOrCreateUncommittedReview(branch) }),
-            (_review, branch, count) =>
-                `Uncommitted review on ${branch}: ${fileCountLabel(count)}`
-        );
-
-    const resolveBaseBranch = async (
-        compareBranch: string,
-        generation?: number
-    ): Promise<string | undefined> => {
-        const branches = await gitService.getBranches(true);
-        if (generation !== undefined && !transitionCoordinator.isCurrent(generation)) {
-            return undefined;
-        }
-        const selected = branchSelectorProvider.getSourceBranch()
-            || localPrManager.getPreferredBaseBranch();
-        let base = selected && branches.includes(selected) ? selected : undefined;
-
-        if (!base) {
-            base = await gitService.getPrimaryBranch(branches, undefined, {
-                allowUnavailable: false,
-                localFallback: false,
-            });
-        }
-        if (!base) {
-            base = await gitService.getSoleLocalBranch(compareBranch);
-        }
-        if (!base) {
-            const localBranches = await gitService.getBranches(false);
-            if (localBranches.length === 1 && localBranches[0] === compareBranch) {
-                base = compareBranch;
-            }
-        }
-        if (generation !== undefined && !transitionCoordinator.isCurrent(generation)) {
-            return undefined;
-        }
-        if (base) {
-            localPrManager.setPreferredBaseBranch(base);
-        }
-        return base;
-    };
-
-    const reviewActiveBranch = (options: ReviewModeOptions = {}): Promise<ReviewAttempt> =>
-        openReviewForCurrentBranch(
-            options,
-            'branch review',
-            async (branch, generation) => {
-                const base = await resolveBaseBranch(branch, generation);
-                if (!transitionCoordinator.isCurrent(generation)) {
-                    return undefined;
-                }
-                if (!base) {
-                    return {
-                        warning: 'Offline Review: no primary/base branch found. '
-                            + 'Fetch remote metadata or select a base branch.',
-                    };
-                }
-                return { review: await getOrCreateBranchReview(base, branch) };
-            },
-            (review, branch, count) => {
-                const suffix = review.mode === 'branch' && review.baseBranch === branch
-                    ? ' (intentional primary-branch self-review)'
-                    : '';
-                return `Branch review: ${formatReviewLabel(review)} — ${fileCountLabel(count)}${suffix}`;
-            }
-        );
-
-    const activateReviewFromUi = async (review: LocalPr): Promise<void> => {
-        const generation = transitionCoordinator.beginTransition();
-        if (review.mode === 'branch') {
-            await transitionToReview(review, {}, generation);
-            return;
-        }
-
-        const currentBranch = await gitService.getCurrentBranch();
-        if (!transitionCoordinator.isCurrent(generation)) {
-            return;
-        }
-        if (currentBranch === review.branch) {
-            await transitionToReview(review, {}, generation);
-            return;
-        }
-
-        const openCurrent = currentBranch
-            ? `Open ${currentBranch} (Recommended)`
-            : undefined;
-        const switchSaved = `Switch to ${review.branch}`;
-        const choices = openCurrent
-            ? [openCurrent, switchSaved, 'Cancel']
-            : [switchSaved, 'Cancel'];
-        const answer = await vscode.window.showWarningMessage(
-            `This uncommitted review belongs to "${review.branch}", but `
-                + `${currentBranch ? `"${currentBranch}" is checked out` : 'HEAD is detached'}.`,
-            { modal: true },
-            ...choices
-        );
-        if (!transitionCoordinator.isCurrent(generation)) {
-            return;
-        }
-
-        if (answer === openCurrent && currentBranch) {
-            await reviewUncommitted();
-        } else if (answer === switchSaved) {
-            try {
-                await gitService.checkoutBranch(review.branch);
-                await transitionToReview(review);
-            } catch (error: unknown) {
-                vscode.window.showErrorMessage(
-                    `Could not switch to ${review.branch}: ${errorMessage(error)}`
-                );
-            }
-        }
-    };
-
+    const session = new ReviewSession({
+        gitService,
+        localPrManager,
+        storageService,
+        transitionCoordinator,
+        reviewAnchorResolver,
+        changedFilesProvider,
+        commentController,
+        branchSelectorProvider,
+        localPrsProvider,
+        localCommentsProvider,
+        fileDecorationProvider,
+        gitFileContentProvider,
+    });
+    context.subscriptions.push(session);
     if (initialized) {
-        const active = localPrManager.getActiveReview();
-        if (!active) {
-            await clearReviewUi();
-        } else {
-            const restored = active.mode === 'uncommitted'
-                // Local is the default worktree; never auto-checkout a saved branch.
-                ? await reviewUncommitted({ quiet: true }) !== 'failed'
-                : await transitionToReview(active);
-            if (!restored) {
-                await clearReviewUi();
-            }
-        }
+        await session.restore();
     }
 
-    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
     context.subscriptions.push(
         vscode.workspace.onDidSaveTextDocument(document => {
             // Workspace comments are independent of review state and refresh on
@@ -574,170 +226,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     `Workspace code comments could not be reloaded: ${errorMessage(error)}`
                 );
             }
-
-            const selectedWorktreeRoot = gitService.getSelectedWorktreeRoot();
-            const relevantSource = document.uri.scheme !== 'file'
-                || relativePathInRoot(document.uri.fsPath, selectedWorktreeRoot);
-            const active = localPrManager.getActiveReview();
-            if (!relevantSource || active?.mode !== 'uncommitted') {
-                return;
-            }
-            transitionCoordinator.markWorktreeChanged(selectedWorktreeRoot);
-
-            const plan = changedFilesProvider.getDiffPlan();
-            if (plan?.kind === 'worktree'
-                && plan.reviewId === active.id
-                && plan.worktreeRoot === selectedWorktreeRoot) {
-                if (document.uri.scheme === 'file') {
-                    const filePath = relativePathInRoot(
-                        document.uri.fsPath,
-                        plan.worktreeRoot
-                    );
-                    if (filePath) {
-                        gitFileContentProvider.refreshWorkingTreeFile(
-                            filePath,
-                            plan.worktreeRoot
-                        );
-                    }
-                } else {
-                    gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
-                }
-            }
-            if (refreshTimer) {
-                clearTimeout(refreshTimer);
-            }
-            const reviewId = active.id;
-            refreshTimer = setTimeout(() => {
-                const current = localPrManager.getActiveReview();
-                if (current?.id === reviewId
-                    && current.mode === 'uncommitted'
-                    && gitService.getSelectedWorktreeRoot() === selectedWorktreeRoot) {
-                    // Always reserve a fresh winner. This is also the fallback
-                    // when a save raced a preparation that later failed.
-                    void reviewUncommitted({ quiet: true });
-                }
-            }, 500);
-        }),
-        { dispose: () => refreshTimer && clearTimeout(refreshTimer) },
-        { dispose: () => transitionRetryTimer && clearTimeout(transitionRetryTimer) }
-    );
-
-    let worktreeSelectionGeneration = 0;
-    context.subscriptions.push(
-        branchSelectorProvider.onDidSelectBranches(() => {
-            // Selecting a base only updates preference. Mode buttons apply it.
+            session.handleDocumentSaved(document);
         }),
         gitService.onDidChangeWorktreeSelection(() => {
-            // The selector changes only Git review context. VS Code stays in the
-            // original workspace while this coordinator refreshes the mode.
-            const selectionGeneration = ++worktreeSelectionGeneration;
-            void (async () => {
-                const initiatingReviewId = localPrManager.getActiveReview()?.id;
-                if (!initiatingReviewId) {
-                    await clearReviewUi();
-                    branchSelectorProvider.refresh();
-                    fileDecorationProvider.refresh();
-                    return;
-                }
-                const applySelectedMode = (): Promise<ReviewAttempt> =>
-                    localPrManager.getActiveMode() === 'uncommitted'
-                        ? reviewUncommitted({ quiet: true })
-                        : reviewActiveBranch({ quiet: true });
-                let result = await applySelectedMode();
-                if (selectionGeneration !== worktreeSelectionGeneration) {
-                    return;
-                }
-
-                const appliedPlan = changedFilesProvider.getDiffPlan();
-                if (result === 'superseded'
-                    && appliedPlan?.worktreeRoot !== gitService.getSelectedWorktreeRoot()) {
-                    // A background event raced the selector. Retry once so the
-                    // latest selected checkout remains authoritative, unless a
-                    // destructive command deliberately made the UI inactive.
-                    if (localPrManager.getActiveReview()?.id !== initiatingReviewId) {
-                        return;
-                    }
-                    result = await applySelectedMode();
-                    if (selectionGeneration !== worktreeSelectionGeneration) {
-                        return;
-                    }
-                }
-                if (result === 'failed') {
-                    await clearReviewUi();
-                }
-                branchSelectorProvider.refresh();
-                fileDecorationProvider.refresh();
-            })();
+            void session.handleWorktreeSelectionChanged();
         }),
-        gitService.onDidChangeCheckout(({ branch }) => {
-            if (!gitService.isLocalWorktreeSelected()) {
-                return;
-            }
-            // Open worktree documents may survive checkouts; invalidate each
-            // actual cached identity before preparing the next branch state.
-            gitFileContentProvider.refreshAllWorkingTree(
-                gitService.getSelectedWorktreeRoot()
-            );
-            if (!localPrManager.getActiveReview()) {
-                void clearReviewUi();
-                return;
-            }
-            if (!branch) {
-                // Reserve immediately so any in-flight transition for the former
-                // branch cannot publish after the checkout becomes detached.
-                transitionCoordinator.beginTransition();
-                if (localPrManager.getActiveMode() === 'uncommitted') {
-                    void clearReviewUi();
-                    void vscode.window.showWarningMessage(
-                        'Offline Review: uncommitted reviews are unavailable while HEAD is detached. '
-                            + 'Check out a branch to continue.'
-                    );
-                }
-                return;
-            }
-
-            if (localPrManager.getActiveMode() === 'uncommitted') {
-                // This path reserves its generation before the first Git await,
-                // so rapid B -> C checkouts cannot let B cancel C.
-                void reviewUncommitted({ quiet: true });
-            } else {
-                void reviewActiveBranch({ quiet: true });
-            }
-        }),
+        gitService.onDidChangeCheckout(change => session.handleCheckoutChanged(change)),
         gitService.onDidChangeHead(() => {
-            if (!gitService.isLocalWorktreeSelected()) {
-                return;
-            }
-            void (async () => {
-                const active = localPrManager.getActiveReview();
-                if (!active) {
-                    return;
-                }
-                if (active.mode === 'uncommitted' && !await gitService.getCurrentBranch()) {
-                    await clearReviewUi();
-                    return;
-                }
-                await transitionToReview(active);
-            })();
+            void session.handleHeadChanged();
         })
     );
 
-    const reloadCommentsFromDisk = (changedReviewId?: string): void => {
-        const active = localPrManager.getActiveReview();
-        if (active && (!changedReviewId || active.id === changedReviewId)) {
-            // Reserve a new winner even when another transition is preparing;
-            // the external revision must never be folded into stale work.
-            void transitionToReview(active, {
-                ensureCommentsFile: false,
-                showError: false,
-            });
-        } else {
-            localCommentsProvider.refresh();
-        }
-    };
     const commentsWatcherCoordinator = new ReviewCommentsWatcherCoordinator(
         storageService,
-        reloadCommentsFromDisk,
+        reviewId => session.reloadCommentsFromDisk(reviewId),
         { currentGeneration: () => transitionCoordinator.currentGeneration }
     );
     const onCommentsFileChanged = (uri: vscode.Uri): void => {
@@ -793,257 +295,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         workspaceCommentsWatcherCoordinator
     );
 
-    context.subscriptions.push(
-        vscode.commands.registerCommand('localPrReview.createReview', async () => {
-            if (branchSelectorProvider.getMode() === 'uncommitted') {
-                await reviewUncommitted();
-            } else {
-                await reviewActiveBranch();
-            }
-        }),
-        vscode.commands.registerCommand('localPrReview.reviewUncommitted', async () => {
-            await reviewUncommitted();
-        }),
-        vscode.commands.registerCommand('localPrReview.reviewActiveBranch', async () => {
-            await reviewActiveBranch();
-        }),
-        vscode.commands.registerCommand(
-            'localPrReview.activateReview',
-            async (item: LocalPrItem | LocalPr | string | undefined) => {
-                const reviewId = item instanceof LocalPrItem
-                    ? item.review.id
-                    : typeof item === 'string'
-                        ? item
-                        : item?.id;
-                const review = reviewId
-                    ? localPrManager.getReviewById(reviewId)
-                    : undefined;
-                if (review) {
-                    await activateReviewFromUi(review);
-                }
-            }
-        )
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerCommand(
-            'localPrReview.deleteReview',
-            async (item?: LocalPrItem | string) => {
-                const reviewId = typeof item === 'string' ? item : item?.review.id;
-                const review = reviewId
-                    ? localPrManager.getReviewById(reviewId)
-                    : localPrManager.getActiveReview();
-                if (!review) {
-                    vscode.window.showInformationMessage('No review to delete.');
-                    return;
-                }
-                const answer = await vscode.window.showWarningMessage(
-                    `Delete review "${formatReviewLabel(review)}"? This also deletes its comments.`,
-                    { modal: true },
-                    'Delete'
-                );
-                if (answer !== 'Delete') {
-                    return;
-                }
-                const wasActive = localPrManager.getActiveReview()?.id === review.id;
-                if (wasActive) {
-                    const generation = transitionCoordinator.beginTransition();
-                    localPrManager.deleteReview(review.id);
-                    await clearReviewUi(generation, true);
-                } else {
-                    localPrManager.deleteReview(review.id);
-                    localPrsProvider.refresh();
-                    localCommentsProvider.refresh();
-                    fileDecorationProvider.refresh();
-                }
-            }
-        ),
-        vscode.commands.registerCommand('localPrReview.clearActiveReview', async () => {
-            const active = localPrManager.getActiveReview();
-            if (!active) {
-                vscode.window.showInformationMessage('No active review to clear.');
-                return;
-            }
-            const answer = await vscode.window.showWarningMessage(
-                `Clear active review "${formatReviewLabel(active)}" and its comments?`,
-                { modal: true },
-                'Clear'
-            );
-            if (answer !== 'Clear') {
-                return;
-            }
-            if (localPrManager.getActiveReview()?.id !== active.id) {
-                vscode.window.showInformationMessage(
-                    'The active review changed; nothing was cleared.'
-                );
-                return;
-            }
-            const generation = transitionCoordinator.beginTransition();
-            localPrManager.deleteReview(active.id);
-            await clearReviewUi(generation, true);
-            vscode.window.showInformationMessage('Active review cleared.');
-        }),
-        vscode.commands.registerCommand('localPrReview.clearAllReviews', async () => {
-            const count = localPrManager.listReviews().length;
-            if (count === 0) {
-                vscode.window.showInformationMessage('No reviews to clear.');
-                return;
-            }
-            const answer = await vscode.window.showWarningMessage(
-                `Clear all ${count} offline review${count === 1 ? '' : 's'} and their comments?`,
-                { modal: true },
-                'Clear all'
-            );
-            if (answer !== 'Clear all') {
-                return;
-            }
-            const generation = transitionCoordinator.beginTransition();
-            localPrManager.clearAllReviews();
-            await clearReviewUi(generation, true);
-            vscode.window.showInformationMessage('All reviews and comments cleared.');
-        })
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerCommand('localPrReview.refreshFiles', async () => {
-            const plan = changedFilesProvider.getDiffPlan();
-            if (plan?.kind === 'worktree') {
-                gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
-            }
-            const active = localPrManager.getActiveReview();
-            if (!active) {
-                if (comparisonReview) {
-                    const generation = transitionCoordinator.beginTransition();
-                    try {
-                        const prepared = await changedFilesProvider.prepareRefresh({
-                            ...comparisonReview, reviewedFiles: [],
-                        });
-                        if (transitionCoordinator.isCurrent(generation)) {
-                            changedFilesProvider.applyPreparedState(prepared);
-                        }
-                    } catch (error: unknown) {
-                        if (transitionCoordinator.isCurrent(generation)) {
-                            vscode.window.showErrorMessage(`Could not refresh comparison: ${errorMessage(error)}`);
-                        }
-                    }
-                    return;
-                }
-                vscode.window.showInformationMessage(
-                    'No active review. Choose a review mode to create one.'
-                );
-                return;
-            }
-            if (active.mode === 'branch'
-                && plan?.worktreeRoot === gitService.getSelectedWorktreeRoot()) {
-                await transitionToReview(active, { showError: false });
-            } else if (active.mode === 'uncommitted') {
-                await reviewUncommitted({ quiet: true });
-            } else {
-                await reviewActiveBranch({ quiet: true });
-            }
-        }),
-        vscode.commands.registerCommand('localPrReview.expandAll', async () => {
-            for (const item of changedFilesProvider.getAllExpandableItems()) {
-                try {
-                    await changedFilesTreeView.reveal(item, {
-                        expand: true,
-                        select: false,
-                        focus: false,
-                    });
-                } catch {
-                    // Tree contents may have changed while expanding.
-                }
-            }
-        }),
-        vscode.commands.registerCommand(
-            'localPrReview.goToFileComment',
-            async (argument?: FileChangeItem | vscode.Uri) => {
-                const uri = argument instanceof vscode.Uri
-                    ? argument
-                    : vscode.window.activeTextEditor?.document.uri;
-                const item = argument instanceof FileChangeItem ? argument
-                    : uri ? changedFilesProvider.getFileItemForUri(uri) : undefined;
-                if (!item || item.diffPlan !== changedFilesProvider.getDiffPlan()) {
-                    vscode.window.showInformationMessage('Open a file from the current review first.');
-                    return;
-                }
-                const thread = await commentController.pickFileComment(item.commentUri);
-                if (!thread?.range || item.diffPlan !== changedFilesProvider.getDiffPlan()) {
-                    return;
-                }
-                await vscode.commands.executeCommand('localPrReview.openDiff', item);
-                if (item.diffPlan !== changedFilesProvider.getDiffPlan()) {
-                    return;
-                }
-                thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
-                const editor = vscode.window.visibleTextEditors.find(candidate =>
-                    candidate.document.uri.toString() === thread.uri.toString()
-                ) ?? await vscode.window.showTextDocument(thread.uri);
-                editor.selection = new vscode.Selection(thread.range.start, thread.range.start);
-                editor.revealRange(thread.range, vscode.TextEditorRevealType.InCenter);
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.openFile',
-            async (item: FileChangeItem) => {
-                await vscode.window.showTextDocument(vscode.Uri.joinPath(
-                    vscode.Uri.file(item.diffPlan.worktreeRoot),
-                    item.fileChange.filePath
-                ));
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.openDiff',
-            async (item: FileChangeItem) => {
-                const review = localPrManager.getReviewById(item.diffPlan.reviewId);
-                const title = review
-                    ? `${item.fileChange.filePath} (${formatReviewLabel(review)})`
-                    : item.fileChange.filePath;
-                await vscode.commands.executeCommand(
-                    'vscode.diff',
-                    item.leftUri,
-                    item.rightUri,
-                    title
-                );
-                commentController.loadThreadsForFile(
-                    item.commentUri,
-                    item.fileChange.filePath,
-                    item.diffPlan
-                );
-            }
-        ),
-        vscode.commands.registerCommand('localPrReview.openAllDiffs', async () => {
-            const files = changedFilesProvider.getAllFileItems();
-            if (files.length === 0) {
-                vscode.window.showInformationMessage('No changed files to show.');
-                return;
-            }
-            const plan = changedFilesProvider.getDiffPlan();
-            const review = plan ? localPrManager.getReviewById(plan.reviewId) : undefined;
-            const resources = files.map(item => [
-                item.leftUri,
-                item.rightUri,
-                undefined,
-            ] as [vscode.Uri, vscode.Uri, undefined]);
-            try {
-                await vscode.commands.executeCommand(
-                    'vscode.changes',
-                    `Review: ${review ? formatReviewLabel(review) : 'changed files'}`,
-                    resources
-                );
-            } catch (error: unknown) {
-                vscode.window.showErrorMessage(
-                    `Multi-diff editor failed: ${errorMessage(error)}`
-                );
-            }
-        })
-    );
-
-    const refreshCommentUi = (): void => {
-        localCommentsProvider.refresh();
-        fileDecorationProvider.refresh();
-        changedFilesProvider.fireChange();
-    };
+    context.subscriptions.push(...registerReviewCommands({
+        extensionUri: context.extensionUri,
+        session,
+        gitService,
+        localPrManager,
+        storageService,
+        transitionCoordinator,
+        changedFilesProvider,
+        changedFilesTreeView,
+        commentController,
+        branchSelectorProvider,
+        localPrsProvider,
+        localCommentsProvider,
+        fileDecorationProvider,
+        gitFileContentProvider,
+    }));
 
     context.subscriptions.push(...registerCommentCommands({
         commandIds: {
@@ -1059,7 +326,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         controller: commentController,
         createThread: reply => createReviewThread(commentController, reply),
         deletePrompt: 'Delete this comment?',
-        onDidChange: refreshCommentUi,
+        onDidChange: () => session.refreshCommentUi(),
         onFailure: (operation, error) => {
             vscode.window.showErrorMessage(
                 `Failed to ${operation} comment: ${errorMessage(error)}`
@@ -1090,152 +357,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         onDidChange: () => workspaceCommentsProvider.refresh(),
         onFailure: reportWorkspaceCommentFailure,
     }));
-    context.subscriptions.push(
-        vscode.commands.registerCommand('localPrReview.refreshCodeComments', () => {
-            reloadWorkspaceComments();
-        }),
-        vscode.commands.registerCommand('localPrReview.clearCodeComments', async () => {
-            try {
-                if (workspaceCommentStorage.load().threads.length === 0) {
-                    vscode.window.showInformationMessage('No workspace code comments to clear.');
-                    return;
-                }
-                const answer = await vscode.window.showWarningMessage(
-                    'Clear all workspace code comments? Review comments are not affected.',
-                    { modal: true },
-                    'Clear'
-                );
-                if (answer === 'Clear') {
-                    workspaceCommentStorage.clear();
-                    reloadWorkspaceComments();
-                }
-            } catch (error: unknown) {
-                reportWorkspaceCommentFailure('clear', error);
-            }
-        }),
-        vscode.commands.registerCommand(
-            'localPrReview.openCodeComment',
-            async (item: CodeCommentThreadItem) => {
-                try {
-                    const opened = await workspaceCommentOpener.open(
-                        item.report.id,
-                        item.report.filePath
-                    );
-                    const editor = await vscode.window.showTextDocument(opened.document);
-                    if (opened.report.anchorStatus === 'reanchored') {
-                        vscode.window.showInformationMessage(
-                            `Workspace code comment reanchored from lines ${opened.report.startLine + 1}-${opened.report.endLine + 1} `
-                                + `to ${opened.range.start.line + 1}-${opened.range.end.line + 1}.`
-                        );
-                    }
-                    editor.selection = new vscode.Selection(
-                        opened.range.start,
-                        opened.range.end
-                    );
-                    editor.revealRange(
-                        opened.range,
-                        vscode.TextEditorRevealType.InCenterIfOutsideViewport
-                    );
-                } catch (error: unknown) {
-                    reportWorkspaceCommentFailure('open', error);
-                }
-            }
-        )
-    );
-
-    context.subscriptions.push(
-        vscode.commands.registerCommand('localPrReview.refreshPrs', () => {
-            localPrsProvider.refresh();
-        }),
-        vscode.commands.registerCommand('localPrReview.refreshComments', () => {
-            reloadCommentsFromDisk();
-        }),
-        vscode.commands.registerCommand(
-            'localPrReview.suggestChange',
-            async (reply: vscode.CommentReply) => {
-                try {
-                    const range = reply.thread.range;
-                    if (!range) {
-                        vscode.window.showWarningMessage(
-                            'Select a line range in the diff to suggest a change.'
-                        );
-                        return;
-                    }
-                    const filePath = commentFilePath(reply.thread.uri);
-                    const pendingReviewId = reply.thread.comments.length === 0
-                        ? commentController.captureNewThreadReviewId(reply.thread.uri, filePath)
-                        : undefined;
-                    const document = findOpenDocument(reply.thread.uri)
-                        ?? await vscode.workspace.openTextDocument(reply.thread.uri);
-                    if (document.uri.toString() !== reply.thread.uri.toString()) {
-                        throw new Error('The review document changed while the suggestion was opening');
-                    }
-                    const normalized = new vscode.Range(
-                        range.start.line,
-                        0,
-                        range.end.line,
-                        document.lineAt(range.end.line).text.length
-                    );
-                    const body = await SuggestChangePanel.show(
-                        context.extensionUri,
-                        document.getText(normalized),
-                        filePath
-                    );
-                    if (body === undefined) {
-                        if (reply.thread.comments.length === 0) {
-                            reply.thread.dispose();
-                        }
-                        return;
-                    }
-                    if (reply.thread.comments.length === 0) {
-                        await commentController.createThread(
-                            reply.thread.uri,
-                            range,
-                            body,
-                            filePath,
-                            reply.thread,
-                            pendingReviewId,
-                            document
-                        );
-                    } else {
-                        commentController.addReply(reply.thread, body);
-                    }
-                    refreshCommentUi();
-                } catch (error: unknown) {
-                    vscode.window.showErrorMessage(
-                        `Failed to add suggestion: ${errorMessage(error)}`
-                    );
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.deleteCommentsFile',
-            async (item: CommentFileItem | string) => {
-                const reviewId = typeof item === 'string' ? item : item.reviewId;
-                const review = localPrManager.getReviewById(reviewId);
-                if (!review) {
-                    return;
-                }
-                const answer = await vscode.window.showWarningMessage(
-                    `Delete all comments for "${formatReviewLabel(review)}"?`,
-                    { modal: true },
-                    'Delete'
-                );
-                if (answer !== 'Delete') {
-                    return;
-                }
-                transitionCoordinator.beginTransition();
-                storageService.deleteCommentsForReview(reviewId);
-                if (localPrManager.getActiveReview()?.id === reviewId) {
-                    await transitionToReview(review, {
-                        ensureCommentsFile: false,
-                    });
-                } else {
-                    localCommentsProvider.refresh();
-                }
-            }
-        )
-    );
+    context.subscriptions.push(...registerWorkspaceCommentViewCommands({
+        workspaceCommentStorage,
+        workspaceCommentOpener,
+        reloadWorkspaceComments,
+        reportWorkspaceCommentFailure,
+    }));
 
     context.subscriptions.push(
         branchSelectorProvider,
@@ -1261,13 +388,5 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ));
 }
 
-function relativePathInRoot(filePath: string, root: string): string | undefined {
-    const relative = path.relative(root, filePath);
-    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`)
-        || path.isAbsolute(relative)) {
-        return undefined;
-    }
-    return relative.split(path.sep).join('/');
-}
 
 export function deactivate(): void {}

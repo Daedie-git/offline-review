@@ -1717,3 +1717,52 @@ test('review comment mutations on a stale thread throw instead of silently doing
     }
     assert.throws(() => controller.resolveThread({}), /stale/, 'an unmanaged thread is stale');
 });
+
+test('ReviewSession is testable in isolation: a detached checkout clears an uncommitted review', async () => {
+    installVscodeMock('/tmp/offline-review-session-test');
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    const calls = [];
+    const warnings = [];
+    const originalWarning = vscode.window.showWarningMessage;
+    vscode.window.showWarningMessage = async message => { warnings.push(message); };
+    const record = name => (...args) => { calls.push(name); return args[0]; };
+    const active = { id: 'review-1', mode: 'uncommitted', branch: 'feature' };
+    let activeReview = active;
+    const transitionCoordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
+    const session = new ReviewSession({
+        gitService: {
+            isLocalWorktreeSelected: () => true,
+            getSelectedWorktreeRoot: () => '/tmp/offline-review-session-test',
+            getCurrentBranch: async () => undefined,
+        },
+        localPrManager: {
+            getActiveReview: () => activeReview,
+            getActiveMode: () => 'uncommitted',
+            deactivateReview: () => { activeReview = undefined; calls.push('deactivate'); },
+        },
+        storageService: {},
+        transitionCoordinator,
+        reviewAnchorResolver: { clear: record('anchors.clear') },
+        changedFilesProvider: { clear: record('files.clear'), clearReviewProgress: record('files.progress') },
+        commentController: { setReviewableFiles: record('comments.files'), loadAllThreads: record('comments.load') },
+        branchSelectorProvider: { setReviewState: record('selector.state') },
+        localPrsProvider: { refresh: record('prs.refresh') },
+        localCommentsProvider: { refresh: record('comments.refresh') },
+        fileDecorationProvider: { refresh: record('decorations.refresh') },
+        gitFileContentProvider: { refreshAllWorkingTree: record('content.refresh') },
+    });
+    try {
+        const generationBefore = transitionCoordinator.currentGeneration;
+        session.handleCheckoutChanged({ previousBranch: 'feature', branch: undefined });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(transitionCoordinator.currentGeneration > generationBefore, 'in-flight work is superseded');
+        assert.ok(calls.includes('deactivate'));
+        assert.ok(calls.includes('files.clear'));
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /detached/);
+    } finally {
+        vscode.window.showWarningMessage = originalWarning;
+        session.dispose();
+    }
+});
