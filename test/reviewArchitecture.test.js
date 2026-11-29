@@ -2201,3 +2201,23 @@ test('a HEAD change during a pending request is handled once that request settle
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.deepEqual(calls, [['transition', 'u', { persistSelection: false }]]);
 });
+
+test('a mode switch whose first Git lookup fails does not leave the session busy', async () => {
+    installVscodeMock('/tmp/offline-review-lookup-failure');
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    const session = new ReviewSession({
+        gitService: { getCurrentBranch: async () => { throw new Error('repository unavailable'); } },
+        reviewRegistry: { getActiveReview: () => undefined },
+        storageService: {},
+        transitionCoordinator: new ReviewTransitionCoordinator({ getReviewRevision: () => 0 }),
+        reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
+        branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},
+        fileDecorationProvider: {}, gitFileContentProvider: {},
+    });
+    await assert.rejects(session.reviewUncommitted({ quiet: true }), /unavailable/);
+    assert.equal(session.isIdle(), true);
+    await session.activateReviewFromUi({ id: 'u', mode: 'uncommitted', branch: 'feature' });
+    assert.equal(session.isIdle(), true);
+    session.dispose();
+});

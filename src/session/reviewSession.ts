@@ -424,7 +424,14 @@ export class ReviewSession implements vscode.Disposable {
         describe: (review: Review, branch: string, fileCount: number) => string
     ): Promise<ReviewAttempt> {
         const generation = this.transitionCoordinator.beginTransition();
-        const branch = await this.gitService.getCurrentBranch();
+        let branch: string | undefined;
+        try {
+            branch = await this.gitService.getCurrentBranch();
+        } catch (error: unknown) {
+            // Git is unavailable: this request is over, not pending.
+            this.settleTransition(generation);
+            throw error;
+        }
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return 'superseded';
         }
@@ -559,7 +566,16 @@ export class ReviewSession implements vscode.Disposable {
             return;
         }
 
-        const currentBranch = await this.gitService.getCurrentBranch();
+        let currentBranch: string | undefined;
+        try {
+            currentBranch = await this.gitService.getCurrentBranch();
+        } catch (error: unknown) {
+            this.settleTransition(generation);
+            vscode.window.showErrorMessage(
+                `Could not open ${formatReviewLabel(review)}: ${errorMessage(error)}`
+            );
+            return;
+        }
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return;
         }
