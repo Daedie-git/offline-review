@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { CommentFileDiscovery, ReviewMode } from '../types';
 import { StorageService } from '../storage/storageService';
 
-export class LocalCommentsProvider implements vscode.TreeDataProvider<CommentFileItem> {
+export class ReviewCommentsProvider implements vscode.TreeDataProvider<CommentFileItem> {
     private readonly _onDidChangeTreeData = new vscode.EventEmitter<CommentFileItem | undefined>();
     readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 

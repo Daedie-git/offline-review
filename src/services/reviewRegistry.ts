@@ -5,8 +5,8 @@ import * as crypto from 'crypto';
 import {
     BranchReview,
     getReviewSourceTarget,
-    LocalPr,
-    LocalPrRegistry,
+    Review,
+    ReviewRegistryData,
     ReviewMode,
     ReviewSourceTarget,
     UncommittedReview,
@@ -16,20 +16,20 @@ import { withFileLock } from '../util/fileLock';
 import { isRecord, isUuid } from '../util/guards';
 import { writeFileAtomic } from '../util/atomicWrite';
 
-const EMPTY_REGISTRY = (): LocalPrRegistry => ({
+const EMPTY_REGISTRY = (): ReviewRegistryData => ({
     version: 2,
     reviews: [],
     activeMode: 'branch',
 });
 
-export class LocalPrManager {
-    private registry: LocalPrRegistry = EMPTY_REGISTRY();
+export class ReviewRegistry {
+    private registry: ReviewRegistryData = EMPTY_REGISTRY();
     /** The persisted active pointer is a startup default, not another window's authority. */
     private activeReviewId: string | undefined;
     private readonly storageDir: string;
     private readonly reviewsDir: string;
     private readonly registryPath: string;
-    private readonly pendingReviewCreations = new Map<string, Promise<LocalPr>>();
+    private readonly pendingReviewCreations = new Map<string, Promise<Review>>();
     /** Destructive operations invalidate older in-flight review creations. */
     private creationEpoch = 0;
 
@@ -138,7 +138,7 @@ export class LocalPrManager {
         sourceBranch: string,
         targetBranch: string,
         mode: ReviewMode
-    ): Promise<LocalPr> {
+    ): Promise<Review> {
         return this.createReviewInternal(sourceBranch, targetBranch, mode, true);
     }
 
@@ -147,7 +147,7 @@ export class LocalPrManager {
         targetBranch: string,
         mode: ReviewMode,
         activate: boolean
-    ): Promise<LocalPr> {
+    ): Promise<Review> {
         if (!sourceBranch || !targetBranch) {
             throw new Error('Review branches must not be empty');
         }
@@ -176,7 +176,7 @@ export class LocalPrManager {
             this.pendingReviewCreations.set(identity, creation);
         }
 
-        let review: LocalPr;
+        let review: Review;
         try {
             review = await creation;
         } finally {
@@ -196,8 +196,8 @@ export class LocalPrManager {
         targetBranch: string,
         mode: ReviewMode,
         creationEpoch: number
-    ): Promise<LocalPr> {
-        let review: LocalPr;
+    ): Promise<Review> {
+        let review: Review;
         if (mode === 'branch') {
             const [sourceCommit, targetCommit] = await Promise.all([
                 this.gitService.getCommitHash(sourceBranch),
@@ -242,7 +242,7 @@ export class LocalPrManager {
         sourceBranch: string,
         targetBranch: string,
         mode: ReviewMode
-    ): LocalPr | undefined {
+    ): Review | undefined {
         return this.registry.reviews.find(review => mode === 'branch'
             ? review.mode === 'branch'
                 && review.baseBranch === sourceBranch
@@ -270,15 +270,15 @@ export class LocalPrManager {
         this.mutateRegistry(() => { this.registry.activeMode = mode; });
     }
 
-    getReviewMode(review: LocalPr): ReviewMode {
+    getReviewMode(review: Review): ReviewMode {
         return review.mode;
     }
 
-    isUncommittedReview(review?: LocalPr): review is UncommittedReview {
+    isUncommittedReview(review?: Review): review is UncommittedReview {
         return review?.mode === 'uncommitted';
     }
 
-    getReviewSourceTarget(review: LocalPr): ReviewSourceTarget {
+    getReviewSourceTarget(review: Review): ReviewSourceTarget {
         return getReviewSourceTarget(review);
     }
 
@@ -365,7 +365,7 @@ export class LocalPrManager {
         });
     }
 
-    getActiveReview(): LocalPr | undefined {
+    getActiveReview(): Review | undefined {
         return this.activeReviewId
             ? this.getReviewById(this.activeReviewId)
             : undefined;
@@ -385,15 +385,15 @@ export class LocalPrManager {
         return id !== undefined;
     }
 
-    listReviews(): LocalPr[] {
+    listReviews(): Review[] {
         return [...this.registry.reviews];
     }
 
-    getReviewById(id: string): LocalPr | undefined {
+    getReviewById(id: string): Review | undefined {
         return this.registry.reviews.find(review => review.id === id);
     }
 
-    findReviewByBranch(branch: string, mode?: ReviewMode): LocalPr | undefined {
+    findReviewByBranch(branch: string, mode?: ReviewMode): Review | undefined {
         return this.registry.reviews.find(review => {
             if (mode && review.mode !== mode) {
                 return false;
@@ -404,14 +404,14 @@ export class LocalPrManager {
         });
     }
 
-    getReviewDir(review: LocalPr): string {
+    getReviewDir(review: Review): string {
         if (!isUuid(review.id)) {
             throw new Error(`Invalid review id: ${review.id}`);
         }
         return path.join(this.reviewsDir, review.id.toLowerCase());
     }
 
-    getCommentsFilePath(review: LocalPr): string {
+    getCommentsFilePath(review: Review): string {
         return path.join(this.getReviewDir(review), 'comments.json');
     }
 
@@ -435,7 +435,7 @@ export class LocalPrManager {
     }
 }
 
-function isCurrentRegistry(value: unknown): value is LocalPrRegistry {
+function isCurrentRegistry(value: unknown): value is ReviewRegistryData {
     if (!isRecord(value)
         || value.version !== 2
         || !Array.isArray(value.reviews)
@@ -452,7 +452,7 @@ function isCurrentRegistry(value: unknown): value is LocalPrRegistry {
         && (value.activeReviewId === undefined || ids.has(value.activeReviewId));
 }
 
-function isCurrentReview(value: unknown): value is LocalPr {
+function isCurrentReview(value: unknown): value is Review {
     if (!isRecord(value)
         || typeof value.id !== 'string'
         || !isUuid(value.id)

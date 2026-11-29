@@ -1,24 +1,24 @@
 import * as vscode from 'vscode';
-import { formatReviewLabel, LocalPr } from '../types';
-import { LocalPrManager } from '../services/localPrManager';
+import { formatReviewLabel, Review } from '../types';
+import { ReviewRegistry } from '../services/reviewRegistry';
 
-export class LocalPrsProvider implements vscode.TreeDataProvider<LocalPrItem> {
-    private readonly _onDidChangeTreeData = new vscode.EventEmitter<LocalPrItem | undefined>();
+export class ReviewsProvider implements vscode.TreeDataProvider<ReviewItem> {
+    private readonly _onDidChangeTreeData = new vscode.EventEmitter<ReviewItem | undefined>();
     readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
     private readonly managerChange: vscode.Disposable;
 
-    constructor(private readonly localPrManager: LocalPrManager) {
-        this.managerChange = this.localPrManager.onDidChange(() => this.refresh());
+    constructor(private readonly reviewRegistry: ReviewRegistry) {
+        this.managerChange = this.reviewRegistry.onDidChange(() => this.refresh());
     }
 
-    getTreeItem(element: LocalPrItem): vscode.TreeItem {
+    getTreeItem(element: ReviewItem): vscode.TreeItem {
         return element;
     }
 
-    getChildren(): LocalPrItem[] {
-        const activeId = this.localPrManager.getActiveReview()?.id;
-        return this.localPrManager.listReviews().map(
-            review => new LocalPrItem(review, review.id === activeId)
+    getChildren(): ReviewItem[] {
+        const activeId = this.reviewRegistry.getActiveReview()?.id;
+        return this.reviewRegistry.listReviews().map(
+            review => new ReviewItem(review, review.id === activeId)
         );
     }
 
@@ -32,9 +32,9 @@ export class LocalPrsProvider implements vscode.TreeDataProvider<LocalPrItem> {
     }
 }
 
-export class LocalPrItem extends vscode.TreeItem {
+export class ReviewItem extends vscode.TreeItem {
     constructor(
-        public readonly review: LocalPr,
+        public readonly review: Review,
         isActive: boolean
     ) {
         super(formatReviewLabel(review), vscode.TreeItemCollapsibleState.None);

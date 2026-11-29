@@ -6,12 +6,12 @@ import {
     CommentsFile,
     formatReviewLabel,
     getReviewSourceTarget,
-    LocalPr,
+    Review,
     ReviewComment,
     ReviewThread,
     ReviewThreadTarget,
 } from '../types';
-import { LocalPrManager } from '../services/localPrManager';
+import { ReviewRegistry } from '../services/reviewRegistry';
 import { isFullObjectId, isMissing, isRecord, isUuid } from '../util/guards';
 import { OwnWriteTracker } from '../util/ownWrites';
 import { removeTemporaries, writeFileAtomic } from '../util/atomicWrite';
@@ -24,7 +24,7 @@ export class StorageService {
     private readonly ownWrites = new OwnWriteTracker();
     private readonly reviewRevisions = new Map<string, number>();
 
-    constructor(private readonly localPrManager: LocalPrManager) {}
+    constructor(private readonly reviewRegistry: ReviewRegistry) {}
 
     getReviewRevision(reviewId: string): number {
         return this.reviewRevisions.get(reviewId) ?? 0;
@@ -32,7 +32,7 @@ export class StorageService {
 
     /** Signal an external watcher event before any debounce delay. */
     markExternalChange(reviewId: string): void {
-        if (this.localPrManager.getReviewById(reviewId)) {
+        if (this.reviewRegistry.getReviewById(reviewId)) {
             this.markReviewChanged(reviewId);
         }
     }
@@ -47,20 +47,20 @@ export class StorageService {
     }
 
     loadComments(): CommentsFile | undefined {
-        const review = this.localPrManager.getActiveReview();
+        const review = this.reviewRegistry.getActiveReview();
         return review ? this.loadCommentsForReview(review) : undefined;
     }
 
     /** Read one UUID-owned comment bucket without changing global active state. */
-    loadCommentsForReview(reviewOrId: LocalPr | string): CommentsFile | undefined {
+    loadCommentsForReview(reviewOrId: Review | string): CommentsFile | undefined {
         const review = typeof reviewOrId === 'string'
-            ? this.localPrManager.getReviewById(reviewOrId)
+            ? this.reviewRegistry.getReviewById(reviewOrId)
             : reviewOrId;
         if (!review) {
             return undefined;
         }
 
-        const filePath = this.localPrManager.getCommentsFilePath(review);
+        const filePath = this.reviewRegistry.getCommentsFilePath(review);
         try {
             const contents = this.readCommentsFile(filePath);
             if (contents !== undefined) {
@@ -94,11 +94,11 @@ export class StorageService {
 
     /** Mutations must never replace a present malformed or unsupported file. */
     private loadCommentsForMutation(reviewId: string): CommentsFile {
-        const review = this.localPrManager.getReviewById(reviewId);
+        const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
         }
-        const filePath = this.localPrManager.getCommentsFilePath(review);
+        const filePath = this.reviewRegistry.getCommentsFilePath(review);
         let contents: Buffer | undefined;
         try {
             contents = this.readCommentsFile(filePath);
@@ -124,12 +124,12 @@ export class StorageService {
 
     /** Callers hold the review lock. */
     private writeComments(reviewId: string, comments: CommentsFile): void {
-        const review = this.localPrManager.getReviewById(reviewId);
+        const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
         }
 
-        const filePath = this.localPrManager.getCommentsFilePath(review);
+        const filePath = this.reviewRegistry.getCommentsFilePath(review);
 
         // Empty comments remove only this review's UUID-owned file/directory.
         if (comments.threads.length === 0) {
@@ -148,12 +148,12 @@ export class StorageService {
     }
 
     ensureCommentsFileForReview(reviewId: string): void {
-        const review = this.localPrManager.getReviewById(reviewId);
+        const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             return;
         }
 
-        const filePath = this.localPrManager.getCommentsFilePath(review);
+        const filePath = this.reviewRegistry.getCommentsFilePath(review);
         if (fs.existsSync(filePath)) {
             return;
         }
@@ -170,11 +170,11 @@ export class StorageService {
     }
 
     deleteCommentsForReview(reviewId: string): boolean {
-        const review = this.localPrManager.getReviewById(reviewId);
+        const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             return false;
         }
-        const filePath = this.localPrManager.getCommentsFilePath(review);
+        const filePath = this.reviewRegistry.getCommentsFilePath(review);
         if (!this.withReviewLock(reviewId, () => this.removeCommentsFile(filePath))) {
             return false;
         }
@@ -201,11 +201,11 @@ export class StorageService {
      * deleting the directory cannot remove a held lock.
      */
     private withReviewLock<T>(reviewId: string, action: () => T): T {
-        const review = this.localPrManager.getReviewById(reviewId);
+        const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
         }
-        const reviewsDir = path.dirname(path.dirname(this.localPrManager.getCommentsFilePath(review)));
+        const reviewsDir = path.dirname(path.dirname(this.reviewRegistry.getCommentsFilePath(review)));
         fs.mkdirSync(reviewsDir, { recursive: true });
         return withFileLock(path.join(reviewsDir, `.${review.id.toLowerCase()}.lock`), action);
     }
@@ -230,7 +230,7 @@ export class StorageService {
         return existed;
     }
 
-    private createCommentsShell(review: LocalPr): CommentsFile {
+    private createCommentsShell(review: Review): CommentsFile {
         const comparison = getReviewSourceTarget(review);
         return {
             version: 2,
@@ -252,7 +252,7 @@ export class StorageService {
         author: string,
         sourceAnchor?: string
     ): ReviewThread {
-        const review = this.localPrManager.getReviewById(reviewId);
+        const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
         }
@@ -288,7 +288,7 @@ export class StorageService {
         body: string,
         author: string
     ): ReviewComment | undefined {
-        if (!this.localPrManager.getReviewById(reviewId)) {
+        if (!this.reviewRegistry.getReviewById(reviewId)) {
             return undefined;
         }
         return this.withReviewLock(reviewId, () => {
@@ -325,7 +325,7 @@ export class StorageService {
         threadId: string,
         state: ReviewThread['state']
     ): boolean {
-        if (!this.localPrManager.getReviewById(reviewId)) {
+        if (!this.reviewRegistry.getReviewById(reviewId)) {
             return false;
         }
         return this.withReviewLock(reviewId, () => {
@@ -344,7 +344,7 @@ export class StorageService {
     deleteComment(reviewId: string, threadId: string, commentId: string): boolean {
         return this.withReviewLock(reviewId, () => {
             const comments = this.loadCommentsForMutation(reviewId);
-            if (!comments || !this.localPrManager.getReviewById(reviewId)) {
+            if (!comments || !this.reviewRegistry.getReviewById(reviewId)) {
                 return false;
             }
 
@@ -365,7 +365,7 @@ export class StorageService {
     editComment(reviewId: string, threadId: string, commentId: string, newBody: string): boolean {
         return this.withReviewLock(reviewId, () => {
             const comments = this.loadCommentsForMutation(reviewId);
-            if (!comments || !this.localPrManager.getReviewById(reviewId)) {
+            if (!comments || !this.reviewRegistry.getReviewById(reviewId)) {
                 return false;
             }
 
@@ -382,11 +382,11 @@ export class StorageService {
     }
 
     getAllCommentFiles(): CommentFileDiscovery[] {
-        const activeReviewId = this.localPrManager.getActiveReview()?.id;
+        const activeReviewId = this.reviewRegistry.getActiveReview()?.id;
         const files: CommentFileDiscovery[] = [];
 
-        for (const review of this.localPrManager.listReviews()) {
-            const commentsPath = this.localPrManager.getCommentsFilePath(review);
+        for (const review of this.reviewRegistry.listReviews()) {
+            const commentsPath = this.reviewRegistry.getCommentsFilePath(review);
             if (fs.existsSync(commentsPath)) {
                 files.push({
                     reviewId: review.id,
@@ -402,13 +402,13 @@ export class StorageService {
     }
 
     getActiveReviewLabel(): string | undefined {
-        const review = this.localPrManager.getActiveReview();
+        const review = this.reviewRegistry.getActiveReview();
         return review ? formatReviewLabel(review) : undefined;
     }
 }
 
 function validateThreadTarget(
-    review: LocalPr,
+    review: Review,
     target: ReviewThreadTarget,
     filePath: string
 ): void {

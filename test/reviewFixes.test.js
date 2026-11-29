@@ -32,13 +32,13 @@ afterEach(() => {
 test('registry transactions preserve other windows, session ownership, and deletions', async () => {
     const workspace = temporaryDirectory();
     installVscodeMock(workspace);
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const git = { async getCommitHash() { return 'a'.repeat(40); } };
-    const a = new LocalPrManager(git, workspace);
-    const b = new LocalPrManager(git, workspace);
+    const a = new ReviewRegistry(git, workspace);
+    const b = new ReviewRegistry(git, workspace);
     const first = await a.createBranchReview('main', 'first');
     const second = await b.createUncommittedReview('second');
-    const read = () => new LocalPrManager(git, workspace);
+    const read = () => new ReviewRegistry(git, workspace);
     assert.deepEqual(read().listReviews().map(r => r.id), [first.id, second.id]);
 
     a.setReviewedFiles(['first.ts']);
@@ -88,8 +88,8 @@ test('independent processes serialize registry creation and deduplicate identiti
     const script = `
         const [project, compiled, workspace, label] = process.argv.slice(1);
         require(project + '/test/helpers/vscodeMock').installVscodeMock(workspace);
-        const { LocalPrManager } = require(compiled + '/services/localPrManager');
-        const manager = new LocalPrManager({ async getCommitHash() { return 'a'.repeat(40); } }, workspace);
+        const { ReviewRegistry } = require(compiled + '/services/reviewRegistry');
+        const manager = new ReviewRegistry({ async getCommitHash() { return 'a'.repeat(40); } }, workspace);
         process.once('message', async () => {
             try {
                 await manager.createBranchReview('main', 'shared', false);
@@ -127,8 +127,8 @@ test('independent processes serialize registry creation and deduplicate identiti
         for (const worker of workers) if (worker.child.exitCode === null) worker.child.kill();
         await Promise.allSettled(workers.map(w => w.done));
     }
-    const { LocalPrManager } = built('services/localPrManager');
-    const reviews = new LocalPrManager({}, workspace).listReviews();
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const reviews = new ReviewRegistry({}, workspace).listReviews();
     assert.equal(reviews.length, 9);
     assert.equal(reviews.filter(r => r.targetBranch === 'shared').length, 1);
 });
@@ -209,10 +209,10 @@ test('subfolder workspaces exclude storage from tracked, untracked, branch, and 
     git('init', '-b', 'main');
     git('-c', 'user.name=Review Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'initial');
     const { GitService } = built('git/gitService');
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const service = new GitService(workspace);
     await service.initializeLocalWorktreeRoot();
-    const manager = new LocalPrManager(service, workspace);
+    const manager = new ReviewRegistry(service, workspace);
     const review = await manager.createUncommittedReview('main');
     const plan = await service.prepareDiffPlan(review);
     assert.deepEqual(await service.getChangedFiles(plan), []);

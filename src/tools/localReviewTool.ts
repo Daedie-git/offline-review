@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import { GitService } from '../git/gitService';
-import { LocalPrManager } from '../services/localPrManager';
+import { ReviewRegistry } from '../services/reviewRegistry';
 import { StorageService } from '../storage/storageService';
-import { formatReviewLabel, getReviewSourceTarget, LocalPr } from '../types';
+import { formatReviewLabel, getReviewSourceTarget, Review } from '../types';
 import {
     isEffectiveReviewProjection,
     normalizeReviewFilePath,
@@ -17,7 +17,7 @@ interface ToolInput {
 export class LocalReviewTool implements vscode.LanguageModelTool<ToolInput> {
     constructor(
         private readonly gitService: GitService,
-        private readonly localPrManager: LocalPrManager,
+        private readonly reviewRegistry: ReviewRegistry,
         private readonly storageService: StorageService,
         private readonly anchorResolver?: ReviewAnchorResolver
     ) {}
@@ -135,16 +135,16 @@ export class LocalReviewTool implements vscode.LanguageModelTool<ToolInput> {
         return textResult(JSON.stringify(result, null, 2));
     }
 
-    private async resolveReview(): Promise<LocalPr | undefined> {
+    private async resolveReview(): Promise<Review | undefined> {
         // Active UUID is authoritative because branch and uncommitted reviews can
         // intentionally share a branch name while remaining separate buckets.
-        const active = this.localPrManager.getActiveReview();
+        const active = this.reviewRegistry.getActiveReview();
         if (active) {
             return active;
         }
         const currentBranch = await this.gitService.getCurrentBranch();
         return currentBranch
-            ? this.localPrManager.findReviewByBranch(currentBranch, this.localPrManager.getActiveMode())
+            ? this.reviewRegistry.findReviewByBranch(currentBranch, this.reviewRegistry.getActiveMode())
             : undefined;
     }
 }

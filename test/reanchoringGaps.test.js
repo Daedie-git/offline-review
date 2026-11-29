@@ -67,10 +67,10 @@ function repositoryState(branches) {
 async function reviewFixture(mode = 'uncommitted') {
     const workspace = temporaryDirectory('offline-reanchor-gaps-');
     installVscodeMock(workspace);
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const { StorageService } = built('storage/storageService');
     const head = 'a'.repeat(40);
-    const manager = new LocalPrManager({
+    const manager = new ReviewRegistry({
         async getCommitHash(ref) {
             return ref === 'main' ? 'b'.repeat(40) : head;
         },
@@ -688,12 +688,12 @@ test('real Git branch projections reanchor modified and original sides without w
     const oldTarget = commit(repository, 'old feature');
 
     const { GitService } = built('git/gitService');
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const { StorageService } = built('storage/storageService');
     const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
     const service = new GitService(repository);
     service.repo = repositoryState(['main', 'feature']);
-    const manager = new LocalPrManager(service, repository);
+    const manager = new ReviewRegistry(service, repository);
     const review = await manager.createBranchReview('main', 'feature', false);
     const storage = new StorageService(manager);
     const modified = storage.addThread(
@@ -1122,15 +1122,15 @@ function staleReloadSession(activeReview) {
     const transitionCoordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
     const session = new ReviewSession({
         gitService: {},
-        localPrManager: { getActiveReview: () => state.active },
+        reviewRegistry: { getActiveReview: () => state.active },
         storageService: {},
         transitionCoordinator,
         reviewAnchorResolver: {},
         changedFilesProvider: {},
         commentController: {},
         branchSelectorProvider: {},
-        localPrsProvider: {},
-        localCommentsProvider: { refresh: () => { state.listRefreshes++; } },
+        reviewsProvider: {},
+        reviewCommentsProvider: { refresh: () => { state.listRefreshes++; } },
         fileDecorationProvider: {},
         gitFileContentProvider: {},
     });

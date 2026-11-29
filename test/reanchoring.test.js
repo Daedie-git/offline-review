@@ -50,9 +50,9 @@ function planFor(review, root, targetCommit = 'b'.repeat(40), mergeBase = 'a'.re
 async function reviewFixture(mode = 'branch') {
     const workspace = temporaryDirectory('offline-reanchor-review-');
     installVscodeMock(workspace);
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const { StorageService } = built('storage/storageService');
-    const manager = new LocalPrManager({
+    const manager = new ReviewRegistry({
         async getCommitHash(ref) {
             return ref === 'main' ? 'a'.repeat(40) : 'b'.repeat(40);
         },

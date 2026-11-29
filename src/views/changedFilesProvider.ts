@@ -4,12 +4,12 @@ import {
     CommitInfo,
     DiffPlan,
     FileChange,
-    LocalPr,
+    Review,
     PreparedDiffState,
 } from '../types';
 import { FileDiffUris, GitService, parseDiffDocumentUri } from '../git/gitService';
 import { StorageService } from '../storage/storageService';
-import { LocalPrManager } from '../services/localPrManager';
+import { ReviewRegistry } from '../services/reviewRegistry';
 import { isEffectiveReviewProjection, ReviewAnchorResolver } from '../comments/reviewAnchorResolver';
 import { errorMessage } from '../util/guards';
 
@@ -31,10 +31,10 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
     constructor(
         private readonly gitService: GitService,
         _storageService: StorageService,
-        private readonly localPrManager: LocalPrManager,
+        private readonly reviewRegistry: ReviewRegistry,
         private readonly anchorResolver?: ReviewAnchorResolver
     ) {
-        this.reviewedFiles = new Set(localPrManager.getReviewedFiles());
+        this.reviewedFiles = new Set(reviewRegistry.getReviewedFiles());
     }
 
     getTreeItem(element: ChangedFileTreeItem): vscode.TreeItem {
@@ -173,9 +173,9 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
             this.reviewedFiles.delete(filePath);
         }
 
-        const activeReview = this.localPrManager.getActiveReview();
+        const activeReview = this.reviewRegistry.getActiveReview();
         if (activeReview && activeReview.id === this.plan?.reviewId) {
-            this.localPrManager.setReviewedFiles([...this.reviewedFiles]);
+            this.reviewRegistry.setReviewedFiles([...this.reviewedFiles]);
         }
     }
 
@@ -183,12 +183,12 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
      * Resolve and query a review without changing visible provider state. This is
      * the async half used by an extension coordinator before an atomic apply.
      */
-    async prepareRefresh(input: LocalPr | DiffPlan): Promise<PreparedDiffState> {
+    async prepareRefresh(input: Review | DiffPlan): Promise<PreparedDiffState> {
         const plan = isDiffPlan(input)
             ? freezeDiffPlan(input)
             : await this.gitService.prepareDiffPlan(input);
         const review = isDiffPlan(input)
-            ? this.localPrManager.listReviews().find(candidate => candidate.id === plan.reviewId)
+            ? this.reviewRegistry.listReviews().find(candidate => candidate.id === plan.reviewId)
             : input;
         const [files, commits] = await Promise.all([
             this.gitService.getChangedFiles(plan),
@@ -213,7 +213,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
     }
 
     /** Prepare and apply unless a newer request supersedes this one. */
-    async refresh(input: LocalPr | DiffPlan): Promise<boolean> {
+    async refresh(input: Review | DiffPlan): Promise<boolean> {
         const generation = ++this.requestGeneration;
         try {
             const state = await this.prepareRefresh(input);
@@ -478,7 +478,7 @@ export class MessageItem extends vscode.TreeItem {
     }
 }
 
-function isDiffPlan(value: LocalPr | DiffPlan): value is DiffPlan {
+function isDiffPlan(value: Review | DiffPlan): value is DiffPlan {
     return 'kind' in value && (value.kind === 'branch' || value.kind === 'worktree');
 }
 

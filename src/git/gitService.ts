@@ -13,7 +13,7 @@ import {
     GitApi,
     GitRepository,
     GitWorktreeInfo,
-    LocalPr,
+    Review,
     WorktreeDiffDocument,
     WorktreeDiffPlan,
 } from '../types';
@@ -592,7 +592,7 @@ export class GitService {
     }
 
     /** Resolve a persisted review into one explicit, immutable diff strategy. */
-    async prepareDiffPlan(review: LocalPr): Promise<DiffPlan> {
+    async prepareDiffPlan(review: Review): Promise<DiffPlan> {
         // Capture before the first await so a concurrent selector change cannot
         // mix Git commands or document identities from two linked checkouts.
         const worktreeRoot = this.selectedWorktreeRoot;

@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 export type ReviewMode = 'uncommitted' | 'branch';
 
 /** Metadata shared by every persisted review kind. */
-export interface LocalPrBase {
+export interface ReviewBase {
     id: string;
     /** Persisted source snapshot; branch reviews refresh it as the deletion fallback. */
     sourceCommit: string;
@@ -13,18 +13,18 @@ export interface LocalPrBase {
     reviewedFiles?: string[];
 }
 
-export interface BranchReview extends LocalPrBase {
+export interface BranchReview extends ReviewBase {
     mode: 'branch';
     baseBranch: string;
     targetBranch: string;
 }
 
-export interface UncommittedReview extends LocalPrBase {
+export interface UncommittedReview extends ReviewBase {
     mode: 'uncommitted';
     branch: string;
 }
 
-export type LocalPr = BranchReview | UncommittedReview;
+export type Review = BranchReview | UncommittedReview;
 
 /**
  * Compatibility shape for APIs which still operate on source/target comparisons.
@@ -37,7 +37,7 @@ export interface ReviewSourceTarget {
     targetCommit: string;
 }
 
-export function getReviewSourceTarget(review: LocalPr): ReviewSourceTarget {
+export function getReviewSourceTarget(review: Review): ReviewSourceTarget {
     if (review.mode === 'branch') {
         return {
             sourceBranch: review.baseBranch,
@@ -56,7 +56,7 @@ export function getReviewSourceTarget(review: LocalPr): ReviewSourceTarget {
 }
 
 /** The single user-facing label format for persisted reviews. */
-export function formatReviewLabel(review: LocalPr): string {
+export function formatReviewLabel(review: Review): string {
     return review.mode === 'uncommitted'
         ? `uncommitted (${review.branch})`
         : `${review.targetBranch} vs ${review.baseBranch}`;
@@ -253,9 +253,9 @@ export function isThreadCurrentForPlan(
         && target.headCommit === plan.headCommit;
 }
 
-export interface LocalPrRegistry {
+export interface ReviewRegistryData {
     version: 2;
-    reviews: LocalPr[];
+    reviews: Review[];
     activeReviewId?: string;
     activeMode: ReviewMode;
     preferredBaseBranch?: string;

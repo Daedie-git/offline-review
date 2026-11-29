@@ -93,8 +93,8 @@ test('review storage targets only offline-reviews without legacy migration', asy
         write(workspace, legacyPath, legacyRegistry);
     }
 
-    const { LocalPrManager } = built('services/localPrManager');
-    const manager = new LocalPrManager({
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const manager = new ReviewRegistry({
         async getCommitHash(ref) {
             return ref === 'main' ? 'c'.repeat(40) : 'd'.repeat(40);
         },
@@ -384,8 +384,8 @@ test('concurrent review creation is deduplicated per discriminated identity', as
         },
     };
 
-    const { LocalPrManager } = built('services/localPrManager');
-    const manager = new LocalPrManager(managerGitService, workspace);
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const manager = new ReviewRegistry(managerGitService, workspace);
     const firstBranchCreation = manager.createBranchReview('base', 'feature', false);
     const secondBranchCreation = manager.createBranchReview('base', 'feature', false);
 
@@ -433,8 +433,8 @@ test('clearing reviews cancels older pending creations without blocking a new re
             return ref === 'main' ? 'a'.repeat(40) : 'b'.repeat(40);
         },
     };
-    const { LocalPrManager } = built('services/localPrManager');
-    const manager = new LocalPrManager(managerGitService, workspace);
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const manager = new ReviewRegistry(managerGitService, workspace);
     const staleCreation = manager.createBranchReview('main', 'feature', false);
     manager.clearAllReviews();
     waitForCommits = false;
@@ -454,7 +454,7 @@ test('clearing reviews cancels older pending creations without blocking a new re
     assert.equal(manager.getPreferredBaseBranch(), 'main');
     manager.dispose();
 
-    const restored = new LocalPrManager(managerGitService, workspace);
+    const restored = new ReviewRegistry(managerGitService, workspace);
     assert.deepEqual(restored.listReviews(), []);
     assert.equal(restored.getActiveReview(), undefined);
     assert.equal(restored.getActiveMode(), 'branch');
@@ -516,10 +516,10 @@ test('latest applied branch tips persist as fallbacks after target deletion', as
     commit(repository, 'first feature commit');
 
     const { GitService } = built('git/gitService');
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const service = new GitService(repository);
     service.repo = repositoryState('feature', ['main', 'feature']);
-    const manager = new LocalPrManager(service, repository);
+    const manager = new ReviewRegistry(service, repository);
     const review = await manager.createBranchReview('main', 'feature', false);
 
     write(repository, 'feature.txt', 'latest\n');
@@ -552,7 +552,7 @@ test('latest applied branch tips persist as fallbacks after target deletion', as
     git(repository, 'branch', '-D', 'feature');
 
     // Reconstructing the manager proves the fallback was written to the registry.
-    const restoredManager = new LocalPrManager(service, repository);
+    const restoredManager = new ReviewRegistry(service, repository);
     const restoredReview = restoredManager.getReviewById(review.id);
     assert.equal(restoredReview.sourceCommit, baseCommit);
     assert.equal(restoredReview.targetCommit, latestTargetCommit);
@@ -703,8 +703,8 @@ test('activation retries survive startup and deleting reviews preserves a refres
     git(repository, 'checkout', '-b', 'feature');
     write(repository, 'file.txt', 'changed\n');
     const target = commit(repository, 'feature');
-    const { LocalPrManager } = built('services/localPrManager');
-    const manager = new LocalPrManager({
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const manager = new ReviewRegistry({
         async getCommitHash(ref) { return ref === 'main' ? base : target; },
     }, repository);
     await manager.createBranchReview('main', 'feature');
@@ -1054,13 +1054,13 @@ test('same-HEAD worktree comments remain attached after a document-cache refresh
     const head = 'a'.repeat(40);
     const firstPlanId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
     const secondPlanId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const { StorageService } = built('storage/storageService');
     const { ReviewCommentController } = built('comments/commentController');
     const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
     const { getDiffDocumentUri, getFileDiffUris } = built('git/gitService');
     const { ChangedFilesProvider } = built('views/changedFilesProvider');
-    const manager = new LocalPrManager({
+    const manager = new ReviewRegistry({
         async getCommitHash() { return head; },
     }, workspace);
     const review = await manager.createUncommittedReview('feature', false);
@@ -1148,13 +1148,13 @@ test('deleted files accept comments on the immutable original side', async () =>
     installVscodeMock(workspace);
     const baseCommit = 'a'.repeat(40);
     const targetCommit = 'b'.repeat(40);
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const { StorageService } = built('storage/storageService');
     const { ReviewCommentController } = built('comments/commentController');
     const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
     const { getDiffDocumentUri, getFileDiffUris } = built('git/gitService');
     const { ChangedFilesProvider } = built('views/changedFilesProvider');
-    const manager = new LocalPrManager({
+    const manager = new ReviewRegistry({
         async getCommitHash(ref) {
             return ref === 'main' ? baseCommit : targetCommit;
         },
@@ -1321,7 +1321,7 @@ test('comment mutations stay UUID-owned while historical placement stays diagnos
     const oldTarget = 'b'.repeat(40);
     const newTarget = 'c'.repeat(40);
     const baseCommit = 'a'.repeat(40);
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const { StorageService } = built('storage/storageService');
     const { ReviewCommentController } = built('comments/commentController');
     const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
@@ -1330,7 +1330,7 @@ test('comment mutations stay UUID-owned while historical placement stays diagnos
         getFileDiffUris,
     } = built('git/gitService');
     const { ChangedFilesProvider } = built('views/changedFilesProvider');
-    const manager = new LocalPrManager({
+    const manager = new ReviewRegistry({
         async getCommitHash(ref) {
             if (ref === 'main') {
                 return baseCommit;
@@ -1673,12 +1673,12 @@ test('review comment mutations on a stale thread throw instead of silently doing
     installVscodeMock(workspace);
     const head = 'a'.repeat(40);
     const planId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
-    const { LocalPrManager } = built('services/localPrManager');
+    const { ReviewRegistry } = built('services/reviewRegistry');
     const { StorageService } = built('storage/storageService');
     const { ReviewCommentController } = built('comments/commentController');
     const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
     const { getDiffDocumentUri } = built('git/gitService');
-    const manager = new LocalPrManager({ async getCommitHash() { return head; } }, workspace);
+    const manager = new ReviewRegistry({ async getCommitHash() { return head; } }, workspace);
     const review = await manager.createUncommittedReview('feature', false);
     manager.setActiveReview(review.id);
     const storage = new StorageService(manager);
@@ -1736,7 +1736,7 @@ test('ReviewSession is testable in isolation: a detached checkout clears an unco
             getSelectedWorktreeRoot: () => '/tmp/offline-review-session-test',
             getCurrentBranch: async () => undefined,
         },
-        localPrManager: {
+        reviewRegistry: {
             getActiveReview: () => activeReview,
             getActiveMode: () => 'uncommitted',
             deactivateReview: () => { activeReview = undefined; calls.push('deactivate'); },
@@ -1747,8 +1747,8 @@ test('ReviewSession is testable in isolation: a detached checkout clears an unco
         changedFilesProvider: { clear: record('files.clear'), clearReviewProgress: record('files.progress') },
         commentController: { setReviewableFiles: record('comments.files'), loadAllThreads: record('comments.load') },
         branchSelectorProvider: { setReviewState: record('selector.state') },
-        localPrsProvider: { refresh: record('prs.refresh') },
-        localCommentsProvider: { refresh: record('comments.refresh') },
+        reviewsProvider: { refresh: record('prs.refresh') },
+        reviewCommentsProvider: { refresh: record('comments.refresh') },
         fileDecorationProvider: { refresh: record('decorations.refresh') },
         gitFileContentProvider: { refreshAllWorkingTree: record('content.refresh') },
     });

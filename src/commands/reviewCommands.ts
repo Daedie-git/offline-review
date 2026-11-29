@@ -4,17 +4,17 @@ import { ReviewCommentController } from '../comments/commentController';
 import { ReviewFileDecorationProvider } from '../decorations/fileDecorationProvider';
 import { GitFileContentProvider } from '../git/gitFileContentProvider';
 import { GitService } from '../git/gitService';
-import { LocalPrManager } from '../services/localPrManager';
+import { ReviewRegistry } from '../services/reviewRegistry';
 import { ReviewTransitionCoordinator } from '../services/reviewTransitionCoordinator';
 import { ReviewSession } from '../session/reviewSession';
 import { StorageService } from '../storage/storageService';
-import { formatReviewLabel, LocalPr } from '../types';
+import { formatReviewLabel, Review } from '../types';
 import { findOpenDocument } from '../util/editor';
 import { errorMessage } from '../util/guards';
 import { BranchSelectorWebviewProvider } from '../views/branchSelectorWebviewProvider';
 import { ChangedFilesProvider, FileChangeItem } from '../views/changedFilesProvider';
-import { CommentFileItem, LocalCommentsProvider } from '../views/localCommentsProvider';
-import { LocalPrItem, LocalPrsProvider } from '../views/localPrsProvider';
+import { CommentFileItem, ReviewCommentsProvider } from '../views/reviewCommentsProvider';
+import { ReviewItem, ReviewsProvider } from '../views/reviewsProvider';
 import { SuggestChangePanel } from '../views/suggestChangePanel';
 import { commentFilePath } from './commentCommands';
 
@@ -22,15 +22,15 @@ export interface ReviewCommandDependencies {
     readonly extensionUri: vscode.Uri;
     readonly session: ReviewSession;
     readonly gitService: GitService;
-    readonly localPrManager: LocalPrManager;
+    readonly reviewRegistry: ReviewRegistry;
     readonly storageService: StorageService;
     readonly transitionCoordinator: ReviewTransitionCoordinator;
     readonly changedFilesProvider: ChangedFilesProvider;
     readonly changedFilesTreeView: vscode.TreeView<vscode.TreeItem>;
     readonly commentController: ReviewCommentController;
     readonly branchSelectorProvider: BranchSelectorWebviewProvider;
-    readonly localPrsProvider: LocalPrsProvider;
-    readonly localCommentsProvider: LocalCommentsProvider;
+    readonly reviewsProvider: ReviewsProvider;
+    readonly reviewCommentsProvider: ReviewCommentsProvider;
     readonly fileDecorationProvider: ReviewFileDecorationProvider;
     readonly gitFileContentProvider: GitFileContentProvider;
 }
@@ -40,15 +40,15 @@ export function registerReviewCommands({
     extensionUri,
     session,
     gitService,
-    localPrManager,
+    reviewRegistry,
     storageService,
     transitionCoordinator,
     changedFilesProvider,
     changedFilesTreeView,
     commentController,
     branchSelectorProvider,
-    localPrsProvider,
-    localCommentsProvider,
+    reviewsProvider,
+    reviewCommentsProvider,
     fileDecorationProvider,
     gitFileContentProvider,
 }: ReviewCommandDependencies): vscode.Disposable[] {
@@ -68,14 +68,14 @@ export function registerReviewCommands({
         });
         register(
             'localPrReview.activateReview',
-            async (item: LocalPrItem | LocalPr | string | undefined) => {
-                const reviewId = item instanceof LocalPrItem
+            async (item: ReviewItem | Review | string | undefined) => {
+                const reviewId = item instanceof ReviewItem
                     ? item.review.id
                     : typeof item === 'string'
                         ? item
                         : item?.id;
                 const review = reviewId
-                    ? localPrManager.getReviewById(reviewId)
+                    ? reviewRegistry.getReviewById(reviewId)
                     : undefined;
                 if (review) {
                     await session.activateReviewFromUi(review);
@@ -84,11 +84,11 @@ export function registerReviewCommands({
         );
         register(
             'localPrReview.deleteReview',
-            async (item?: LocalPrItem | string) => {
+            async (item?: ReviewItem | string) => {
                 const reviewId = typeof item === 'string' ? item : item?.review.id;
                 const review = reviewId
-                    ? localPrManager.getReviewById(reviewId)
-                    : localPrManager.getActiveReview();
+                    ? reviewRegistry.getReviewById(reviewId)
+                    : reviewRegistry.getActiveReview();
                 if (!review) {
                     vscode.window.showInformationMessage('No review to delete.');
                     return;
@@ -101,21 +101,21 @@ export function registerReviewCommands({
                 if (answer !== 'Delete') {
                     return;
                 }
-                const wasActive = localPrManager.getActiveReview()?.id === review.id;
+                const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
                 if (wasActive) {
                     const generation = transitionCoordinator.beginTransition();
-                    localPrManager.deleteReview(review.id);
+                    reviewRegistry.deleteReview(review.id);
                     await session.clearReviewUi(generation, true);
                 } else {
-                    localPrManager.deleteReview(review.id);
-                    localPrsProvider.refresh();
-                    localCommentsProvider.refresh();
+                    reviewRegistry.deleteReview(review.id);
+                    reviewsProvider.refresh();
+                    reviewCommentsProvider.refresh();
                     fileDecorationProvider.refresh();
                 }
             }
         );
         register('localPrReview.clearActiveReview', async () => {
-            const active = localPrManager.getActiveReview();
+            const active = reviewRegistry.getActiveReview();
             if (!active) {
                 vscode.window.showInformationMessage('No active review to clear.');
                 return;
@@ -128,19 +128,19 @@ export function registerReviewCommands({
             if (answer !== 'Clear') {
                 return;
             }
-            if (localPrManager.getActiveReview()?.id !== active.id) {
+            if (reviewRegistry.getActiveReview()?.id !== active.id) {
                 vscode.window.showInformationMessage(
                     'The active review changed; nothing was cleared.'
                 );
                 return;
             }
             const generation = transitionCoordinator.beginTransition();
-            localPrManager.deleteReview(active.id);
+            reviewRegistry.deleteReview(active.id);
             await session.clearReviewUi(generation, true);
             vscode.window.showInformationMessage('Active review cleared.');
         });
         register('localPrReview.clearAllReviews', async () => {
-            const count = localPrManager.listReviews().length;
+            const count = reviewRegistry.listReviews().length;
             if (count === 0) {
                 vscode.window.showInformationMessage('No reviews to clear.');
                 return;
@@ -154,7 +154,7 @@ export function registerReviewCommands({
                 return;
             }
             const generation = transitionCoordinator.beginTransition();
-            localPrManager.clearAllReviews();
+            reviewRegistry.clearAllReviews();
             await session.clearReviewUi(generation, true);
             vscode.window.showInformationMessage('All reviews and comments cleared.');
         });
@@ -163,7 +163,7 @@ export function registerReviewCommands({
             if (plan?.kind === 'worktree') {
                 gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
             }
-            const active = localPrManager.getActiveReview();
+            const active = reviewRegistry.getActiveReview();
             if (!active) {
                 const comparisonReview = session.getComparisonReview();
                 if (comparisonReview) {
@@ -249,7 +249,7 @@ export function registerReviewCommands({
         register(
             'localPrReview.openDiff',
             async (item: FileChangeItem) => {
-                const review = localPrManager.getReviewById(item.diffPlan.reviewId);
+                const review = reviewRegistry.getReviewById(item.diffPlan.reviewId);
                 const title = review
                     ? `${item.fileChange.filePath} (${formatReviewLabel(review)})`
                     : item.fileChange.filePath;
@@ -273,7 +273,7 @@ export function registerReviewCommands({
                 return;
             }
             const plan = changedFilesProvider.getDiffPlan();
-            const review = plan ? localPrManager.getReviewById(plan.reviewId) : undefined;
+            const review = plan ? reviewRegistry.getReviewById(plan.reviewId) : undefined;
             const resources = files.map(item => [
                 item.leftUri,
                 item.rightUri,
@@ -292,7 +292,7 @@ export function registerReviewCommands({
             }
         });
         register('localPrReview.refreshPrs', () => {
-            localPrsProvider.refresh();
+            reviewsProvider.refresh();
         });
         register('localPrReview.refreshComments', () => {
             session.reloadCommentsFromDisk();
@@ -359,7 +359,7 @@ export function registerReviewCommands({
             'localPrReview.deleteCommentsFile',
             async (item: CommentFileItem | string) => {
                 const reviewId = typeof item === 'string' ? item : item.reviewId;
-                const review = localPrManager.getReviewById(reviewId);
+                const review = reviewRegistry.getReviewById(reviewId);
                 if (!review) {
                     return;
                 }
@@ -373,12 +373,12 @@ export function registerReviewCommands({
                 }
                 transitionCoordinator.beginTransition();
                 storageService.deleteCommentsForReview(reviewId);
-                if (localPrManager.getActiveReview()?.id === reviewId) {
+                if (reviewRegistry.getActiveReview()?.id === reviewId) {
                     await session.transitionToReview(review, {
                         ensureCommentsFile: false,
                     });
                 } else {
-                    localCommentsProvider.refresh();
+                    reviewCommentsProvider.refresh();
                 }
             }
         );

@@ -5,15 +5,15 @@ import { ReviewCommentController } from '../comments/commentController';
 import { ReviewFileDecorationProvider } from '../decorations/fileDecorationProvider';
 import { GitFileContentProvider } from '../git/gitFileContentProvider';
 import { GitCheckoutChange, GitService } from '../git/gitService';
-import { LocalPrManager } from '../services/localPrManager';
+import { ReviewRegistry } from '../services/reviewRegistry';
 import { ReviewTransitionCoordinator } from '../services/reviewTransitionCoordinator';
 import { StorageService } from '../storage/storageService';
-import { formatReviewLabel, LocalPr } from '../types';
+import { formatReviewLabel, Review } from '../types';
 import { errorMessage } from '../util/guards';
 import { BranchSelectorWebviewProvider } from '../views/branchSelectorWebviewProvider';
 import { ChangedFilesProvider } from '../views/changedFilesProvider';
-import { LocalCommentsProvider } from '../views/localCommentsProvider';
-import { LocalPrsProvider } from '../views/localPrsProvider';
+import { ReviewCommentsProvider } from '../views/reviewCommentsProvider';
+import { ReviewsProvider } from '../views/reviewsProvider';
 
 export interface TransitionOptions {
     ensureCommentsFile?: boolean;
@@ -28,15 +28,15 @@ export type ReviewAttempt = 'applied' | 'superseded' | 'failed' | 'pending';
 
 export interface ReviewSessionDependencies {
     readonly gitService: GitService;
-    readonly localPrManager: LocalPrManager;
+    readonly reviewRegistry: ReviewRegistry;
     readonly storageService: StorageService;
     readonly transitionCoordinator: ReviewTransitionCoordinator;
     readonly reviewAnchorResolver: ReviewAnchorResolver;
     readonly changedFilesProvider: ChangedFilesProvider;
     readonly commentController: ReviewCommentController;
     readonly branchSelectorProvider: BranchSelectorWebviewProvider;
-    readonly localPrsProvider: LocalPrsProvider;
-    readonly localCommentsProvider: LocalCommentsProvider;
+    readonly reviewsProvider: ReviewsProvider;
+    readonly reviewCommentsProvider: ReviewCommentsProvider;
     readonly fileDecorationProvider: ReviewFileDecorationProvider;
     readonly gitFileContentProvider: GitFileContentProvider;
 }
@@ -51,22 +51,22 @@ export interface ReviewSessionDependencies {
  */
 export class ReviewSession implements vscode.Disposable {
     private readonly gitService: GitService;
-    private readonly localPrManager: LocalPrManager;
+    private readonly reviewRegistry: ReviewRegistry;
     private readonly storageService: StorageService;
     private readonly transitionCoordinator: ReviewTransitionCoordinator;
     private readonly reviewAnchorResolver: ReviewAnchorResolver;
     private readonly changedFilesProvider: ChangedFilesProvider;
     private readonly commentController: ReviewCommentController;
     private readonly branchSelectorProvider: BranchSelectorWebviewProvider;
-    private readonly localPrsProvider: LocalPrsProvider;
-    private readonly localCommentsProvider: LocalCommentsProvider;
+    private readonly reviewsProvider: ReviewsProvider;
+    private readonly reviewCommentsProvider: ReviewCommentsProvider;
     private readonly fileDecorationProvider: ReviewFileDecorationProvider;
     private readonly gitFileContentProvider: GitFileContentProvider;
 
     private transitionRetryTimer: ReturnType<typeof setTimeout> | undefined;
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private worktreeSelectionGeneration = 0;
-    private comparisonReview: LocalPr | undefined;
+    private comparisonReview: Review | undefined;
     /** Reviews whose comments changed on disk and await a reload. */
     private readonly staleReviews = new Set<string>();
     /** Review operations in flight; background reloads wait for none. */
@@ -74,21 +74,21 @@ export class ReviewSession implements vscode.Disposable {
 
     constructor(dependencies: ReviewSessionDependencies) {
         this.gitService = dependencies.gitService;
-        this.localPrManager = dependencies.localPrManager;
+        this.reviewRegistry = dependencies.reviewRegistry;
         this.storageService = dependencies.storageService;
         this.transitionCoordinator = dependencies.transitionCoordinator;
         this.reviewAnchorResolver = dependencies.reviewAnchorResolver;
         this.changedFilesProvider = dependencies.changedFilesProvider;
         this.commentController = dependencies.commentController;
         this.branchSelectorProvider = dependencies.branchSelectorProvider;
-        this.localPrsProvider = dependencies.localPrsProvider;
-        this.localCommentsProvider = dependencies.localCommentsProvider;
+        this.reviewsProvider = dependencies.reviewsProvider;
+        this.reviewCommentsProvider = dependencies.reviewCommentsProvider;
         this.fileDecorationProvider = dependencies.fileDecorationProvider;
         this.gitFileContentProvider = dependencies.gitFileContentProvider;
     }
 
     /** The review whose comparison the Changed Files view last applied. */
-    getComparisonReview(): LocalPr | undefined {
+    getComparisonReview(): Review | undefined {
         return this.comparisonReview;
     }
 
@@ -103,7 +103,7 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Restore the persisted active review after Git is ready. */
     private async runRestore(): Promise<void> {
-        const active = this.localPrManager.getActiveReview();
+        const active = this.reviewRegistry.getActiveReview();
         if (!active) {
             await this.clearReviewUi();
             return;
@@ -118,7 +118,7 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     private async runTransitionToReview(
-        review: LocalPr,
+        review: Review,
         options: TransitionOptions = {},
         reservedGeneration?: number
     ): Promise<boolean | 'pending'> {
@@ -146,7 +146,7 @@ export class ReviewSession implements vscode.Disposable {
                 },
             });
             if (guarded.status === 'superseded'
-                || !this.localPrManager.getReviewById(review.id)) {
+                || !this.reviewRegistry.getReviewById(review.id)) {
                 return false;
             }
             if (guarded.status === 'retry') {
@@ -155,7 +155,7 @@ export class ReviewSession implements vscode.Disposable {
                 }
                 this.transitionRetryTimer = setTimeout(() => {
                     if (this.transitionCoordinator.isCurrent(generation)
-                        && this.localPrManager.getReviewById(review.id)) {
+                        && this.reviewRegistry.getReviewById(review.id)) {
                         void this.transitionToReview(review, options, generation);
                     }
                 }, 100);
@@ -174,19 +174,19 @@ export class ReviewSession implements vscode.Disposable {
                 || !this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) {
                 return false;
             }
-            if (!this.localPrManager.setActiveReview(review.id)) {
+            if (!this.reviewRegistry.setActiveReview(review.id)) {
                 return false;
             }
             this.reviewAnchorResolver.applyPreparedState(preparedComments);
             this.changedFilesProvider.applyPreparedState(prepared);
             if (prepared.plan.kind === 'branch') {
-                this.localPrManager.updateBranchReviewFallbackCommits(
+                this.reviewRegistry.updateBranchReviewFallbackCommits(
                     prepared.plan.reviewId,
                     prepared.plan.baseCommit,
                     prepared.plan.targetCommit
                 );
             }
-            this.comparisonReview = this.localPrManager.getReviewById(review.id);
+            this.comparisonReview = this.reviewRegistry.getReviewById(review.id);
             // The apply passed the comments-revision check, so it includes
             // every external change noticed before it.
             this.staleReviews.delete(review.id);
@@ -201,8 +201,8 @@ export class ReviewSession implements vscode.Disposable {
                 review,
                 currentBranch: currentBranch ?? '',
             });
-            this.localPrsProvider.refresh();
-            this.localCommentsProvider.refresh();
+            this.reviewsProvider.refresh();
+            this.reviewCommentsProvider.refresh();
             this.fileDecorationProvider.refresh();
             return true;
         } catch (error: unknown) {
@@ -223,7 +223,7 @@ export class ReviewSession implements vscode.Disposable {
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return;
         }
-        this.localPrManager.deactivateReview();
+        this.reviewRegistry.deactivateReview();
         this.reviewAnchorResolver.clear();
         if (preserveComparison) {
             this.changedFilesProvider.clearReviewProgress();
@@ -233,8 +233,8 @@ export class ReviewSession implements vscode.Disposable {
         }
         this.commentController.setReviewableFiles([]);
         this.commentController.loadAllThreads();
-        this.localPrsProvider.refresh();
-        this.localCommentsProvider.refresh();
+        this.reviewsProvider.refresh();
+        this.reviewCommentsProvider.refresh();
         this.fileDecorationProvider.refresh();
         if (preserveComparison) {
             return;
@@ -244,27 +244,27 @@ export class ReviewSession implements vscode.Disposable {
             this.branchSelectorProvider.setReviewState({
                 currentBranch: currentBranch ?? '',
                 compare: currentBranch ?? '',
-                mode: this.localPrManager.getActiveMode(),
+                mode: this.reviewRegistry.getActiveMode(),
             });
         }
     }
 
-    private async getOrCreateUncommittedReview(branch: string): Promise<LocalPr> {
-        const existing = this.localPrManager.findReviewByBranch(branch, 'uncommitted');
-        return existing ?? this.localPrManager.createUncommittedReview(branch, false);
+    private async getOrCreateUncommittedReview(branch: string): Promise<Review> {
+        const existing = this.reviewRegistry.findReviewByBranch(branch, 'uncommitted');
+        return existing ?? this.reviewRegistry.createUncommittedReview(branch, false);
     }
 
     private async getOrCreateBranchReview(
         baseBranch: string,
         targetBranch: string
-    ): Promise<LocalPr> {
-        const existing = this.localPrManager.listReviews().find(review =>
+    ): Promise<Review> {
+        const existing = this.reviewRegistry.listReviews().find(review =>
             review.mode === 'branch'
             && review.baseBranch === baseBranch
             && review.targetBranch === targetBranch
         );
         return existing
-            ?? this.localPrManager.createBranchReview(baseBranch, targetBranch, false);
+            ?? this.reviewRegistry.createBranchReview(baseBranch, targetBranch, false);
     }
 
     /**
@@ -276,8 +276,8 @@ export class ReviewSession implements vscode.Disposable {
         options: ReviewModeOptions,
         failureLabel: string,
         findReview: (branch: string, generation: number) =>
-            Promise<{ review: LocalPr } | { warning: string } | undefined>,
-        describe: (review: LocalPr, branch: string, fileCount: number) => string
+            Promise<{ review: Review } | { warning: string } | undefined>,
+        describe: (review: Review, branch: string, fileCount: number) => string
     ): Promise<ReviewAttempt> {
         const generation = this.transitionCoordinator.beginTransition();
         const branch = await this.gitService.getCurrentBranch();
@@ -352,7 +352,7 @@ export class ReviewSession implements vscode.Disposable {
             return undefined;
         }
         const selected = this.branchSelectorProvider.getSourceBranch()
-            || this.localPrManager.getPreferredBaseBranch();
+            || this.reviewRegistry.getPreferredBaseBranch();
         let base = selected && branches.includes(selected) ? selected : undefined;
 
         if (!base) {
@@ -374,7 +374,7 @@ export class ReviewSession implements vscode.Disposable {
             return undefined;
         }
         if (base) {
-            this.localPrManager.setPreferredBaseBranch(base);
+            this.reviewRegistry.setPreferredBaseBranch(base);
         }
         return base;
     }
@@ -405,7 +405,7 @@ export class ReviewSession implements vscode.Disposable {
         );
     }
 
-    private async runActivateReviewFromUi(review: LocalPr): Promise<void> {
+    private async runActivateReviewFromUi(review: Review): Promise<void> {
         const generation = this.transitionCoordinator.beginTransition();
         if (review.mode === 'branch') {
             await this.transitionToReview(review, {}, generation);
@@ -454,11 +454,11 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Explicit refresh: reload the active review's comments now. */
     reloadCommentsFromDisk(): void {
-        const active = this.localPrManager.getActiveReview();
+        const active = this.reviewRegistry.getActiveReview();
         if (active) {
             void this.reloadActiveReview(active);
         } else {
-            this.localCommentsProvider.refresh();
+            this.reviewCommentsProvider.refresh();
         }
     }
 
@@ -477,7 +477,7 @@ export class ReviewSession implements vscode.Disposable {
         if (this.activeOperations > 0 || this.staleReviews.size === 0) {
             return;
         }
-        const active = this.localPrManager.getActiveReview();
+        const active = this.reviewRegistry.getActiveReview();
         for (const reviewId of [...this.staleReviews]) {
             // Opening an inactive review later reads its comments afresh.
             if (reviewId !== active?.id) {
@@ -489,11 +489,11 @@ export class ReviewSession implements vscode.Disposable {
             // reload that fails outright does not, or it would retry forever.
             void this.reloadActiveReview(active);
         } else {
-            this.localCommentsProvider.refresh();
+            this.reviewCommentsProvider.refresh();
         }
     }
 
-    private reloadActiveReview(active: LocalPr): Promise<void> {
+    private reloadActiveReview(active: Review): Promise<void> {
         return this.track(async () => {
             const generation = this.transitionCoordinator.beginTransition();
             await this.runTransitionToReview(active, {
@@ -501,7 +501,7 @@ export class ReviewSession implements vscode.Disposable {
                 showError: false,
             }, generation);
             if (!this.transitionCoordinator.isCurrent(generation)
-                && this.localPrManager.getActiveReview()?.id === active.id) {
+                && this.reviewRegistry.getActiveReview()?.id === active.id) {
                 // Superseded by something that may not have reloaded it.
                 this.staleReviews.add(active.id);
             }
@@ -524,7 +524,7 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     transitionToReview(
-        review: LocalPr,
+        review: Review,
         options: TransitionOptions = {},
         reservedGeneration?: number
     ): Promise<boolean | 'pending'> {
@@ -544,7 +544,7 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     /** Includes the modal choice for another branch's uncommitted review. */
-    activateReviewFromUi(review: LocalPr): Promise<void> {
+    activateReviewFromUi(review: Review): Promise<void> {
         return this.track(() => this.runActivateReviewFromUi(review));
     }
 
@@ -558,7 +558,7 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Refresh views that show comment counts after a comment mutation. */
     refreshCommentUi(): void {
-        this.localCommentsProvider.refresh();
+        this.reviewCommentsProvider.refresh();
         this.fileDecorationProvider.refresh();
         this.changedFilesProvider.fireChange();
     }
@@ -568,7 +568,7 @@ export class ReviewSession implements vscode.Disposable {
         const selectedWorktreeRoot = this.gitService.getSelectedWorktreeRoot();
         const relevantSource = document.uri.scheme !== 'file'
             || relativePathInRoot(document.uri.fsPath, selectedWorktreeRoot);
-        const active = this.localPrManager.getActiveReview();
+        const active = this.reviewRegistry.getActiveReview();
         if (!relevantSource || active?.mode !== 'uncommitted') {
             return;
         }
@@ -598,7 +598,7 @@ export class ReviewSession implements vscode.Disposable {
         }
         const reviewId = active.id;
         this.refreshTimer = setTimeout(() => {
-            const current = this.localPrManager.getActiveReview();
+            const current = this.reviewRegistry.getActiveReview();
             if (current?.id === reviewId
                 && current.mode === 'uncommitted'
                 && this.gitService.getSelectedWorktreeRoot() === selectedWorktreeRoot) {
@@ -615,7 +615,7 @@ export class ReviewSession implements vscode.Disposable {
      */
     private async runWorktreeSelectionChanged(): Promise<void> {
         const selectionGeneration = ++this.worktreeSelectionGeneration;
-        const initiatingReviewId = this.localPrManager.getActiveReview()?.id;
+        const initiatingReviewId = this.reviewRegistry.getActiveReview()?.id;
         if (!initiatingReviewId) {
             await this.clearReviewUi();
             this.branchSelectorProvider.refresh();
@@ -623,7 +623,7 @@ export class ReviewSession implements vscode.Disposable {
             return;
         }
         const applySelectedMode = (): Promise<ReviewAttempt> =>
-            this.localPrManager.getActiveMode() === 'uncommitted'
+            this.reviewRegistry.getActiveMode() === 'uncommitted'
                 ? this.reviewUncommitted({ quiet: true })
                 : this.reviewActiveBranch({ quiet: true });
         let result = await applySelectedMode();
@@ -637,7 +637,7 @@ export class ReviewSession implements vscode.Disposable {
             // A background event raced the selector. Retry once so the
             // latest selected checkout remains authoritative, unless a
             // destructive command deliberately made the UI inactive.
-            if (this.localPrManager.getActiveReview()?.id !== initiatingReviewId) {
+            if (this.reviewRegistry.getActiveReview()?.id !== initiatingReviewId) {
                 return;
             }
             result = await applySelectedMode();
@@ -661,7 +661,7 @@ export class ReviewSession implements vscode.Disposable {
         this.gitFileContentProvider.refreshAllWorkingTree(
             this.gitService.getSelectedWorktreeRoot()
         );
-        if (!this.localPrManager.getActiveReview()) {
+        if (!this.reviewRegistry.getActiveReview()) {
             void this.clearReviewUi();
             return;
         }
@@ -669,7 +669,7 @@ export class ReviewSession implements vscode.Disposable {
             // Reserve immediately so any in-flight transition for the former
             // branch cannot publish after the checkout becomes detached.
             this.transitionCoordinator.beginTransition();
-            if (this.localPrManager.getActiveMode() === 'uncommitted') {
+            if (this.reviewRegistry.getActiveMode() === 'uncommitted') {
                 void this.clearReviewUi();
                 void vscode.window.showWarningMessage(
                     'Offline Review: uncommitted reviews are unavailable while HEAD is detached. '
@@ -679,7 +679,7 @@ export class ReviewSession implements vscode.Disposable {
             return;
         }
 
-        if (this.localPrManager.getActiveMode() === 'uncommitted') {
+        if (this.reviewRegistry.getActiveMode() === 'uncommitted') {
             // This path reserves its generation before the first Git await,
             // so rapid B -> C checkouts cannot let B cancel C.
             void this.reviewUncommitted({ quiet: true });
@@ -692,7 +692,7 @@ export class ReviewSession implements vscode.Disposable {
         if (!this.gitService.isLocalWorktreeSelected()) {
             return;
         }
-        const active = this.localPrManager.getActiveReview();
+        const active = this.reviewRegistry.getActiveReview();
         if (!active) {
             return;
         }

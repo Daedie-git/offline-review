@@ -14,7 +14,7 @@ import { ReviewFileDecorationProvider } from './decorations/fileDecorationProvid
 import { GitFileContentProvider } from './git/gitFileContentProvider';
 import { GitService } from './git/gitService';
 import { registerVirtualDocLanguageFeatures } from './language/virtualDocLanguageFeatures';
-import { LocalPrManager } from './services/localPrManager';
+import { ReviewRegistry } from './services/reviewRegistry';
 import { ReviewCommentsWatcherCoordinator } from './services/reviewCommentsWatcherCoordinator';
 import { ReviewTransitionCoordinator } from './services/reviewTransitionCoordinator';
 import { ReviewSession } from './session/reviewSession';
@@ -23,8 +23,8 @@ import { LocalReviewTool } from './tools/localReviewTool';
 import { errorMessage } from './util/guards';
 import { BranchSelectorWebviewProvider } from './views/branchSelectorWebviewProvider';
 import { ChangedFilesProvider, FileChangeItem } from './views/changedFilesProvider';
-import { LocalCommentsProvider } from './views/localCommentsProvider';
-import { LocalPrsProvider } from './views/localPrsProvider';
+import { ReviewCommentsProvider } from './views/reviewCommentsProvider';
+import { ReviewsProvider } from './views/reviewsProvider';
 import { WorkspaceCommentController } from './workspaceComments/controller';
 import { WorkspacePathResolver } from './workspaceComments/pathResolver';
 import { WorkspaceCommentsProvider } from './workspaceComments/provider';
@@ -51,8 +51,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     const gitService = new GitService(workspaceRoot);
     context.subscriptions.push(gitService);
-    const localPrManager = new LocalPrManager(gitService, workspaceRoot);
-    const storageService = new StorageService(localPrManager);
+    const reviewRegistry = new ReviewRegistry(gitService, workspaceRoot);
+    const storageService = new StorageService(reviewRegistry);
     const transitionCoordinator = new ReviewTransitionCoordinator(storageService);
     const reviewAnchorResolver = new ReviewAnchorResolver(gitService, storageService);
     const workspacePathResolver = new WorkspacePathResolver(workspaceRoot);
@@ -92,16 +92,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const branchSelectorProvider = new BranchSelectorWebviewProvider(
         context.extensionUri,
         gitService,
-        localPrManager
+        reviewRegistry
     );
     const changedFilesProvider = new ChangedFilesProvider(
         gitService,
         storageService,
-        localPrManager,
+        reviewRegistry,
         reviewAnchorResolver
     );
-    const localPrsProvider = new LocalPrsProvider(localPrManager);
-    const localCommentsProvider = new LocalCommentsProvider(storageService);
+    const reviewsProvider = new ReviewsProvider(reviewRegistry);
+    const reviewCommentsProvider = new ReviewCommentsProvider(storageService);
     const commentController = new ReviewCommentController(
         storageService,
         reviewAnchorResolver,
@@ -134,7 +134,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     try {
         const localReviewTool = new LocalReviewTool(
             gitService,
-            localPrManager,
+            reviewRegistry,
             storageService,
             reviewAnchorResolver
         );
@@ -179,10 +179,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
         }),
         vscode.window.createTreeView('localPrReview.localPrs', {
-            treeDataProvider: localPrsProvider,
+            treeDataProvider: reviewsProvider,
         }),
         vscode.window.createTreeView('localPrReview.localComments', {
-            treeDataProvider: localCommentsProvider,
+            treeDataProvider: reviewCommentsProvider,
         }),
         vscode.window.createTreeView('localPrReview.codeComments', {
             treeDataProvider: workspaceCommentsProvider,
@@ -198,15 +198,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     const session = new ReviewSession({
         gitService,
-        localPrManager,
+        reviewRegistry,
         storageService,
         transitionCoordinator,
         reviewAnchorResolver,
         changedFilesProvider,
         commentController,
         branchSelectorProvider,
-        localPrsProvider,
-        localCommentsProvider,
+        reviewsProvider,
+        reviewCommentsProvider,
         fileDecorationProvider,
         gitFileContentProvider,
     });
@@ -298,15 +298,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         extensionUri: context.extensionUri,
         session,
         gitService,
-        localPrManager,
+        reviewRegistry,
         storageService,
         transitionCoordinator,
         changedFilesProvider,
         changedFilesTreeView,
         commentController,
         branchSelectorProvider,
-        localPrsProvider,
-        localCommentsProvider,
+        reviewsProvider,
+        reviewCommentsProvider,
         fileDecorationProvider,
         gitFileContentProvider,
     }));
@@ -366,14 +366,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         branchSelectorProvider,
         changedFilesProvider,
-        localPrsProvider,
-        localCommentsProvider,
+        reviewsProvider,
+        reviewCommentsProvider,
         commentController,
         workspaceCommentsProvider,
         workspaceCommentController,
         gitFileContentProvider,
         fileDecorationProvider,
-        { dispose: () => localPrManager.dispose() }
+        { dispose: () => reviewRegistry.dispose() }
     );
 
     // Activation can finish after Cursor has already cached an empty result for

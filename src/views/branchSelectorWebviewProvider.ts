@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { GitService } from '../git/gitService';
-import { LocalPrManager } from '../services/localPrManager';
-import { GitWorktreeInfo, LocalPr, ReviewMode } from '../types';
+import { ReviewRegistry } from '../services/reviewRegistry';
+import { GitWorktreeInfo, Review, ReviewMode } from '../types';
 import { getNonce } from './webviewNonce';
 import { errorMessage } from '../util/guards';
 
@@ -11,7 +11,7 @@ interface BranchSelection {
 }
 
 interface ReviewViewState {
-    review?: LocalPr;
+    review?: Review;
     currentBranch?: string;
     base?: string;
     compare?: string;
@@ -36,11 +36,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     constructor(
         private readonly extensionUri: vscode.Uri,
         private readonly gitService: GitService,
-        private readonly localPrManager: LocalPrManager
+        private readonly reviewRegistry: ReviewRegistry
     ) {
-        this.baseBranch = localPrManager.getPreferredBaseBranch() ?? '';
-        this.mode = localPrManager.getActiveMode();
-        this.applyReview(localPrManager.getActiveReview());
+        this.baseBranch = reviewRegistry.getPreferredBaseBranch() ?? '';
+        this.mode = reviewRegistry.getActiveMode();
+        this.applyReview(reviewRegistry.getActiveReview());
     }
 
     resolveWebviewView(
@@ -78,7 +78,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     if (typeof message.branch === 'string' && message.branch) {
                         this.stateGeneration++;
                         this.baseBranch = message.branch;
-                        this.localPrManager.setPreferredBaseBranch(message.branch);
+                        this.reviewRegistry.setPreferredBaseBranch(message.branch);
                         this._onDidSelectBranches.fire({
                             base: this.baseBranch,
                             compare: this.compareBranch,
@@ -122,7 +122,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             }
             this.baseBranch = base;
             if (base) {
-                this.localPrManager.setPreferredBaseBranch(base);
+                this.reviewRegistry.setPreferredBaseBranch(base);
             }
         }
         await Promise.all([
@@ -167,7 +167,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     }
 
     private async defaultBase(branches: string[], current: string): Promise<string | undefined> {
-        const preferred = this.localPrManager.getPreferredBaseBranch();
+        const preferred = this.reviewRegistry.getPreferredBaseBranch();
         if (preferred && branches.includes(preferred)) {
             return preferred;
         }
@@ -235,11 +235,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     }
 
     refresh(): void {
-        this.applyReview(this.localPrManager.getActiveReview());
+        this.applyReview(this.reviewRegistry.getActiveReview());
         void this.pushFullState();
     }
 
-    private applyReview(review: LocalPr | undefined): void {
+    private applyReview(review: Review | undefined): void {
         if (!review) {
             return;
         }
@@ -248,7 +248,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             this.baseBranch = review.baseBranch;
             this.compareBranch = review.targetBranch;
         } else {
-            this.baseBranch = this.localPrManager.getPreferredBaseBranch() ?? this.baseBranch;
+            this.baseBranch = this.reviewRegistry.getPreferredBaseBranch() ?? this.baseBranch;
             this.compareBranch = review.branch;
         }
     }
