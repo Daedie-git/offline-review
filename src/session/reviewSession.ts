@@ -1177,7 +1177,9 @@ export class ReviewSession implements vscode.Disposable {
 
         const appliedPlan = this.changedFilesProvider.getDiffPlan();
         if (result === 'superseded'
-            && !this.pendingOpen // a newer explicit open won: do not retry over it
+            // A newer explicit (clicked) open won: do not retry over it. A
+            // background refresh (quiet) does not count: if it fails, retry.
+            && !(this.pendingOpen && !this.pendingOpen.quiet)
             && appliedPlan?.worktreeRoot !== this.gitService.getSelectedWorktreeRoot()) {
             // A background event raced the selector. Retry once so the
             // latest selected checkout remains authoritative, unless a

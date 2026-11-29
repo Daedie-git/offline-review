@@ -2541,3 +2541,26 @@ test('a worktree refresh superseded by an explicit open does not retry over it',
     await session.handleWorktreeSelectionChanged();
     assert.equal(branchOpens, 1);
 });
+
+test('a worktree refresh superseded by a background refresh still retries', async () => {
+    installVscodeMock('/tmp/offline-review-worktree-save');
+    const { session, registry } = bugFixSession({
+        registry: { active: { id: 'u', mode: 'uncommitted', branch: 'feature' } },
+        changedFilesProvider: { getDiffPlan: () => ({ kind: 'worktree', worktreeRoot: '/local' }) },
+    });
+    registry.getActiveMode = () => 'uncommitted';
+    session.gitService.getSelectedWorktreeRoot = () => '/linked';
+    session.branchSelectorProvider.refresh = () => {};
+    let opens = 0;
+    session.reviewUncommitted = async () => {
+        opens++;
+        if (opens === 1) {
+            session.pendingOpen = { owner: 99, mode: 'uncommitted', quiet: true }; // a save refresh
+            return 'superseded';
+        }
+        session.pendingOpen = undefined;
+        return 'applied';
+    };
+    await session.handleWorktreeSelectionChanged();
+    assert.equal(opens, 2, 'the selected worktree stays authoritative');
+});
