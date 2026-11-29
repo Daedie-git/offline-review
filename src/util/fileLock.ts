@@ -1,6 +1,6 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import { errorMessage, isAlreadyExists, isMissing, isProcessDead, isUuid } from '../util/guards';
+import { errorMessage, isAlreadyExists, isMissing, isProcessDead, isUuid } from './guards';
 
 const RETRY_MS = 25;
 const TIMEOUT_MS = 1000;
@@ -71,13 +71,13 @@ function acquire(lockPath: string, verifyDirectory: () => void): AcquiredLock {
                 removeOwnedLockAfterFailedAcquire(lockPath, token);
             }
             if (!isAlreadyExists(error)) {
-                throw new Error(`Workspace comments lock could not be acquired: ${errorMessage(error)}`);
+                throw new Error(`Offline Review storage lock could not be acquired: ${errorMessage(error)}`);
             }
             verifyDirectory();
             tryReclaimDeadStaleLock(lockPath);
             verifyDirectory();
             if (Date.now() - started >= TIMEOUT_MS) {
-                throw new Error('Workspace comments are busy in another process; reload and try again');
+                throw new Error('Offline Review storage is busy in another process; reload and try again');
             }
             Atomics.wait(sleeper, 0, 0, RETRY_MS);
         }
@@ -187,7 +187,7 @@ function inspectLockEntry(lockPath: string): LockEntryIdentity | undefined {
     try {
         const stat = fs.lstatSync(lockPath);
         if (stat.isSymbolicLink() || !stat.isFile()) {
-            throw new Error(`Unsafe workspace comments lock: ${lockPath}`);
+            throw new Error(`Unsafe Offline Review storage lock: ${lockPath}`);
         }
         return { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
     } catch (error: unknown) {

@@ -12,7 +12,7 @@ import {
     UncommittedReview,
 } from '../types';
 import { GitService } from '../git/gitService';
-import { withFileLock } from '../workspaceComments/fileLock';
+import { withFileLock } from '../util/fileLock';
 import { isRecord, isUuid } from '../util/guards';
 import { writeFileAtomic } from '../util/atomicWrite';
 

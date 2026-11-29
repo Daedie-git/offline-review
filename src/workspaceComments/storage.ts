@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { TextDecoder } from 'util';
 import { resolveExactLineSequence } from '../lineSequenceResolver';
-import { withFileLock } from './fileLock';
+import { withFileLock } from '../util/fileLock';
 import { WorkspacePathResolver } from './pathResolver';
 import { assertOrdinaryPath, canonicalPath, sameCanonicalPath } from './safeFilesystem';
 import {
@@ -715,12 +715,14 @@ export class WorkspaceCommentStorage {
                 this.hardLinkCapabilities.set(identity, true);
                 return 'linked';
             } catch (error: unknown) {
-                // Recovery may run without a prior probe (which needs spare
-                // entries); an unsupported-link error here is the probe result.
+                // Recovery runs without a probe (which needs spare entries). An
+                // unsupported-link error falls back to rename for this source
+                // only: it may be about this file (for example Linux protected
+                // hard links on another user's backup), not the filesystem, so
+                // it is not cached; the next save probes with its own file.
                 if (known === true || !isHardLinkUnsupported(error)) {
                     throw error;
                 }
-                this.hardLinkCapabilities.set(identity, false);
             }
         }
         if (pathEntryExists(storePath)) {

@@ -1027,30 +1027,28 @@ test('rewriting review comments keeps the existing file mode', async (t) => {
     assert.equal(fs.statSync(commentsPath).mode & 0o777, 0o600);
 });
 
-test('deleting review comments removes abandoned temporaries but not a live writer\'s', async () => {
+test('review comment deletion holds the review lock and removes every leftover temporary', async () => {
     const { workspace, review, storage } = await reviewFixture('branch');
     const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
     storage.addThread(review.id, target, 'file.ts', 0, 0, 'kept', 'tester', 'line');
-    const commentsPath = path.join(
-        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
-    );
-    const directory = path.dirname(commentsPath);
-    // Another host's PID cannot be checked, so only age marks a temporary abandoned.
-    const otherPid = process.pid + 1;
-    const abandoned = path.join(directory,
-        `.comments.json.${otherPid}.33333333-3333-4333-8333-333333333333.tmp`);
-    const live = path.join(directory,
-        `.comments.json.${otherPid}.44444444-4444-4444-8444-444444444444.tmp`);
-    const notOurs = path.join(directory, `.comments.json.${process.pid}.${'a'.repeat(36)}.tmp`);
-    for (const file of [abandoned, live, notOurs]) {
-        fs.writeFileSync(file, 'comment text');
-    }
-    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1000);
-    fs.utimesSync(abandoned, elevenMinutesAgo, elevenMinutesAgo);
+    const reviewsDir = path.join(workspace, '.vscode/offline-reviews/reviews');
+    const directory = path.join(reviewsDir, review.id);
+    const { withFileLock } = built('util/fileLock');
 
+    // A writer in another process holds the review lock for its whole write,
+    // so deletion cannot run while that writer's temporary is live.
+    withFileLock(path.join(reviewsDir, `.${review.id}.lock`), () => {
+        assert.throws(() => storage.deleteCommentsForReview(review.id), /busy in another process/);
+    });
+
+    // Once no writer holds the lock, any temporary is a killed writer's.
+    const leftover = path.join(directory,
+        `.comments.json.${process.pid + 1}.33333333-3333-4333-8333-333333333333.tmp`);
+    const notOurs = path.join(directory, `.comments.json.${process.pid}.${'a'.repeat(36)}.tmp`);
+    fs.writeFileSync(leftover, 'comment text');
+    fs.writeFileSync(notOurs, 'unrelated');
     assert.equal(storage.deleteCommentsForReview(review.id), true);
-    assert.equal(fs.existsSync(abandoned), false, 'an old temporary is removed');
-    assert.equal(fs.existsSync(live), true, 'a fresh temporary of another process is kept');
+    assert.equal(fs.existsSync(leftover), false, 'leftover comment text is removed');
     assert.equal(fs.existsSync(notOurs), true, 'a name no writer generates is kept');
 });
 

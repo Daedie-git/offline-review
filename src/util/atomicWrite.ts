@@ -3,12 +3,6 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { isMissing, isUuid } from './guards';
 
-/**
- * A writer holds its temporary for milliseconds. One this old was left by a
- * killed writer, whatever host or PID namespace it ran in.
- */
-const ABANDONED_TEMPORARY_AGE_MS = 10 * 60 * 1000;
-
 export interface AtomicWriteOptions {
     /**
      * Permission bits for the file. Without it, an existing file keeps its
@@ -65,12 +59,11 @@ export function writeFileAtomic(
 }
 
 /**
- * Remove temporaries that a killed writer left beside `filePath`. This
- * process's own are never live (its writes are synchronous). Another
- * process's count as abandoned only by age: its process ID may belong to a
- * different host or PID namespace, so it cannot be checked for liveness.
+ * Remove every temporary writeFileAtomic may have left beside `filePath`
+ * (a killed writer's). Only call this while holding a lock that every writer
+ * of `filePath` also holds, so none of them can be live.
  */
-export function removeAbandonedTemporaries(filePath: string): void {
+export function removeTemporaries(filePath: string): void {
     const directory = path.dirname(filePath);
     const prefix = temporaryPrefix(filePath);
     let names: string[];
@@ -84,17 +77,13 @@ export function removeAbandonedTemporaries(filePath: string): void {
     }
     for (const name of names) {
         const match = name.startsWith(prefix)
-            ? /^(\d+)\.([^.]+)\.tmp$/.exec(name.slice(prefix.length))
+            ? /^\d+\.([^.]+)\.tmp$/.exec(name.slice(prefix.length))
             : null;
-        if (!match || !isUuid(match[2])) {
+        if (!match || !isUuid(match[1])) {
             continue;
         }
-        const entryPath = path.join(directory, name);
         try {
-            if (Number(match[1]) === process.pid
-                || Date.now() - fs.lstatSync(entryPath).mtimeMs >= ABANDONED_TEMPORARY_AGE_MS) {
-                fs.unlinkSync(entryPath);
-            }
+            fs.unlinkSync(path.join(directory, name));
         } catch (error: unknown) {
             if (!isMissing(error)) {
                 throw error;

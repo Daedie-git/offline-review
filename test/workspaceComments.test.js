@@ -376,7 +376,7 @@ test('old malformed locks are quarantined and recovered', () => {
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(lockPath, old, old);
 
-    const { withFileLock } = built('workspaceComments/fileLock');
+    const { withFileLock } = built('util/fileLock');
     let ran = false;
     withFileLock(lockPath, () => {
         ran = true;
@@ -390,7 +390,7 @@ test('recent malformed locks remain busy', () => {
     const lockPath = path.join(directory, '.workspace-comments.lock');
     fs.writeFileSync(lockPath, 'not json\n', { mode: 0o600 });
 
-    const { withFileLock } = built('workspaceComments/fileLock');
+    const { withFileLock } = built('util/fileLock');
     assert.throws(() => withFileLock(lockPath, () => {}), /busy in another process/);
     assert.equal(fs.readFileSync(lockPath, 'utf8'), 'not json\n');
 });
@@ -407,7 +407,7 @@ test('dead stale JSON locks are recovered', () => {
         token: '11111111-1111-4111-8111-111111111111',
     })}\n`);
 
-    const { withFileLock } = built('workspaceComments/fileLock');
+    const { withFileLock } = built('util/fileLock');
     let ran = false;
     withFileLock(lockPath, () => {
         ran = true;
@@ -424,7 +424,7 @@ test('lock release does not delete a replacement owned by another token', () => 
         createdAt: Date.now(),
         token: '22222222-2222-4222-8222-222222222222',
     };
-    const { withFileLock } = built('workspaceComments/fileLock');
+    const { withFileLock } = built('util/fileLock');
 
     withFileLock(lockPath, () => {
         fs.unlinkSync(lockPath);
@@ -1498,4 +1498,47 @@ test('recovery restores a backup even when the hard-link probe could not create 
     } finally {
         fs.openSync = originalOpen;
     }
+});
+
+test('a recovery link refused for one file does not disable hard links for later saves', () => {
+    const { workspace, resolver, storage } = fixture();
+    write(workspace, 'src/owner.ts', 'owner\n');
+    const thread = storage.addThread('src/owner.ts', 0, 0, 'owner', 'original', 'tester');
+    const { WorkspaceCommentStorage } = built('workspaceComments/storage');
+    const originalLink = fs.linkSync;
+    const canonical = name => path.basename(String(name)) === path.basename(storage.filePath);
+    fs.linkSync = (existingPath, newPath) => {
+        if (canonical(newPath)) {
+            const error = new Error('simulated crash at publication');
+            error.code = 'EIO';
+            throw error;
+        }
+        return originalLink(existingPath, newPath);
+    };
+    try {
+        assert.throws(() => storage.addReply(thread.id, 'interrupted', 'tester'), /simulated crash/);
+    } finally {
+        fs.linkSync = originalLink;
+    }
+    let publicationLinks = 0;
+    fs.linkSync = (existingPath, newPath) => {
+        if (String(existingPath).endsWith('.backup')) {
+            // e.g. Linux protected hard links on another user's backup
+            const error = new Error('operation not permitted');
+            error.code = 'EPERM';
+            throw error;
+        }
+        if (canonical(newPath)) {
+            publicationLinks++;
+        }
+        return originalLink(existingPath, newPath);
+    };
+    try {
+        const cold = new WorkspaceCommentStorage(workspace, resolver);
+        assert.deepEqual(cold.load().threads[0].comments.map(comment => comment.body), ['original']);
+        cold.addReply(thread.id, 'after recovery', 'tester');
+    } finally {
+        fs.linkSync = originalLink;
+    }
+    assert.equal(publicationLinks, 1, 'the next save still publishes with a hard link');
 });

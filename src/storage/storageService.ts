@@ -14,7 +14,8 @@ import {
 import { LocalPrManager } from '../services/localPrManager';
 import { isFullObjectId, isMissing, isRecord, isUuid } from '../util/guards';
 import { OwnWriteTracker } from '../util/ownWrites';
-import { removeAbandonedTemporaries, writeFileAtomic } from '../util/atomicWrite';
+import { removeTemporaries, writeFileAtomic } from '../util/atomicWrite';
+import { withFileLock } from '../util/fileLock';
 
 export class StorageService {
     private readonly ownWrites = new OwnWriteTracker();
@@ -115,6 +116,11 @@ export class StorageService {
 
     /** Write one explicit UUID-owned bucket without consulting active review state. */
     saveCommentsForReview(reviewId: string, comments: CommentsFile): void {
+        this.withReviewLock(reviewId, () => this.writeComments(reviewId, comments));
+    }
+
+    /** Callers hold the review lock. */
+    private writeComments(reviewId: string, comments: CommentsFile): void {
         const review = this.localPrManager.getReviewById(reviewId);
         if (!review) {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
@@ -134,6 +140,8 @@ export class StorageService {
         const serialized = JSON.stringify(comments, null, 2);
         writeFileAtomic(filePath, serialized);
         this.ownWrites.recordWrite(filePath, serialized);
+        // A killed writer's leftover would otherwise linger beside the file.
+        removeTemporaries(filePath);
         this.markReviewChanged(reviewId);
     }
 
@@ -147,11 +155,15 @@ export class StorageService {
         if (fs.existsSync(filePath)) {
             return;
         }
-
-        fs.mkdirSync(path.dirname(filePath), { recursive: true });
-        const serialized = JSON.stringify(this.createCommentsShell(review), null, 2);
-        writeFileAtomic(filePath, serialized);
-        this.ownWrites.recordWrite(filePath, serialized);
+        this.withReviewLock(reviewId, () => {
+            if (fs.existsSync(filePath)) {
+                return;
+            }
+            fs.mkdirSync(path.dirname(filePath), { recursive: true });
+            const serialized = JSON.stringify(this.createCommentsShell(review), null, 2);
+            writeFileAtomic(filePath, serialized);
+            this.ownWrites.recordWrite(filePath, serialized);
+        });
     }
 
     deleteCommentsForReview(reviewId: string): boolean {
@@ -159,7 +171,8 @@ export class StorageService {
         if (!review) {
             return false;
         }
-        if (!this.removeCommentsFile(this.localPrManager.getCommentsFilePath(review))) {
+        const filePath = this.localPrManager.getCommentsFilePath(review);
+        if (!this.withReviewLock(reviewId, () => this.removeCommentsFile(filePath))) {
             return false;
         }
         this.markReviewChanged(reviewId);
@@ -167,12 +180,28 @@ export class StorageService {
     }
 
     /**
+     * Serialize this review's read-modify-write cycles and deletions across
+     * processes. The lock lives beside, not inside, the review directory, so
+     * deleting the directory cannot remove a held lock.
+     */
+    private withReviewLock<T>(reviewId: string, action: () => T): T {
+        const review = this.localPrManager.getReviewById(reviewId);
+        if (!review) {
+            throw new Error(`Offline Review ${reviewId} no longer exists`);
+        }
+        const reviewsDir = path.dirname(path.dirname(this.localPrManager.getCommentsFilePath(review)));
+        fs.mkdirSync(reviewsDir, { recursive: true });
+        return withFileLock(path.join(reviewsDir, `.${review.id.toLowerCase()}.lock`), action);
+    }
+
+    /**
      * Delete a review's comments file, any temporaries a killed writer left
      * (they hold comment text too), and the then-empty review directory.
+     * Callers hold the review lock, so no writer's temporary is live.
      * Returns whether a comments file existed.
      */
     private removeCommentsFile(filePath: string): boolean {
-        removeAbandonedTemporaries(filePath);
+        removeTemporaries(filePath);
         const existed = fs.existsSync(filePath);
         if (existed) {
             fs.unlinkSync(filePath);
@@ -212,27 +241,29 @@ export class StorageService {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
         }
         validateThreadTarget(review, target, filePath);
-        const comments = this.loadCommentsForMutation(reviewId);
+        return this.withReviewLock(reviewId, () => {
+            const comments = this.loadCommentsForMutation(reviewId);
 
-        const thread: ReviewThread = {
-            id: crypto.randomUUID(),
-            filePath,
-            startLine,
-            endLine,
-            state: 'unresolved',
-            comments: [{
+            const thread: ReviewThread = {
                 id: crypto.randomUUID(),
-                body,
-                author,
-                timestamp: new Date().toISOString(),
-            }],
-            ...(sourceAnchor === undefined ? {} : { sourceAnchor }),
-            target,
-        };
+                filePath,
+                startLine,
+                endLine,
+                state: 'unresolved',
+                comments: [{
+                    id: crypto.randomUUID(),
+                    body,
+                    author,
+                    timestamp: new Date().toISOString(),
+                }],
+                ...(sourceAnchor === undefined ? {} : { sourceAnchor }),
+                target,
+            };
 
-        comments.threads.push(thread);
-        this.saveCommentsForReview(reviewId, comments);
-        return thread;
+            comments.threads.push(thread);
+            this.writeComments(reviewId, comments);
+            return thread;
+        });
     }
 
     addReplyToThread(
@@ -244,23 +275,25 @@ export class StorageService {
         if (!this.localPrManager.getReviewById(reviewId)) {
             return undefined;
         }
-        const comments = this.loadCommentsForMutation(reviewId);
+        return this.withReviewLock(reviewId, () => {
+            const comments = this.loadCommentsForMutation(reviewId);
 
-        const thread = comments.threads.find(candidate => candidate.id === threadId);
-        if (!thread) {
-            return undefined;
-        }
+            const thread = comments.threads.find(candidate => candidate.id === threadId);
+            if (!thread) {
+                return undefined;
+            }
 
-        const comment: ReviewComment = {
-            id: crypto.randomUUID(),
-            body,
-            author,
-            timestamp: new Date().toISOString(),
-        };
+            const comment: ReviewComment = {
+                id: crypto.randomUUID(),
+                body,
+                author,
+                timestamp: new Date().toISOString(),
+            };
 
-        thread.comments.push(comment);
-        this.saveCommentsForReview(reviewId, comments);
-        return comment;
+            thread.comments.push(comment);
+            this.writeComments(reviewId, comments);
+            return comment;
+        });
     }
 
     resolveThread(reviewId: string, threadId: string): boolean {
@@ -279,51 +312,57 @@ export class StorageService {
         if (!this.localPrManager.getReviewById(reviewId)) {
             return false;
         }
-        const comments = this.loadCommentsForMutation(reviewId);
+        return this.withReviewLock(reviewId, () => {
+            const comments = this.loadCommentsForMutation(reviewId);
 
-        const thread = comments.threads.find(candidate => candidate.id === threadId);
-        if (!thread) {
-            return false;
-        }
-        thread.state = state;
-        this.saveCommentsForReview(reviewId, comments);
-        return true;
+            const thread = comments.threads.find(candidate => candidate.id === threadId);
+            if (!thread) {
+                return false;
+            }
+            thread.state = state;
+            this.writeComments(reviewId, comments);
+            return true;
+        });
     }
 
     deleteComment(reviewId: string, threadId: string, commentId: string): boolean {
-        const comments = this.loadCommentsForMutation(reviewId);
-        if (!comments || !this.localPrManager.getReviewById(reviewId)) {
-            return false;
-        }
+        return this.withReviewLock(reviewId, () => {
+            const comments = this.loadCommentsForMutation(reviewId);
+            if (!comments || !this.localPrManager.getReviewById(reviewId)) {
+                return false;
+            }
 
-        const thread = comments.threads.find(candidate => candidate.id === threadId);
-        if (!thread || !thread.comments.some(comment => comment.id === commentId)) {
-            return false;
-        }
+            const thread = comments.threads.find(candidate => candidate.id === threadId);
+            if (!thread || !thread.comments.some(comment => comment.id === commentId)) {
+                return false;
+            }
 
-        thread.comments = thread.comments.filter(comment => comment.id !== commentId);
-        if (thread.comments.length === 0) {
-            comments.threads = comments.threads.filter(candidate => candidate.id !== threadId);
-        }
-        this.saveCommentsForReview(reviewId, comments);
-        return true;
+            thread.comments = thread.comments.filter(comment => comment.id !== commentId);
+            if (thread.comments.length === 0) {
+                comments.threads = comments.threads.filter(candidate => candidate.id !== threadId);
+            }
+            this.writeComments(reviewId, comments);
+            return true;
+        });
     }
 
     editComment(reviewId: string, threadId: string, commentId: string, newBody: string): boolean {
-        const comments = this.loadCommentsForMutation(reviewId);
-        if (!comments || !this.localPrManager.getReviewById(reviewId)) {
-            return false;
-        }
+        return this.withReviewLock(reviewId, () => {
+            const comments = this.loadCommentsForMutation(reviewId);
+            if (!comments || !this.localPrManager.getReviewById(reviewId)) {
+                return false;
+            }
 
-        const thread = comments.threads.find(candidate => candidate.id === threadId);
-        const comment = thread?.comments.find(candidate => candidate.id === commentId);
-        if (!comment) {
-            return false;
-        }
-        comment.body = newBody;
-        comment.timestamp = new Date().toISOString();
-        this.saveCommentsForReview(reviewId, comments);
-        return true;
+            const thread = comments.threads.find(candidate => candidate.id === threadId);
+            const comment = thread?.comments.find(candidate => candidate.id === commentId);
+            if (!comment) {
+                return false;
+            }
+            comment.body = newBody;
+            comment.timestamp = new Date().toISOString();
+            this.writeComments(reviewId, comments);
+            return true;
+        });
     }
 
     getAllCommentFiles(): CommentFileDiscovery[] {
