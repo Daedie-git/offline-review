@@ -1463,14 +1463,30 @@ test('clearing the review UI forgets a pointer whose review no longer resolves',
     const { workspace, manager, review } = await reviewFixture('branch');
     const registryPath = path.join(workspace, '.vscode/offline-reviews/registry.json');
     const saved = fs.readFileSync(registryPath, 'utf8');
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    const session = new ReviewSession({
+        gitService: { getCurrentBranch: async () => 'other' },
+        reviewRegistry: manager,
+        storageService: {},
+        transitionCoordinator: new ReviewTransitionCoordinator({ getReviewRevision: () => 0 }),
+        reviewAnchorResolver: { clear() {} },
+        changedFilesProvider: { clear() {}, clearReviewProgress() {} },
+        commentController: { setReviewableFiles() {}, loadAllThreads() {} },
+        branchSelectorProvider: { setReviewState() {} },
+        reviewsProvider: { refresh() {} },
+        reviewCommentsProvider: { refresh() {} },
+        fileDecorationProvider: { refresh() {} },
+        gitFileContentProvider: {},
+    });
     fs.unlinkSync(registryPath);
     manager.reloadFromDisk(); // the registry is gone: the review does not resolve
-    assert.equal(manager.getActiveReview(), undefined);
-    manager.deactivateLocally();
+    await session.clearReviewUi();
     fs.writeFileSync(registryPath, saved);
     manager.reloadFromDisk(); // it comes back
     assert.equal(manager.getActiveReview(), undefined, 'the old pointer is not revived');
     assert.ok(manager.getReviewById(review.id));
+    session.dispose();
 });
 
 test('the same changed files in another order, with distinct Unicode spellings, count as unchanged', async () => {

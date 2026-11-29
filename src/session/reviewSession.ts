@@ -1133,6 +1133,9 @@ export class ReviewSession implements vscode.Disposable {
                 if (!await this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit)) {
                     return false;
                 }
+                if (this.disposed) {
+                    return true; // start no new scan after teardown
+                }
                 const prepared = this.changedFilesProvider.getPreparedState();
                 return prepared?.plan === plan
                     && await this.worktreeComparisonUnchanged(active, plan, prepared.files, {

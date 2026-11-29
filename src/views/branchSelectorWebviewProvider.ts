@@ -60,7 +60,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             }
             switch (message.type) {
                 case 'requestState':
-                    await this.pushFullState();
+                    // Best-effort, like refresh(): Git may be unavailable.
+                    await this.pushFullState().catch(() => this.updateWebview());
                     break;
                 case 'selectWorktree':
                     if (typeof message.root === 'string' && message.root) {
