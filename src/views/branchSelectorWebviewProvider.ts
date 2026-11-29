@@ -93,10 +93,14 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     await vscode.commands.executeCommand('localPrReview.reviewActiveBranch');
                     break;
                 case 'refreshBranches':
-                    await this.postBranches().catch(error => this.reportRefreshFailure('branches', error));
+                    await this.postBranches().catch(error => {
+                        if (this.view === webviewView) this.reportRefreshFailure('branches', error);
+                    });
                     break;
                 case 'refreshWorktrees':
-                    await this.postWorktrees().catch(error => this.reportRefreshFailure('worktrees', error));
+                    await this.postWorktrees().catch(error => {
+                        if (this.view === webviewView) this.reportRefreshFailure('worktrees', error);
+                    });
                     break;
             }
         });

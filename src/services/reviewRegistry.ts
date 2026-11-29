@@ -384,17 +384,20 @@ export class ReviewRegistry {
         });
     }
 
-    setActiveReview(id: string): boolean {
+    /** Select locally; a background follow may only replace its own persisted selection. */
+    setActiveReview(id: string, replacePersistedId?: string): boolean {
         return this.mutateRegistry(() => {
             const review = this.getReviewById(id);
             if (!review) {
                 return false;
             }
-            this.registry.activeReviewId = review.id;
             this.activeReviewId = review.id;
-            this.registry.activeMode = review.mode;
-            if (review.mode === 'branch') {
-                this.registry.preferredBaseBranch = review.baseBranch;
+            if (replacePersistedId === undefined || this.registry.activeReviewId === replacePersistedId) {
+                this.registry.activeReviewId = review.id;
+                this.registry.activeMode = review.mode;
+                if (review.mode === 'branch') {
+                    this.registry.preferredBaseBranch = review.baseBranch;
+                }
             }
             return true;
         });

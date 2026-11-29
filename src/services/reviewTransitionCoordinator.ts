@@ -3,6 +3,7 @@ import { StorageService } from '../storage/storageService';
 export interface ReviewInputSnapshot {
     readonly reviewId: string;
     readonly commentsRevision: number;
+    readonly gitRevision: number;
     readonly worktreeRoot?: string;
     readonly worktreeRevision?: number;
 }
@@ -30,8 +31,13 @@ interface StablePreparationOptions<T> {
  */
 export class ReviewTransitionCoordinator {
     private readonly worktreeRevisions = new Map<string, number>();
+    private gitRevision = 0;
 
     constructor(private readonly storageService: StorageService) {}
+
+    markGitChanged(): void {
+        this.gitRevision++;
+    }
 
     markWorktreeChanged(worktreeRoot: string): void {
         this.worktreeRevisions.set(
@@ -44,6 +50,7 @@ export class ReviewTransitionCoordinator {
         return {
             reviewId,
             commentsRevision: this.storageService.getReviewRevision(reviewId),
+            gitRevision: this.gitRevision,
             worktreeRoot,
             worktreeRevision: worktreeRoot === undefined
                 ? undefined
@@ -54,6 +61,7 @@ export class ReviewTransitionCoordinator {
     inputsAreCurrent(snapshot: ReviewInputSnapshot): boolean {
         return snapshot.commentsRevision
                 === this.storageService.getReviewRevision(snapshot.reviewId)
+            && snapshot.gitRevision === this.gitRevision
             && (snapshot.worktreeRoot === undefined
                 || snapshot.worktreeRevision
                     === (this.worktreeRevisions.get(snapshot.worktreeRoot) ?? 0));

@@ -35,6 +35,7 @@ interface Refresh<T> {
     readonly task: RefreshTask<T>;
     readonly intent?: T;
     readonly complete: (result: RefreshResult) => void;
+    readonly serialize: boolean;
     timer?: ReturnType<typeof setTimeout>;
     ready: boolean;
     woken?: boolean;
@@ -46,6 +47,7 @@ export class RequestScheduler<T> {
     private active?: Ownership<T>;
     private running?: { readonly work: Ownership<T>; readonly refresh: Refresh<T> };
     private readonly queued = new Map<string, Refresh<T>>();
+    private readonly physicalReads = new Set<string>();
     private revision = 0;
     private closed = false;
 
@@ -66,13 +68,8 @@ export class RequestScheduler<T> {
         this.requests.abort();
         this.requests = new AbortController();
         this.active?.revoke();
-        this.preemptRefresh(!this.running || this.running.refresh.key !== replaces);
-        if (replaces !== undefined) {
-            const replaced = this.queued.get(replaces);
-            clearTimeout(replaced?.timer);
-            replaced?.complete('superseded');
-            this.queued.delete(replaces);
-        }
+        if (replaces !== undefined) this.discard(replaces);
+        this.preemptRefresh();
         const work = new Ownership(intent);
         this.active = work;
         return this.untilRevoked(work.signal, () => task(work)).catch(() => 'failed' as const).finally(() => {
@@ -99,30 +96,38 @@ export class RequestScheduler<T> {
     enqueue(
         key: string,
         task: RefreshTask<T>,
-        { delay = 0, intent, replacementDelay = delay }: { delay?: number; intent?: T; replacementDelay?: number } = {}
+        { delay = 0, intent, serialize = false }: { delay?: number; intent?: T; serialize?: boolean } = {}
     ): Promise<RefreshResult> {
         if (this.closed) return Promise.resolve('superseded');
         const previous = this.queued.get(key);
         const running = this.running?.refresh.key === key ? this.running : undefined;
-        const wait = running || previous?.timer ? replacementDelay : delay;
         clearTimeout(previous?.timer);
         previous?.complete('superseded');
         if (running) this.preemptRefresh(false);
         let complete!: Refresh<T>['complete'];
         const result = new Promise<RefreshResult>(resolve => { complete = resolve; });
         const refresh: Refresh<T> = {
-            key, revision: ++this.revision, task, intent, complete, ready: !wait,
+            key, revision: ++this.revision, task, intent, complete, serialize, ready: !delay,
         };
         this.queued.set(key, refresh);
-        if (wait) {
+        if (delay) {
             refresh.timer = setTimeout(() => {
                 refresh.timer = undefined;
                 refresh.ready = true;
                 this.drain();
-            }, wait);
+            }, delay);
         }
         this.drain();
         return result;
+    }
+
+    /** Drop an older refresh whose purpose has been replaced. */
+    discard(key: string): void {
+        const queued = this.queued.get(key);
+        clearTimeout(queued?.timer);
+        queued?.complete('superseded');
+        this.queued.delete(key);
+        if (this.running?.refresh.key === key) this.preemptRefresh(false);
     }
 
     revokeRequest(): void {
@@ -157,6 +162,7 @@ export class RequestScheduler<T> {
             refresh.complete('superseded');
         }
         this.queued.clear();
+        this.physicalReads.clear();
     }
 
     private preemptRefresh(requeue = true): void {
@@ -170,13 +176,24 @@ export class RequestScheduler<T> {
 
     private drain(): void {
         if (this.closed || this.active || this.running) return;
-        const refresh = [...this.queued.values()].find(candidate => candidate.ready);
+        const refresh = [...this.queued.values()].find(candidate => candidate.ready && !this.physicalReads.has(candidate.key));
         if (!refresh) return;
         this.queued.delete(refresh.key);
         refresh.woken = false;
         const work = new Ownership(refresh.intent, refresh.revision);
         this.running = { work, refresh };
-        void this.untilRevoked(work.signal, () => refresh.task(work)).then(result => {
+        void this.untilRevoked(work.signal, async () => {
+            if (!refresh.serialize) return refresh.task(work);
+            // Revocation releases the scheduler, but the physical read can
+            // still be in flight. A newer notice waits without blocking other keys.
+            this.physicalReads.add(refresh.key);
+            try {
+                return await refresh.task(work);
+            } finally {
+                this.physicalReads.delete(refresh.key);
+                this.drain();
+            }
+        }).then(result => {
             refresh.complete(result);
             if (this.running?.work !== work) return;
             this.running = undefined;

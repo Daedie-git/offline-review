@@ -2460,9 +2460,11 @@ test('first-use ownership passes along successive checkouts', async () => {
     const restoring = session.restore();
     await new Promise(resolve => setImmediate(resolve));
     session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' }); // reopen for B
+    await new Promise(resolve => setImmediate(resolve));
     pending[0]('superseded'); // A's open ends; it must not revoke B's ownership
     await restoring;
     session.handleCheckoutChanged({ previousBranch: 'b', branch: 'c' }); // B still preparing
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(calls.filter(call => Array.isArray(call) && call[0] === 'branch').length, 3);
     pending[1]('superseded');
     pending[2]('applied');
