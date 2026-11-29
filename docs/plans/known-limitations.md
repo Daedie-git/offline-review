@@ -1,6 +1,6 @@
 # Plan: fix the known limitations
 
-Status: approved by the user; revised after plan review (rev 4). Steps 0-2 done. In progress
+Status: approved by the user; revised after plan review (rev 5). Steps 0-3 done. In progress
 on branch `limitations`.
 
 The limitations listed after the quality cleanup share four root causes. The
@@ -173,13 +173,26 @@ computed from.
    its projection. On a mismatch it is re-projected from those same bytes,
    which records their hash. Open files use editor text and document
    version, with no hash. Unannotated files are not read.
-3. A failed read keeps that file's previous projection and hash and is
-   retried on the next check. Decisions are per file, never aggregated.
+3. A failed read marks that file's placement unavailable to consumers
+   (controller, badges, LM tool); the last hash is kept only as a cache
+   for recovery, and a per-file retry stays pending independently of the
+   comment revision. Decisions are per file, never aggregated.
 4. Results apply by thread id under the existing revision guard; a file's
    projection list is never replaced wholesale, so threads added while a
    check ran are kept.
 5. Open diffs of the current plan still get a content-provider change on
    HEAD reconciliation, so unannotated open tabs show current bytes.
+6. Disk reads are ordered per exact plan and document URI on every path
+   (close, HEAD/refs check, comment reload): only the newest read for a
+   URI may publish, in either completion order, and a reopen in between
+   wins.
+7. Membership and bodies always come from the latest comment snapshot.
+   The single read is compared with each thread's own projection hash;
+   it supplies only placement and hash, applied to a still-present thread
+   whose authored anchor is unchanged.
+8. Cost bound: the anchor scan reads each closed annotated file once per
+   check (however many threads) and never reads closed unannotated files.
+   HEAD reconciliation's refresh of open diffs is separate.
 
 ## Step 5 — honest selector during Git outages
 
