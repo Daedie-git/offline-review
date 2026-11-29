@@ -236,6 +236,7 @@ export class WorkspaceCommentStorage {
 
     private loadSnapshot(lockHeld: boolean, heldDirectory?: StorageDirectory): LoadedSnapshot {
         if (!heldDirectory && this.hasSafelyAbsentStorageDirectory()) {
+            this.ownWrites.observe(this.filePath, undefined);
             return {
                 comments: { version: 1, threads: [] },
                 fingerprint: ABSENT_FINGERPRINT,

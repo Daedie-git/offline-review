@@ -68,6 +68,7 @@ export class StorageService {
         } catch {
             // An unreadable file presents an empty in-memory shell and remains
             // untouched until the user explicitly writes to this review.
+            this.ownWrites.observeUnreadable(filePath);
         }
 
         return this.createCommentsShell(review);

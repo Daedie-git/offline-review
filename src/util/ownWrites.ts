@@ -16,6 +16,8 @@ const ABSENT = 'absent';
  */
 export class OwnWriteTracker {
     private readonly expected = new Map<string, string>();
+    /** Paths where a read saw someone else's bytes since the last watcher check. */
+    private readonly foreignSeen = new Set<string>();
 
     recordWrite(fsPath: string, contents: string | Buffer): void {
         this.expected.set(fsPath, hash(contents));
@@ -27,20 +29,29 @@ export class OwnWriteTracker {
 
     /**
      * Note bytes this process just read (`undefined` for absence). If they are
-     * not what it last wrote, someone else changed the path, and the record is
-     * forgotten: a later revert to the old bytes must count as external, even
-     * when its watcher events arrive only after that revert.
+     * not what it last wrote, someone else changed the path: the record is
+     * forgotten, and the next watcher check reports external even if this
+     * process writes again first. So a later revert to the old bytes, or a
+     * local mutation that merged the foreign bytes, still triggers a reload.
      */
     observe(fsPath: string, contents: Buffer | undefined): void {
         const expected = this.expected.get(fsPath);
         if (expected !== undefined
             && expected !== (contents === undefined ? ABSENT : hash(contents))) {
-            this.expected.delete(fsPath);
+            this.markForeign(fsPath);
         }
+    }
+
+    /** A read failed, so whatever is on disk cannot be vouched for. */
+    observeUnreadable(fsPath: string): void {
+        this.markForeign(fsPath);
     }
 
     /** True while `fsPath` is exactly as this process last left it. */
     isOwnWrite(fsPath: string): boolean {
+        if (this.foreignSeen.delete(fsPath)) {
+            return false;
+        }
         const expected = this.expected.get(fsPath);
         if (expected === undefined) {
             return false;
@@ -50,6 +61,11 @@ export class OwnWriteTracker {
         }
         this.expected.delete(fsPath);
         return false;
+    }
+
+    private markForeign(fsPath: string): void {
+        this.expected.delete(fsPath);
+        this.foreignSeen.add(fsPath);
     }
 }
 

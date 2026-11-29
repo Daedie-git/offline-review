@@ -312,7 +312,7 @@ test('production transition coordinator retries source and watcher dirtiness and
     const { ReviewCommentsWatcherCoordinator } = built(
         'services/reviewCommentsWatcherCoordinator'
     );
-    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => {}, 10);
+    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => {}, { debounceMs: 10 });
     await watcherReady;
     const revisionBeforeOwnEvent = storage.getReviewRevision(review.id);
     assert.equal(storage.isOwnWrite(commentsPath), true);
@@ -388,7 +388,7 @@ test('review watcher recognises own hash and absence, forgetting them after exte
     );
     const debounceMs = 2;
     const settle = () => new Promise(resolve => setTimeout(resolve, debounceMs + 8));
-    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => refreshes++, debounceMs);
+    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => refreshes++, { debounceMs });
 
     const revisionAfterInternalA = storage.getReviewRevision(review.id);
     assert.equal(storage.isOwnWrite(commentsPath), true);
@@ -978,7 +978,7 @@ test('a read that sees external bytes forgets the own-write record before an A/B
     // ...then the external writer restores A, and only now are events delivered.
     fs.writeFileSync(commentsPath, bytesA);
     const { ReviewCommentsWatcherCoordinator } = built('services/reviewCommentsWatcherCoordinator');
-    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => {}, 2);
+    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => {}, { debounceMs: 2 });
     const revision = storage.getReviewRevision(review.id);
     watcher.notify(review.id, commentsPath);
     watcher.dispose();
@@ -1044,4 +1044,57 @@ test('deleting review comments also removes temporaries a killed writer left', a
     assert.equal(storage.deleteCommentsForReview(review.id), true);
     assert.equal(fs.existsSync(orphan), false);
     assert.equal(fs.existsSync(path.dirname(commentsPath)), false, 'the empty review directory is removed');
+});
+
+test('a debounced review reload yields to a transition that began after the event', async () => {
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'A', 'tester', 'line');
+    const commentsPath = path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    );
+    const { ReviewCommentsWatcherCoordinator } = built('services/reviewCommentsWatcherCoordinator');
+    let generation = 0;
+    const refreshed = [];
+    const watcher = new ReviewCommentsWatcherCoordinator(storage, id => refreshed.push(id), {
+        debounceMs: 2,
+        currentGeneration: () => generation,
+    });
+    const settle = () => new Promise(resolve => setTimeout(resolve, 12));
+
+    fs.writeFileSync(commentsPath, '{"external": 1}');
+    watcher.notify(review.id, commentsPath);
+    generation++; // e.g. the user switches to another review while the timer runs
+    await settle();
+    assert.deepEqual(refreshed, [], 'the newer transition is not superseded');
+
+    fs.writeFileSync(commentsPath, '{"external": 2}');
+    watcher.notify(review.id, commentsPath);
+    await settle();
+    assert.deepEqual(refreshed, [review.id], 'without a newer transition the reload runs');
+    watcher.dispose();
+});
+
+test('an unreadable review comments read gives up ownership of the file', async () => {
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'A', 'tester', 'line');
+    const commentsPath = path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    );
+    const originalRead = fs.readFileSync;
+    fs.readFileSync = (file, ...rest) => {
+        if (file === commentsPath) {
+            const error = new Error('permission denied');
+            error.code = 'EACCES';
+            throw error;
+        }
+        return originalRead(file, ...rest);
+    };
+    try {
+        assert.deepEqual(storage.loadCommentsForReview(review.id).threads, [], 'an empty shell is shown');
+    } finally {
+        fs.readFileSync = originalRead;
+    }
+    assert.equal(storage.isOwnWrite(commentsPath), false, 'the next event reloads the readable file');
 });

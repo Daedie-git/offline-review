@@ -737,7 +737,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     };
     const commentsWatcherCoordinator = new ReviewCommentsWatcherCoordinator(
         storageService,
-        reloadCommentsFromDisk
+        reloadCommentsFromDisk,
+        { currentGeneration: () => transitionCoordinator.currentGeneration }
     );
     const onCommentsFileChanged = (uri: vscode.Uri): void => {
         commentsWatcherCoordinator.notify(

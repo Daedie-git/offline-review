@@ -1434,3 +1434,32 @@ test('a transient hard-link probe error fails the write without disabling link p
     }
     assert.equal(publishLinks, 1, 'the retried probe succeeded and publication used a hard link');
 });
+
+test('a local workspace mutation that merged another window\'s change still reloads on the event', async () => {
+    const { workspace, resolver, storage } = fixture();
+    write(workspace, 'src/merge.ts', 'merge\n');
+    const thread = storage.addThread('src/merge.ts', 0, 0, 'merge', 'original', 'tester');
+    const { WorkspaceCommentStorage } = built('workspaceComments/storage');
+    const { WorkspaceCommentsWatcherCoordinator } = built('workspaceComments/wiring');
+    new WorkspaceCommentStorage(workspace, resolver).addReply(thread.id, 'from another window', 'other');
+    // This window resolves the thread before its watcher callback runs.
+    storage.resolveThread(thread.id);
+    let refreshes = 0;
+    const watcher = new WorkspaceCommentsWatcherCoordinator(storage, () => refreshes++, 2);
+    watcher.notify(storage.filePath);
+    await new Promise(resolve => setTimeout(resolve, 12));
+    watcher.dispose();
+    assert.equal(refreshes, 1);
+});
+
+test('a workspace load that finds the storage directory missing gives up ownership', () => {
+    const { workspace, storage } = fixture();
+    write(workspace, 'src/away.ts', 'away\n');
+    storage.addThread('src/away.ts', 0, 0, 'away', 'body', 'tester');
+    const directory = path.dirname(storage.filePath);
+    const aside = `${directory}.aside`;
+    fs.renameSync(directory, aside);
+    assert.deepEqual(storage.load().threads, []);
+    fs.renameSync(aside, directory);
+    assert.equal(storage.isOwnWrite(storage.filePath), false);
+});
