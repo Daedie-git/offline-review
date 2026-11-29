@@ -426,3 +426,21 @@ for (const failure of ['unreadable', 'malformed']) {
         assert.equal(fs.existsSync(registry.getCommentsFilePath(saved)), false);
     });
 }
+
+test('held locks keep no descriptors open, so Clear All scales past the fd limit', t => {
+    const { withFileLocks } = built('util/fileLock');
+    const directory = temporaryDirectory(t);
+    const paths = Array.from({ length: 300 }, (_, index) => path.join(directory, `.${String(index).padStart(3, '0')}.lock`));
+    const open = new Set();
+    const openSync = fs.openSync;
+    const closeSync = fs.closeSync;
+    t.mock.method(fs, 'openSync', (file, flags, ...rest) => {
+        const descriptor = openSync(file, flags, ...rest);
+        if (flags === 'wx') open.add(descriptor);
+        return descriptor;
+    });
+    t.mock.method(fs, 'closeSync', descriptor => { open.delete(descriptor); return closeSync(descriptor); });
+    const held = withFileLocks(paths, () => ({ entries: paths.filter(file => fs.existsSync(file)).length, descriptors: open.size }));
+    assert.deepEqual(held, { entries: 300, descriptors: 0 });
+    assert.equal(paths.some(file => fs.existsSync(file)), false, 'every lock is released by token');
+});

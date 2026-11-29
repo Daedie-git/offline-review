@@ -22,8 +22,8 @@ interface LockRecord {
     readonly pidNamespace?: string;
 }
 
+/** A held lock is identified by its token; no descriptor stays open. */
 interface AcquiredLock {
-    readonly descriptor: number;
     readonly token: string;
 }
 
@@ -104,7 +104,6 @@ function createEntry(filePath: string, verifyDirectory: () => void): AcquiredLoc
         };
         fs.writeFileSync(descriptor, `${JSON.stringify(record)}\n`, 'utf8');
         verifyDirectory();
-        return { descriptor, token };
     } catch (error: unknown) {
         try {
             // A failed or partial record write has no trustworthy token.
@@ -121,6 +120,10 @@ function createEntry(filePath: string, verifyDirectory: () => void): AcquiredLoc
         }
         throw error;
     }
+    // The record carries the token, so release no longer needs the descriptor;
+    // closing it now keeps many held locks (Clear All) within the fd limit.
+    try { fs.closeSync(descriptor); } catch { /* The record is written; ownership is by token. */ }
+    return { token };
 }
 
 function acquire(lockPath: string, verifyDirectory: () => void): AcquiredLock {
@@ -193,7 +196,6 @@ function tryReclaim(lockPath: string, marker: string, verifyDirectory: () => voi
 }
 
 function release(filePath: string, acquired: AcquiredLock): void {
-    try { fs.closeSync(acquired.descriptor); } catch { /* Already closed. */ }
     // Use a quarantine on release so a replacement is never quietly unlinked.
     try {
         if (inspectFileLock(filePath)?.record?.token !== acquired.token) return;
