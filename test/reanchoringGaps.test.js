@@ -1195,9 +1195,11 @@ test('a stale reload that races a transition retries, and drops once another rev
     await ticks();
     assert.equal(state.applied.length, 0, 'a reload that raced a transition does not publish');
 
-    // B is still preparing: retries keep A's comments current without touching B.
     await new Promise(resolve => setTimeout(resolve, 230));
-    assert.equal(state.applied.length, 1, 'the retry publishes while A is still the applied review');
+    assert.equal(state.applied.length, 0, 'while B is unsettled the reload waits, without polling');
+    session.settleTransition(transitionCoordinator.currentGeneration); // B failed; A stays applied
+    await ticks();
+    assert.equal(state.applied.length, 1, 'the deferred reload publishes once the request settles');
     assert.ok(transitionCoordinator.currentGeneration >= 1);
 
     session.markCommentsStale('review-a');
@@ -1369,5 +1371,45 @@ test('an uncommitted reload whose file list changed prepares afresh without reco
     await ticks();
     assert.deepEqual(transitions, [['review-a', false]]);
     assert.equal(state.applied.length, 0, 'the old file list is not used in place');
+    session.dispose();
+});
+
+test('an uncommitted reload whose file-list check fails still shows the comment change', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a' });
+    state.plan = {
+        kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload',
+        branch: 'feature', headCommit: 'a'.repeat(40),
+    };
+    session.changedFilesProvider.prepareRefresh = async () => { throw new Error('index.lock'); };
+    session.markCommentsStale('review-a');
+    await ticks();
+    assert.equal(state.applied.length, 1);
+    session.dispose();
+});
+
+test('a stale worktree reload that finds a newer switch completed does not reapply the old review', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
+    state.plan = {
+        kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload',
+        branch: 'feature', headCommit: 'a'.repeat(40),
+    };
+    let finishScan;
+    session.changedFilesProvider.prepareRefresh = () => new Promise(resolve => {
+        finishScan = () => resolve({ plan: state.plan, files: [{ status: 'added', filePath: 'new.txt' }] });
+    });
+    const transitions = [];
+    session.prepareAndApply = async review => { transitions.push(review.id); return true; };
+    session.markCommentsStale('review-a');
+    await ticks();
+    // The user switches to B and that switch completes while Git is scanning.
+    const generation = transitionCoordinator.beginTransition();
+    state.active = { id: 'review-b' };
+    state.plan = { kind: 'branch', reviewId: 'review-b' };
+    session.settleTransition(generation);
+    finishScan();
+    await ticks();
+    assert.deepEqual(transitions, []);
     session.dispose();
 });

@@ -97,6 +97,8 @@ export class ReviewSession implements vscode.Disposable {
     private refsCheckDeferred = false;
     /** The repository opened late while a request was unsettled. */
     private lateRestoreDeferred = false;
+    /** A stale reload found the session busy; run it when the request settles. */
+    private staleReloadDeferred = false;
     private disposed = false;
 
     constructor(dependencies: ReviewSessionDependencies) {
@@ -121,6 +123,9 @@ export class ReviewSession implements vscode.Disposable {
 
     dispose(): void {
         this.disposed = true;
+        this.staleReloadDeferred = false;
+        this.refsCheckDeferred = false;
+        this.lateRestoreDeferred = false;
         // Supersede in-flight preparations so none publishes after teardown.
         this.transitionCoordinator.beginTransition();
         this.staleReviews.clear();
@@ -204,6 +209,10 @@ export class ReviewSession implements vscode.Disposable {
                 this.lateRestoreDeferred = false;
                 void this.restoreLate();
             }
+            if (this.staleReloadDeferred) {
+                this.staleReloadDeferred = false;
+                void this.reloadStaleComments();
+            }
         }
     }
 
@@ -277,7 +286,12 @@ export class ReviewSession implements vscode.Disposable {
                 return false;
             }
             this.reviewAnchorResolver.applyPreparedState(preparedComments);
-            this.changedFilesProvider.applyPreparedState(prepared);
+            // Progress may have been checked while this was preparing; the
+            // registry holds the latest, so apply that rather than a snapshot.
+            const latestProgress = this.reviewRegistry.getReviewById(review.id)?.reviewedFiles;
+            this.changedFilesProvider.applyPreparedState(latestProgress
+                ? Object.freeze({ ...prepared, reviewedFiles: Object.freeze([...latestProgress]) })
+                : prepared);
             if (prepared.plan.kind === 'branch') {
                 this.reviewRegistry.updateBranchReviewFallbackCommits(
                     prepared.plan.reviewId,
@@ -642,10 +656,16 @@ export class ReviewSession implements vscode.Disposable {
         this.staleReloadRunning = true;
         let reloaded: boolean;
         try {
-            reloaded = plan.kind === 'worktree'
-                && !await this.worktreeComparisonUnchanged(active, plan, prepared.files)
-                ? await this.reloadChangedWorktree(active)
-                : await this.reloadCommentsInPlace(active, plan, prepared.files);
+            const generation = this.transitionCoordinator.currentGeneration;
+            if (!this.isIdle()) {
+                // Wait for the pending request instead of scanning repeatedly.
+                reloaded = false;
+            } else if (plan.kind === 'worktree'
+                && !await this.worktreeComparisonUnchanged(active, plan, prepared.files)) {
+                reloaded = await this.reloadChangedWorktree(active, plan, generation);
+            } else {
+                reloaded = await this.reloadCommentsInPlace(active, plan, prepared.files);
+            }
         } catch {
             // A failed read is not a race, and retrying it would loop. Drop
             // only what it attempted; a newer notice still reloads.
@@ -657,7 +677,11 @@ export class ReviewSession implements vscode.Disposable {
             this.staleReloadRunning = false;
         }
         if (!reloaded || this.staleReviews.has(active.id)) {
-            this.scheduleStaleReload();
+            if (this.isIdle()) {
+                this.scheduleStaleReload();
+            } else {
+                this.staleReloadDeferred = true;
+            }
         }
     }
 
@@ -671,11 +695,18 @@ export class ReviewSession implements vscode.Disposable {
         plan: WorktreeDiffPlan,
         files: PreparedDiffState['files']
     ): Promise<boolean> {
-        const fresh = await this.changedFilesProvider.prepareRefresh(active);
-        const key = (list: PreparedDiffState['files']): string => list
-            .map(file => `${file.status}:${file.oldFilePath ?? ''}:${file.filePath}`)
-            .sort()
-            .join('\n');
+        let fresh: PreparedDiffState;
+        try {
+            fresh = await this.changedFilesProvider.prepareRefresh(active);
+        } catch {
+            // The file list cannot be checked right now (say, a locked Git
+            // index); still show the comment change for the known files.
+            return true;
+        }
+        // JSON keeps paths containing separators distinct.
+        const key = (list: PreparedDiffState['files']): string => JSON.stringify(list
+            .map(file => [file.status, file.oldFilePath ?? null, file.filePath])
+            .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
         return fresh.plan.kind === 'worktree'
             && fresh.plan.worktreeRoot === plan.worktreeRoot
             && fresh.plan.branch === plan.branch
@@ -687,8 +718,17 @@ export class ReviewSession implements vscode.Disposable {
      * The comparison itself changed, so prepare it afresh, but only when no
      * request is unsettled, and without recording a selection.
      */
-    private async reloadChangedWorktree(active: Review): Promise<boolean> {
-        if (!this.isIdle()) {
+    private async reloadChangedWorktree(
+        active: Review,
+        plan: DiffPlan,
+        checkedGeneration: number
+    ): Promise<boolean> {
+        // The file-list check awaited Git: only rebuild if this review still
+        // owns the view exactly as it did when the check started.
+        if (!this.isIdle()
+            || !this.transitionCoordinator.isCurrent(checkedGeneration)
+            || this.changedFilesProvider.getDiffPlan() !== plan
+            || this.reviewRegistry.getActiveReview()?.id !== active.id) {
             return false;
         }
         const generation = this.transitionCoordinator.beginTransition();
@@ -792,6 +832,7 @@ export class ReviewSession implements vscode.Disposable {
         const shown = this.changedFilesProvider.getDiffPlan();
         if (shown?.kind === 'branch') {
             this.branchSelectorProvider.setSourceBranch(shown.baseBranch);
+            this.reviewRegistry.setPreferredBaseBranch(shown.baseBranch);
         }
         if (failure !== undefined) {
             vscode.window.showErrorMessage(
@@ -868,7 +909,8 @@ export class ReviewSession implements vscode.Disposable {
         }
         if (this.changedFilesProvider.getDiffPlan() === plan
             && (baseCommit !== plan.baseCommit || targetCommit !== plan.targetCommit)) {
-            await this.transitionToReview(active, { showError: false });
+            // Updates this window's comparison; selection stays as recorded.
+            await this.transitionToReview(active, { showError: false, persistSelection: false });
         }
     }
 

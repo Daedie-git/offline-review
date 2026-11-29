@@ -1802,6 +1802,7 @@ function bugFixSession(overrides = {}) {
         getActiveMode() { return this.mode; },
         isFirstUse() { return this.firstUse; },
         deactivateReview() { calls.push('deactivate'); this.active = undefined; },
+        setPreferredBaseBranch(branch) { calls.push(['preferredBase', branch]); },
         ...overrides.registry,
     };
     const session = new ReviewSession({
@@ -1882,7 +1883,7 @@ test('a branch review re-runs when a fetch or commit moves either compared ref',
     session.handleRepositoryStateChanged();
     session.handleRepositoryStateChanged();
     await settle();
-    assert.deepEqual(calls, [['transition', 'r', { showError: false }]]);
+    assert.deepEqual(calls, [['transition', 'r', { showError: false, persistSelection: false }]]);
     session.dispose();
 });
 
@@ -1980,7 +1981,7 @@ test('a ref check waits while a user request is unsettled, and survives a delete
     assert.deepEqual(calls, [], 'no generation is reserved over the pending request');
     session.settleTransition(coordinator.currentGeneration);
     await new Promise(resolve => setTimeout(resolve, 560));
-    assert.deepEqual(calls, [['transition', 'r', { showError: false }]],
+    assert.deepEqual(calls, [['transition', 'r', { showError: false, persistSelection: false }]],
         'the surviving endpoint is followed even though the other was deleted');
     session.dispose();
 });
@@ -2095,7 +2096,7 @@ test('a ref check deferred by a pending request runs when that request settles',
     assert.deepEqual(calls, [], 'the outdated lookup is discarded');
     session.settleTransition(generation); // ...and is cancelled
     await new Promise(resolve => setTimeout(resolve, 560));
-    assert.deepEqual(calls, [['transition', 'r', { showError: false }]], 'the notice was kept');
+    assert.deepEqual(calls, [['transition', 'r', { showError: false, persistSelection: false }]], 'the notice was kept');
     session.dispose();
 });
 
