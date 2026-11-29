@@ -198,7 +198,7 @@ test('the selector defaults to the local tracking ref without changing the appli
     ui.connectSelector(selector);
     await ui.message({ type: 'requestState' });
     assert.equal(ui.state.base, 'origin/main');
-    assert.equal(repo.registry().preferredBaseBranch, 'origin/main');
+    assert.equal(repo.registry().preferredBaseBranch, undefined);
     assert.equal(repo.registry().activeReviewId, saved.id);
 });
 

@@ -134,15 +134,18 @@ function editor(t, repo, { late = false } = {}) {
     vscode.window.visibleTextEditors = [];
     vscode.window.registerFileDecorationProvider = disposable;
     vscode.window.onDidChangeActiveTextEditor = disposable;
+    let changedFilesTree;
     vscode.window.createTreeView = (name, options) => {
-        if (name === 'localPrReview.changedFiles') {
-            provider = options.treeDataProvider;
-        }
-        return {
+        const tree = {
             dispose() {},
             onDidChangeVisibility: disposable,
             onDidChangeCheckboxState: listener => { checkbox = listener; return disposable(); },
         };
+        if (name === 'localPrReview.changedFiles') {
+            provider = options.treeDataProvider;
+            changedFilesTree = tree;
+        }
+        return tree;
     };
     vscode.window.registerWebviewViewProvider = (_, view) => { selector = view; return disposable(); };
     vscode.workspace.registerTextDocumentContentProvider = (_, value) => { content = value; return disposable(); };
@@ -174,6 +177,7 @@ function editor(t, repo, { late = false } = {}) {
     return {
         vscode, notices, connectSelector, dispose,
         get provider() { return provider; },
+        get treeMessage() { return changedFilesTree?.message; },
         get state() { return state; },
         get branches() { return branches; },
         get worktreeState() { return worktreeState; },

@@ -148,12 +148,12 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             this.mode = 'uncommitted';
             this.compareBranch = shown.branch;
         }
-        const active = this.displayedPlan ? undefined : this.reviewRegistry.getActiveReview();
-        // Use the displayed plan, not a possibly unpublished registry choice.
-        const showsDeletedBase = shown?.kind === 'branch'
-            || (active?.mode === 'branch' && active.baseBranch === this.baseBranch);
-        // Inferring a default base needs the current branch (to exclude it);
-        // without it, show the lists but infer and persist nothing.
+        const saved = shown ? undefined : this.reviewRegistry.getActiveReview();
+        if (saved) this.applyReview(saved);
+        // Keep the saved base when the comparison has not loaded yet, even
+        // when Git only has its fallback commit.
+        const showsDeletedBase = shown?.kind === 'branch' || saved?.mode === 'branch';
+        // Infer a local default only when the current branch can be excluded.
         if (!labelUnavailable
             && (!this.baseBranch || (!this.branches.includes(this.baseBranch) && !showsDeletedBase))) {
             const base = await this.defaultBase(this.branches, this.currentBranch) ?? '';
@@ -161,9 +161,6 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                 return;
             }
             this.baseBranch = base;
-            if (base) {
-                this.reviewRegistry.setPreferredBaseBranch(base);
-            }
         }
         await Promise.all([
             this.view?.webview.postMessage({ type: 'branches', branches: this.branches })

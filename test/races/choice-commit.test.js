@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { test } = require('node:test');
 const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
 
@@ -107,62 +108,169 @@ test('a delayed base retry failure never changes the shown or the shared base', 
     assert.equal(ui.state.base, 'main');
 });
 
-test('Refresh retries this window’s unpublished choice without overwriting another window', async t => {
-    const { repo, ui, registry, before, next } = await savedPair(t);
-    const provider = ui.provider;
-    const apply = provider.applyPreparedState;
+function failPublication(t, ui, matches = () => true) {
+    const apply = ui.provider.applyPreparedState;
     let fail = true;
-    t.mock.method(provider, 'applyPreparedState', function (state) {
-        if (fail && state.plan.reviewId === next.id) {
+    t.mock.method(ui.provider, 'applyPreparedState', function (state) {
+        if (fail && matches(state.plan)) {
             fail = false;
             throw new Error('display update failed');
         }
         return apply.call(this, state);
     });
+}
+
+test('a publication failure clears the plan and Refresh retries without overwriting another window', async t => {
+    const { repo, ui, registry, before, next } = await savedPair(t);
+    const { StorageService } = built('storage/storageService');
+    new StorageService(registry).addThread(before.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt', side: 'modified' },
+        'feature.txt', 0, 0, 'visible', 'Reviewer', 'feature.txt');
+    await ui.command('refreshComments');
+    const thread = ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
+    assert.ok(thread);
+    failPublication(t, ui, plan => plan.reviewId === next.id);
     assert.equal(await selectBase(t, ui, 'origin/main'), 'failed');
     assert.equal(repo.registry().activeReviewId, next.id);
     assert.equal(repo.registry().preferredBaseBranch, 'origin/main');
-    assert.equal(provider.getDiffPlan().reviewId, before.id);
-    assert.equal(ui.state.base, 'main');
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+    assert.equal(thread.disposed, true);
+    assert.match(ui.treeMessage, /Could not load .* Use Refresh to retry\./);
 
     repo.git('branch', 'foreign', 'main');
     const foreign = await registry.createBranchReview('main', 'foreign');
     assert.equal(await ui.command('refreshFiles'), 'applied');
-    assert.equal(provider.getDiffPlan().reviewId, next.id);
+    assert.equal(ui.provider.getDiffPlan().reviewId, next.id);
     assert.equal(ui.state.base, 'origin/main');
     assert.equal(repo.registry().activeReviewId, foreign.id);
     assert.equal(repo.registry().preferredBaseBranch, 'main');
 });
 
-test('a selector state request keeps a displayed deleted base during publication recovery', async t => {
-    const { repo, ui, before, next } = await savedPair(t);
-    t.mock.method(ui.provider, 'applyPreparedState', () => { throw new Error('display update failed'); });
-    assert.equal(await ui.command('activateReview', next.id), 'failed');
-    repo.git('branch', '-D', 'main');
+test('the selector infers a local base without writing to the registry', async t => {
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    seedRegistry(t, repo, { seen: true });
+    await ui.activate();
+    const disk = repo.registry();
+    assert.equal(ui.provider.getDiffPlan(), undefined);
     await ui.message({ type: 'requestState' });
-    assert.equal(ui.provider.getDiffPlan().reviewId, before.id);
-    assert.equal(ui.state.base, 'main');
-    assert.equal(repo.registry().activeReviewId, next.id);
-    assert.equal(repo.registry().preferredBaseBranch, 'origin/main');
+    assert.equal(ui.state.base, 'origin/main');
+    assert.deepEqual(repo.registry(), disk);
 });
 
-test('a committed but undisplayed review cannot receive comment mutations', async t => {
-    const { repo, ui, registry, before, next } = await savedPair(t);
-    const { StorageService } = built('storage/storageService');
-    const storage = new StorageService(registry);
-    const target = { kind: 'git', ref: repo.feature, filePath: 'feature.txt', side: 'modified' };
-    const saved = storage.addThread(next.id, target, 'feature.txt', 0, 0, 'saved', 'Reviewer', 'feature.txt');
-    t.mock.method(ui.provider, 'applyPreparedState', () => { throw new Error('display update failed'); });
-    assert.equal(await selectBase(t, ui, 'origin/main'), 'failed');
-    assert.equal(ui.provider.getDiffPlan().reviewId, before.id);
-    assert.equal(repo.registry().activeReviewId, next.id);
-    // VS Code may deliver a command for a thread object retained by an old editor.
-    const thread = { __threadData: { reviewId: next.id, threadId: saved.id }, comments: [{}] };
-    await ui.command('replyComment', { thread, text: 'not shown' });
-    const afterReply = storage.loadCommentsForReview(next.id).threads[0].comments;
-    ui.vscode.window.showWarningMessage = async () => 'Delete';
-    assert.equal(await ui.command('deleteCommentsFile', next.id), 'failed');
-    const afterDelete = storage.loadCommentsForReview(next.id).threads;
-    assert.deepEqual(afterReply.map(comment => comment.body), ['saved']);
-    assert.deepEqual(afterDelete.map(thread => thread.id), [saved.id]);
+test('the selector keeps a saved deleted base when restore has no displayed plan', async t => {
+    const repo = repository(t);
+    repo.trackMain();
+    repo.git('branch', 'obsolete', 'main');
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo, { base: 'obsolete' }).review();
+    repo.git('branch', '-D', 'obsolete');
+    t.mock.method(built('git/gitService').GitService.prototype, 'getChangedFiles', async () => {
+        throw new Error('comparison temporarily unavailable');
+    });
+    await ui.activate();
+    const disk = repo.registry();
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+    assert.equal(ui.state.base, 'obsolete');
+    assert.deepEqual(repo.registry(), disk);
+});
+
+test('Refresh follows the current checkout when the saved worktree review no longer matches', async t => {
+    const { repo, ui } = await savedPair(t);
+    failPublication(t, ui, plan => plan.kind === 'worktree');
+    assert.equal(await ui.command('reviewUncommitted'), 'failed');
+    const modeAfterFailure = ui.state.mode;
+    repo.git('switch', 'main');
+    // Do not send a checkout event: Refresh itself must recover.
+    assert.equal(await ui.command('refreshFiles'), 'applied');
+    assert.equal(ui.provider.getDiffPlan().branch, 'main');
+    assert.equal(modeAfterFailure, 'uncommitted', 'there is no old branch comparison to offer a base pick for');
+});
+
+test('Refresh returns to the empty review state if another window deleted the saved choice', async t => {
+    const { repo, ui, registry, next } = await savedPair(t);
+    failPublication(t, ui);
+    assert.equal(await ui.command('activateReview', next.id), 'failed');
+    registry.deleteReview(next.id);
+    assert.equal(await ui.command('refreshFiles'), 'failed');
+    assert.equal(await ui.command('refreshFiles'), 'failed');
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+    assert.match(ui.treeMessage, /No review is open/);
+    assert.equal(repo.registry().activeReviewId, undefined);
+    assert.ok(!repo.registry().reviews.some(review => review.id === next.id));
+});
+
+test('Refresh reads the latest fallback commit after a publication failure', async t => {
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    repo.git('branch', 'other');
+    const { registry, review } = seedRegistry(t, repo);
+    await review();
+    const next = await registry.createBranchReview('main', 'other', false);
+    await ui.activate();
+    const tip = repo.commit('new-tip.txt');
+    repo.git('branch', '-f', 'other', tip);
+    const controller = built('comments/commentController').ReviewCommentController.prototype;
+    const load = controller.loadAllThreads;
+    let fail = true;
+    t.mock.method(controller, 'loadAllThreads', function (plan, ...args) {
+        if (fail && plan?.reviewId === next.id) {
+            fail = false;
+            throw new Error('comment display failed');
+        }
+        return load.call(this, plan, ...args);
+    });
+    assert.equal(await ui.command('activateReview', next.id), 'failed');
+    assert.equal(repo.registry().reviews.find(review => review.id === next.id).targetCommit, tip);
+    repo.git('branch', '-D', 'other');
+    assert.equal(await ui.command('refreshFiles'), 'applied');
+    assert.equal(ui.provider.getDiffPlan().targetCommit, tip);
+    assert.equal(repo.registry().reviews.find(review => review.id === next.id).targetCommit, tip);
+});
+
+for (const refresh of ['refreshComments', 'refreshFiles']) {
+    test(`${refresh} does not recreate deleted comments after publication failed`, async t => {
+        const { ui, registry, before } = await savedPair(t);
+        const comments = registry.getCommentsFilePath(before);
+        assert.ok(fs.existsSync(comments));
+        failPublication(t, ui);
+        ui.vscode.window.showWarningMessage = async () => 'Delete';
+        assert.equal(await ui.command('deleteCommentsFile', before.id), 'failed');
+        assert.equal(fs.existsSync(comments), false);
+        assert.equal(await ui.command(refresh), 'applied');
+        assert.equal(fs.existsSync(comments), false);
+    });
+}
+
+for (const [command, confirmation] of [['deleteReview', 'Delete'], ['clearActiveReview', 'Clear'], ['clearAllReviews', 'Clear all']]) {
+    test(`${command} still acts on saved reviews after publication fails`, async t => {
+        const { repo, ui, next } = await savedPair(t);
+        failPublication(t, ui);
+        assert.equal(await ui.command('activateReview', next.id), 'failed');
+        ui.vscode.window.showWarningMessage = async () => confirmation;
+        assert.equal(await ui.command(command, next.id), 'applied');
+        const disk = repo.registry();
+        assert.equal(disk.activeReviewId, undefined);
+        assert.ok(!disk.reviews.some(review => review.id === next.id));
+        if (command === 'clearAllReviews') assert.deepEqual(disk.reviews, []);
+    });
+}
+
+test('deleting a saved worktree review during its confirmation prevents checkout', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo);
+    await review();
+    const saved = await registry.createUncommittedReview('main', false);
+    await ui.activate();
+    const dialog = gate();
+    ui.vscode.window.showWarningMessage = async () => { await dialog.wait(); return 'Switch to main'; };
+    const picking = ui.command('activateReview', saved.id);
+    await dialog.entered;
+    registry.deleteReview(saved.id);
+    dialog.release();
+    assert.equal(await picking, 'failed');
+    assert.equal(repo.git('branch', '--show-current'), 'feature');
 });

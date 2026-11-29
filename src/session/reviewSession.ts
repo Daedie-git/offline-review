@@ -121,8 +121,6 @@ export class ReviewSession implements vscode.Disposable {
     private readonly deletedComparisons = new Map<string, DeletionPremise>();
     private refsCheckAgain = false;
     private comparisonReview: Review | undefined;
-    /** Selection committed by this window but not yet fully published. */
-    private pendingPublication: Review | undefined;
     private readonly choiceTargets = new WeakMap<Work, ReadonlyMap<string, string>>();
     private readonly appliedCommentsRevisions = new Map<string, number>();
 
@@ -150,9 +148,7 @@ export class ReviewSession implements vscode.Disposable {
     private request(task: (work: Work) => Promise<RequestResult>, intent?: Intent): Promise<RequestResult> {
         return this.scheduler.run(intent, async work => {
             const result = await task(work);
-            if (work.current && ((intent && result === 'applied') || this.pendingPublication)) {
-                this.scheduler.discard(CHECKOUT);
-            }
+            if (intent && work.current && result === 'applied') this.scheduler.discard(CHECKOUT);
             return result;
         });
     }
@@ -231,11 +227,6 @@ export class ReviewSession implements vscode.Disposable {
         entry.resolved = true;
     }
 
-    /** While recovering a committed choice, commands may only mutate the displayed review. */
-    canMutateReview(reviewId: string): boolean {
-        return !this.pendingPublication || this.changedFilesProvider.getDiffPlan()?.reviewId === reviewId;
-    }
-
     restore(): Promise<RefreshResult> {
         return this.scheduleRestore('startup');
     }
@@ -274,6 +265,7 @@ export class ReviewSession implements vscode.Disposable {
         work: Work
     ): Promise<RequestResult> {
         work.targetReviewId = review.id;
+        let publishing = false;
         try {
             const prepare = async () => {
                 const notice = this.refsNotice;
@@ -341,7 +333,7 @@ export class ReviewSession implements vscode.Disposable {
             if (!owned) {
                 return 'failed';
             }
-            if (options.persistSelection !== false) this.pendingPublication = review;
+            publishing = true;
             this.reviewAnchorResolver.applyPreparedState(preparedComments);
             // Progress may have been checked while this was preparing; the
             // registry holds the latest, so apply that rather than a snapshot.
@@ -379,13 +371,18 @@ export class ReviewSession implements vscode.Disposable {
             this.reviewsProvider.refresh();
             this.reviewCommentsProvider.refresh();
             this.fileDecorationProvider.refresh();
-            if (this.pendingPublication?.id === review.id) this.pendingPublication = undefined;
             return 'applied';
         } catch (error: unknown) {
             if (!work.current) return 'superseded';
+            if (publishing) {
+                // The choice is already committed. Leave the failed-restore UI,
+                // not an interactive comparison belonging to the old review.
+                this.scheduler.discard(CHECKOUT);
+                await this.clearReviewUi(work, false, { keepActiveReview: true });
+                if (!work.current) return 'superseded';
+            }
             if (options.showError !== false) {
-                const recovery = this.pendingPublication?.id === review.id ? ' — Use Refresh to retry the saved selection.' : '';
-                vscode.window.showErrorMessage(`Offline Review refresh failed: ${errorMessage(error)}${recovery}`);
+                vscode.window.showErrorMessage(`Offline Review refresh failed: ${errorMessage(error)}`);
             }
             return 'failed';
         }
@@ -399,7 +396,6 @@ export class ReviewSession implements vscode.Disposable {
         if (!work) return this.request(owner => this.clearReviewUi(owner, preserveComparison, { keepActiveReview }));
         if (!work.current) return 'superseded';
         work.intent = undefined;
-        this.pendingPublication = undefined;
         // After Delete or Clear the review is already gone from disk; only
         // forget a pointer this window may still hold (no write, no warning).
         if (!keepActiveReview && !this.reviewRegistry.getActiveReview()) {
@@ -433,11 +429,10 @@ export class ReviewSession implements vscode.Disposable {
         // Only a label: Git being unavailable must not stop the cleanup.
         const currentBranch = await this.gitService.getCurrentBranch().catch(() => undefined);
         if (!work.current) return 'superseded';
-        this.branchSelectorProvider.setReviewState({
-            currentBranch: currentBranch ?? '',
-            compare: currentBranch ?? '',
-            mode: this.reviewRegistry.getActiveMode(),
-        });
+        const saved = keepActiveReview ? this.reviewRegistry.getActiveReview() : undefined;
+        this.branchSelectorProvider.setReviewState(saved
+            ? { review: saved, currentBranch: currentBranch ?? '' }
+            : { currentBranch: currentBranch ?? '', compare: currentBranch ?? '', mode: this.reviewRegistry.getActiveMode() });
         return 'applied';
     }
 
@@ -611,10 +606,13 @@ export class ReviewSession implements vscode.Disposable {
                     return await this.openMode('uncommitted', {}, work);
                 }
                 if (answer !== switchSaved) return 'failed';
+                this.reviewRegistry.reloadFromDisk();
+                const saved = this.reviewRegistry.getReviewById(review.id);
+                if (saved?.mode !== 'uncommitted') return 'failed';
                 intent.switchingTo = review.branch;
                 await this.gitService.checkoutBranch(review.branch, work.signal, intent.root);
                 if (!ownsWorktree()) return 'superseded';
-                return await this.prepareAndApply(review, {}, work);
+                return await this.prepareAndApply(saved, {}, work);
             } catch (error: unknown) {
                 if (!ownsWorktree()) return 'superseded';
                 vscode.window.showErrorMessage(`Could not open ${formatReviewLabel(review)}: ${errorMessage(error)}`);
@@ -625,9 +623,12 @@ export class ReviewSession implements vscode.Disposable {
 
     reloadCommentsFromDisk(): Promise<RequestResult> {
         return this.request(async work => {
-            if (this.pendingPublication) return this.retryPublication(this.pendingPublication, work);
+            const plan = this.changedFilesProvider.getDiffPlan();
+            if (!plan) this.reviewRegistry.reloadFromDisk();
             const active = this.reviewRegistry.getActiveReview();
-            if (active) return await this.prepareAndApply(active, { ensureCommentsFile: false, showError: false }, work);
+            if (active) return plan
+                ? this.prepareAndApply(active, { ensureCommentsFile: false, showError: false }, work)
+                : this.retryActiveReview(active, work);
             this.reviewCommentsProvider.refresh();
             return 'applied';
         });
@@ -744,23 +745,30 @@ export class ReviewSession implements vscode.Disposable {
         });
     }
 
-    private retryPublication(review: Review, work: Work): Promise<RequestResult> {
-        return this.prepareAndApply(review, { persistSelection: false }, work);
+    private async retryActiveReview(review: Review, work: Work): Promise<RequestResult> {
+        if (review.mode === 'uncommitted') {
+            const branch = await this.gitService.getCurrentBranch();
+            if (!work.current) return 'superseded';
+            if (branch !== review.branch) return this.openMode('uncommitted', {}, work);
+        }
+        return this.prepareAndApply(review, { ensureCommentsFile: false, persistSelection: false }, work);
     }
 
     refreshFiles(): Promise<RequestResult> {
         return this.request(async work => {
-            if (this.pendingPublication) return this.retryPublication(this.pendingPublication, work);
             const plan = this.changedFilesProvider.getDiffPlan();
+            if (!plan) this.reviewRegistry.reloadFromDisk();
             if (plan?.kind === 'worktree') this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
             const active = this.reviewRegistry.getActiveReview();
+            if (!plan && active) return this.retryActiveReview(active, work);
             if (active?.mode === 'uncommitted') return this.openMode('uncommitted', { quiet: Boolean(plan) }, work);
             if (active?.mode === 'branch') {
-                return !plan || plan.worktreeRoot === this.gitService.getSelectedWorktreeRoot()
-                    ? await this.prepareAndApply(active, { showError: !plan }, work)
+                return plan?.worktreeRoot === this.gitService.getSelectedWorktreeRoot()
+                    ? await this.prepareAndApply(active, { showError: false }, work)
                     : await this.openMode('branch', { quiet: true }, work);
             }
             if (!this.comparisonReview) {
+                this.changedFilesProvider.fireChange();
                 vscode.window.showInformationMessage('No active review. Choose a review mode to create one.');
                 return 'failed';
             }
@@ -817,7 +825,6 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     private async refreshMovedBranchReview(work: Work, notice: number): Promise<RequestResult> {
-        if (this.pendingPublication) return 'failed';
         const active = this.reviewRegistry.getActiveReview();
         const plan = this.changedFilesProvider.getDiffPlan();
         if (active?.mode === 'uncommitted' && plan?.kind === 'worktree' && plan.reviewId === active.id
@@ -911,7 +918,6 @@ export class ReviewSession implements vscode.Disposable {
         this.savePendingNotices.set(selectedWorktreeRoot, notice);
         void this.scheduler.enqueue(`save:${selectedWorktreeRoot}`, async work => {
             this.savePendingNotices.delete(selectedWorktreeRoot);
-            if (this.pendingPublication) return 'failed';
             const current = this.reviewRegistry.getActiveReview();
             if (current?.mode !== 'uncommitted' || current.id !== active.id
                 || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'applied';
@@ -1014,7 +1020,6 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     private async applySelectedWorktree(work: Work): Promise<RequestResult> {
-        if (this.pendingPublication && this.scheduler.request !== work) return 'failed';
         const plan = this.changedFilesProvider.getDiffPlan();
         const root = this.gitService.getSelectedWorktreeRoot();
         if (plan?.worktreeRoot === root) return 'applied';
@@ -1060,7 +1065,7 @@ export class ReviewSession implements vscode.Disposable {
         // Carry first-use ownership before the branch lookup yields to another checkout.
         const checkout: CheckoutIntent = { kind: 'checkout', inherited: intent, excluded: new Set() };
         void this.scheduler.enqueue(CHECKOUT, async work => {
-            if (this.pendingPublication || this.gitService.getSelectedWorktreeRoot() !== root) return 'superseded';
+            if (this.gitService.getSelectedWorktreeRoot() !== root) return 'superseded';
             let currentBranch: string | undefined;
             try {
                 currentBranch = await this.gitService.getCurrentBranch();
@@ -1130,7 +1135,6 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     private async refreshHead(work: Work): Promise<RefreshResult> {
-        if (this.pendingPublication) return 'failed';
         if (!this.gitService.isLocalWorktreeSelected()) return 'applied';
         const active = this.reviewRegistry.getActiveReview();
         if (!active) return 'applied';

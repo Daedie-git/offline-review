@@ -55,8 +55,7 @@ export class ReviewCommentController {
     constructor(
         private readonly storageService: StorageService,
         private readonly anchorResolver?: ReviewAnchorResolver,
-        private readonly authorIdentity: AuthorIdentity = new AuthorIdentity(),
-        private readonly displayedReviewId?: () => string | undefined
+        private readonly authorIdentity: AuthorIdentity = new AuthorIdentity()
     ) {
         this.controller = vscode.comments.createCommentController(
             'localPrReview',
@@ -284,7 +283,7 @@ export class ReviewCommentController {
 
     private requireCurrentCommentTarget(uri: vscode.Uri, filePath: string): DiffPlan {
         const plan = this.activePlan;
-        if (!plan || (this.displayedReviewId && this.displayedReviewId() !== plan.reviewId)) {
+        if (!plan) {
             throw new Error('No prepared review is active');
         }
         if (uri.scheme === 'git-local-review') {
@@ -438,16 +437,8 @@ export class ReviewCommentController {
         return undefined;
     }
 
-    private requireDisplayedThread(thread: vscode.CommentThread): ManagedCommentThread {
-        const managed = thread as ManagedCommentThread;
-        if (this.displayedReviewId && this.displayedReviewId() !== managed.__threadData?.reviewId) {
-            throw new Error(STALE_COMMENT);
-        }
-        return managed;
-    }
-
     resolveThread(thread: vscode.CommentThread): void {
-        const managed = this.requireDisplayedThread(thread);
+        const managed = thread as ManagedCommentThread;
         if (!managed.__threadData
             || !this.storageService.resolveThread(
                 managed.__threadData.reviewId,
@@ -466,7 +457,7 @@ export class ReviewCommentController {
     }
 
     unresolveThread(thread: vscode.CommentThread): void {
-        const managed = this.requireDisplayedThread(thread);
+        const managed = thread as ManagedCommentThread;
         if (!managed.__threadData
             || !this.storageService.unresolveThread(
                 managed.__threadData.reviewId,
@@ -485,7 +476,7 @@ export class ReviewCommentController {
     }
 
     addReply(thread: vscode.CommentThread, text: string): void {
-        const managed = this.requireDisplayedThread(thread);
+        const managed = thread as ManagedCommentThread;
         if (!managed.__threadData) {
             throw new Error(STALE_COMMENT);
         }
@@ -514,7 +505,7 @@ export class ReviewCommentController {
     }
 
     saveEditedComment(thread: vscode.CommentThread, comment: vscode.Comment, newBody: string): void {
-        const managed = this.requireDisplayedThread(thread);
+        const managed = thread as ManagedCommentThread;
         const threadData = managed.__threadData;
         const identity = this.resolveCommentIdentity(comment, threadData);
         if (!threadData || !identity) {
@@ -558,7 +549,7 @@ export class ReviewCommentController {
     }
 
     deleteComment(thread: vscode.CommentThread, comment: vscode.Comment): void {
-        const managed = this.requireDisplayedThread(thread);
+        const managed = thread as ManagedCommentThread;
         const threadData = managed.__threadData;
         const identity = this.resolveCommentIdentity(comment, threadData);
         if (!threadData || !identity) {

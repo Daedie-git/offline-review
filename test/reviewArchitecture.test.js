@@ -2019,7 +2019,7 @@ test('Refresh retries the saved review when no comparison is applied', async () 
     const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
     const { session, calls } = bugFixSession({ registry: { active: saved } });
     assert.equal(await session.refreshFiles(), 'applied');
-    assert.deepEqual(calls, [['transition', 'saved', { showError: true }]]);
+    assert.deepEqual(calls, [['transition', 'saved', { ensureCommentsFile: false, persistSelection: false }]]);
 });
 
 test('first use ends with the first registry change, so a cleared review is not recreated', async () => {
