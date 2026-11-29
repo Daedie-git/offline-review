@@ -109,9 +109,10 @@ export class ReviewRegistry {
     async createBranchReview(
         baseBranch: string,
         targetBranch: string,
-        activate: boolean = true
+        activate: boolean = true,
+        signal?: AbortSignal
     ): Promise<BranchReview> {
-        const review = await this.createReviewInternal(baseBranch, targetBranch, 'branch', activate);
+        const review = await this.createReviewInternal(baseBranch, targetBranch, 'branch', activate, signal);
         if (review.mode !== 'branch') {
             throw new Error('Internal review mode mismatch');
         }
@@ -120,9 +121,10 @@ export class ReviewRegistry {
 
     async createUncommittedReview(
         branch: string,
-        activate: boolean = true
+        activate: boolean = true,
+        signal?: AbortSignal
     ): Promise<UncommittedReview> {
-        const review = await this.createReviewInternal(branch, branch, 'uncommitted', activate);
+        const review = await this.createReviewInternal(branch, branch, 'uncommitted', activate, signal);
         if (review.mode !== 'uncommitted') {
             throw new Error('Internal review mode mismatch');
         }
@@ -151,8 +153,10 @@ export class ReviewRegistry {
         sourceBranch: string,
         targetBranch: string,
         mode: ReviewMode,
-        activate: boolean
+        activate: boolean,
+        signal?: AbortSignal
     ): Promise<Review> {
+        signal?.throwIfAborted();
         if (!sourceBranch || !targetBranch) {
             throw new Error('Review branches must not be empty');
         }
@@ -167,6 +171,15 @@ export class ReviewRegistry {
                 this.setActiveReview(existing.id);
             }
             return existing;
+        }
+
+        // A new request must not wait for a revoked request's Git lookup.
+        // Independent preparations still deduplicate under the registry lock.
+        if (signal) {
+            const review = await this.resolveAndStoreReview(sourceBranch, targetBranch, mode, this.creationEpoch, signal);
+            signal.throwIfAborted();
+            if (activate) this.setActiveReview(review.id);
+            return review;
         }
 
         const identity = JSON.stringify([mode, sourceBranch, targetBranch]);
@@ -200,7 +213,8 @@ export class ReviewRegistry {
         sourceBranch: string,
         targetBranch: string,
         mode: ReviewMode,
-        creationEpoch: number
+        creationEpoch: number,
+        signal?: AbortSignal
     ): Promise<Review> {
         let review: Review;
         if (mode === 'branch') {
@@ -229,6 +243,7 @@ export class ReviewRegistry {
             };
         }
 
+        signal?.throwIfAborted();
         if (creationEpoch !== this.creationEpoch) {
             throw new Error('Review creation was superseded by a clear operation');
         }

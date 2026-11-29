@@ -6,7 +6,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
 
-const headCheck = t => observe(t, 'session/reviewSession', 'ReviewSession', 'handleHeadChanged');
+const headCheck = t => observe(t, 'session/reviewSession', 'ReviewSession', 'refreshHead');
 
 function blockFirst(t, prototype, method, matches, { fails = false } = {}) {
     const blocked = gate();
@@ -66,8 +66,8 @@ test('a HEAD check overtaken by a cancelled saved-review dialog still refreshes'
     ui.notifyGit();
     await blocked.entered;
     ui.vscode.window.showWarningMessage = async () => 'Cancel';
-    await ui.command('activateReview', other.id);
     const resumed = observeHead();
+    await ui.command('activateReview', other.id);
     blocked.release();
     await (await check).result;
     await (await resumed).result;
@@ -85,10 +85,8 @@ test('a commit during a pending Active branch click updates the new branch revie
     await blocked.entered;
     const current = repo.commit('tip.txt');
     const onHead = headCheck(t);
-    const deferred = onHead();
-    ui.notifyGit();
-    await (await deferred).result;
     const resumed = onHead();
+    ui.notifyGit();
     blocked.release();
     await clicking;
     await (await resumed).result;
@@ -211,12 +209,12 @@ for (const manuallyRefreshed of [false, true]) {
         await ui.command('reviewUncommitted');
         const blocked = blockFirst(t, built('git/gitService').GitService.prototype, 'getCurrentBranch', () => true, { fails: true });
         const onHead = headCheck(t);
-        const first = onHead();
+        const first = observe(t, 'session/reviewSession', 'ReviewSession', 'handleHeadChanged')();
         const current = repo.commit('tip.txt');
         ui.notifyGit();
         await blocked.entered;
         blocked.release();
-        await (await first).result;
+        assert.equal(await (await first).result, 'wait');
         if (manuallyRefreshed) await ui.command('refreshFiles');
         const before = ui.provider.getDiffPlan();
         const retry = onHead();
@@ -260,11 +258,9 @@ test('a commit noticed during a failing mode lookup is not lost', async t => {
     const clicking = ui.command('reviewActiveBranch');
     await blocked.entered;
     const onHead = headCheck(t);
-    const deferred = onHead();
+    const resumed = onHead();
     const current = repo.commit('tip.txt');
     ui.notifyGit();
-    await (await deferred).result;
-    const resumed = onHead();
     blocked.release();
     await clicking;
     await (await resumed).result;
@@ -301,7 +297,7 @@ test('a recovered registry does not revive a comparison for the wrong checkout',
     repo.commit('tip.txt');
     ui.notifyGit();
     await (await checking).result;
-    const opening = observe(t, 'session/reviewSession', 'ReviewSession', 'reviewActiveBranch')();
+    const opening = observe(t, 'session/reviewSession', 'ReviewSession', 'openMode')();
     const clearing = observe(t, 'session/reviewSession', 'ReviewSession', 'clearReviewUi')();
     repo.git('switch', 'other');
     ui.notifyGit();
@@ -310,6 +306,6 @@ test('a recovered registry does not revive a comparison for the wrong checkout',
     fs.writeFileSync(repo.registryPath, backup);
     const selecting = observe(t, 'session/reviewSession', 'ReviewSession', 'handleBaseSelected')();
     await ui.message({ type: 'selectBase', branch: 'origin/main' });
-    await (await selecting).result;
+    assert.equal(await (await selecting).result, 'applied', ui.notices.join('\n'));
     assert.equal(ui.provider.getDiffPlan().targetBranch, 'other');
 });

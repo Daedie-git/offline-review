@@ -2,10 +2,7 @@ import * as vscode from 'vscode';
 import { registerAll } from './registerAll';
 import { ReviewCommentController } from '../comments/commentController';
 import { ReviewFileDecorationProvider } from '../decorations/fileDecorationProvider';
-import { GitFileContentProvider } from '../git/gitFileContentProvider';
-import { GitService } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
-import { ReviewTransitionCoordinator } from '../services/reviewTransitionCoordinator';
 import { ReviewSession } from '../session/reviewSession';
 import { StorageService } from '../storage/storageService';
 import { formatReviewLabel, Review } from '../types';
@@ -21,10 +18,8 @@ import { commentFilePath } from './commentCommands';
 export interface ReviewCommandDependencies {
     readonly extensionUri: vscode.Uri;
     readonly session: ReviewSession;
-    readonly gitService: GitService;
     readonly reviewRegistry: ReviewRegistry;
     readonly storageService: StorageService;
-    readonly transitionCoordinator: ReviewTransitionCoordinator;
     readonly changedFilesProvider: ChangedFilesProvider;
     readonly changedFilesTreeView: vscode.TreeView<vscode.TreeItem>;
     readonly commentController: ReviewCommentController;
@@ -32,17 +27,14 @@ export interface ReviewCommandDependencies {
     readonly reviewsProvider: ReviewsProvider;
     readonly reviewCommentsProvider: ReviewCommentsProvider;
     readonly fileDecorationProvider: ReviewFileDecorationProvider;
-    readonly gitFileContentProvider: GitFileContentProvider;
 }
 
 /** Review lifecycle, changed-file, diff and suggestion commands. */
 export function registerReviewCommands({
     extensionUri,
     session,
-    gitService,
     reviewRegistry,
     storageService,
-    transitionCoordinator,
     changedFilesProvider,
     changedFilesTreeView,
     commentController,
@@ -50,34 +42,23 @@ export function registerReviewCommands({
     reviewsProvider,
     reviewCommentsProvider,
     fileDecorationProvider,
-    gitFileContentProvider,
 }: ReviewCommandDependencies): vscode.Disposable[] {
-    /** Run a registry change for a reserved generation; settle it if it throws. */
-    const settleOnFailure = (generation: number, change: () => void): boolean => {
+    const mutate = (change: () => void, label = 'Offline Review'): boolean => {
         try {
             change();
             return true;
         } catch (error: unknown) {
-            session.settleTransition(generation);
-            vscode.window.showErrorMessage(`Offline Review: ${errorMessage(error)}`);
+            vscode.window.showErrorMessage(`${label}: ${errorMessage(error)}`);
             return false;
         }
     };
 
     return registerAll(register => {
-        register('localPrReview.createReview', async () => {
-            if (branchSelectorProvider.getMode() === 'uncommitted') {
-                await session.reviewUncommitted();
-            } else {
-                await session.reviewActiveBranch();
-            }
-        });
-        register('localPrReview.reviewUncommitted', async () => {
-            await session.reviewUncommitted();
-        });
-        register('localPrReview.reviewActiveBranch', async () => {
-            await session.reviewActiveBranch();
-        });
+        register('localPrReview.createReview', () => branchSelectorProvider.getMode() === 'uncommitted'
+            ? session.reviewUncommitted() : session.reviewActiveBranch());
+        register('localPrReview.reviewUncommitted', () => session.reviewUncommitted());
+        register('localPrReview.reviewActiveBranch', () => session.reviewActiveBranch());
+        register('localPrReview.selectWorktree', (root: string) => session.selectWorktree(root));
         register(
             'localPrReview.activateReview',
             async (item: ReviewItem | Review | string | undefined) => {
@@ -89,9 +70,7 @@ export function registerReviewCommands({
                 const review = reviewId
                     ? reviewRegistry.getReviewById(reviewId)
                     : undefined;
-                if (review) {
-                    await session.activateReviewFromUi(review);
-                }
+                return review ? session.activateReviewFromUi(review) : 'failed';
             }
         );
         register(
@@ -105,121 +84,63 @@ export function registerReviewCommands({
                     vscode.window.showInformationMessage('No review to delete.');
                     return;
                 }
-                const answer = await vscode.window.showWarningMessage(
-                    `Delete review "${formatReviewLabel(review)}"? This also deletes its comments.`,
-                    { modal: true },
-                    'Delete'
-                );
-                if (answer !== 'Delete') {
-                    return;
-                }
-                const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
-                if (wasActive) {
-                    const generation = transitionCoordinator.beginTransition();
-                    if (!settleOnFailure(generation, () => reviewRegistry.deleteReview(review.id))) {
-                        return;
+                return session.confirmChange(
+                    `Delete review "${formatReviewLabel(review)}"? This also deletes its comments.`, 'Delete', async work => {
+                        reviewRegistry.reloadFromDisk();
+                        if (!reviewRegistry.getReviewById(review.id)) return 'failed';
+                        work.targetReviewId = review.id;
+                        const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
+                        if (!mutate(() => reviewRegistry.deleteReview(review.id))) return 'failed';
+                        if (wasActive) return session.clearReviewUi(work, true);
+                        reviewsProvider.refresh();
+                        reviewCommentsProvider.refresh();
+                        fileDecorationProvider.refresh();
+                        return 'applied';
                     }
-                    await session.clearReviewUi(generation, true);
-                } else {
-                    reviewRegistry.deleteReview(review.id);
-                    session.cancelPendingOpenFor(review.id);
-                    reviewsProvider.refresh();
-                    reviewCommentsProvider.refresh();
-                    fileDecorationProvider.refresh();
-                }
+                );
             }
         );
         register('localPrReview.clearActiveReview', async () => {
             const active = reviewRegistry.getActiveReview();
             if (!active) {
                 vscode.window.showInformationMessage('No active review to clear.');
-                return;
+                return 'failed';
             }
-            const answer = await vscode.window.showWarningMessage(
-                `Clear active review "${formatReviewLabel(active)}" and its comments?`,
-                { modal: true },
-                'Clear'
-            );
-            if (answer !== 'Clear') {
-                return;
-            }
-            if (reviewRegistry.getActiveReview()?.id !== active.id) {
-                vscode.window.showInformationMessage(
-                    'The active review changed; nothing was cleared.'
-                );
-                return;
-            }
-            const generation = transitionCoordinator.beginTransition();
-            if (!settleOnFailure(generation, () => reviewRegistry.deleteReview(active.id))) {
-                return;
-            }
-            await session.clearReviewUi(generation, true);
-            vscode.window.showInformationMessage('Active review cleared.');
+            return session.confirmChange(`Clear active review "${formatReviewLabel(active)}" and its comments?`, 'Clear', async work => {
+                reviewRegistry.reloadFromDisk();
+                if (reviewRegistry.getActiveReview()?.id !== active.id) {
+                    vscode.window.showInformationMessage('The active review changed; nothing was cleared.');
+                    return 'failed';
+                }
+                work.targetReviewId = active.id;
+                if (!mutate(() => reviewRegistry.deleteReview(active.id))) return 'failed';
+                const result = await session.clearReviewUi(work, true);
+                if (work.current) vscode.window.showInformationMessage('Active review cleared.');
+                return result;
+            });
         });
         register('localPrReview.clearAllReviews', async () => {
-            const count = reviewRegistry.listReviews().length;
+            const targets = new Set(reviewRegistry.listReviews().map(review => review.id));
+            const count = targets.size;
             if (count === 0) {
                 vscode.window.showInformationMessage('No reviews to clear.');
-                return;
+                return 'failed';
             }
-            const answer = await vscode.window.showWarningMessage(
-                `Clear all ${count} offline review${count === 1 ? '' : 's'} and their comments?`,
-                { modal: true },
-                'Clear all'
-            );
-            if (answer !== 'Clear all') {
-                return;
-            }
-            const generation = transitionCoordinator.beginTransition();
-            if (!settleOnFailure(generation, () => reviewRegistry.clearAllReviews())) {
-                return;
-            }
-            await session.clearReviewUi(generation, true);
-            vscode.window.showInformationMessage('All reviews and comments cleared.');
-        });
-        register('localPrReview.refreshFiles', async () => {
-            const plan = changedFilesProvider.getDiffPlan();
-            if (plan?.kind === 'worktree') {
-                gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
-            }
-            if (await session.retryActiveReview()) {
-                return; // e.g. after a failed restore: retry the saved review itself
-            }
-            const active = reviewRegistry.getActiveReview();
-            if (!active) {
-                const comparisonReview = session.getComparisonReview();
-                if (comparisonReview) {
-                    const generation = transitionCoordinator.beginTransition();
-                    try {
-                        const prepared = await changedFilesProvider.prepareRefresh({
-                            ...comparisonReview, reviewedFiles: [],
-                        });
-                        if (transitionCoordinator.isCurrent(generation)) {
-                            changedFilesProvider.applyPreparedState(prepared);
-                        }
-                    } catch (error: unknown) {
-                        if (transitionCoordinator.isCurrent(generation)) {
-                            vscode.window.showErrorMessage(`Could not refresh comparison: ${errorMessage(error)}`);
-                        }
-                    } finally {
-                        session.settleTransition(generation);
+            return session.confirmChange(
+                `Clear all ${count} offline review${count === 1 ? '' : 's'} and their comments?`, 'Clear all', async work => {
+                    reviewRegistry.reloadFromDisk();
+                    if (reviewRegistry.listReviews().some(review => !targets.has(review.id))) {
+                        vscode.window.showInformationMessage('Saved reviews changed; nothing was cleared.');
+                        return 'failed';
                     }
-                    return;
+                    if (!mutate(() => reviewRegistry.clearAllReviews())) return 'failed';
+                    const result = await session.clearReviewUi(work, true);
+                    if (work.current) vscode.window.showInformationMessage('All reviews and comments cleared.');
+                    return result;
                 }
-                vscode.window.showInformationMessage(
-                    'No active review. Choose a review mode to create one.'
-                );
-                return;
-            }
-            if (active.mode === 'branch'
-                && plan?.worktreeRoot === gitService.getSelectedWorktreeRoot()) {
-                await session.transitionToReview(active, { showError: false });
-            } else if (active.mode === 'uncommitted') {
-                await session.reviewUncommitted({ quiet: true });
-            } else {
-                await session.reviewActiveBranch({ quiet: true });
-            }
+            );
         });
+        register('localPrReview.refreshFiles', () => session.refreshFiles());
         register('localPrReview.expandAll', async () => {
             for (const item of changedFilesProvider.getAllExpandableItems()) {
                 try {
@@ -318,9 +239,7 @@ export function registerReviewCommands({
         register('localPrReview.refreshPrs', () => {
             reviewsProvider.refresh();
         });
-        register('localPrReview.refreshComments', () => {
-            session.reloadCommentsFromDisk();
-        });
+        register('localPrReview.refreshComments', () => session.reloadCommentsFromDisk());
         register(
             'localPrReview.suggestChange',
             async (reply: vscode.CommentReply) => {
@@ -387,32 +306,17 @@ export function registerReviewCommands({
                 if (!review) {
                     return;
                 }
-                const answer = await vscode.window.showWarningMessage(
-                    `Delete all comments for "${formatReviewLabel(review)}"?`,
-                    { modal: true },
-                    'Delete'
-                );
-                if (answer !== 'Delete') {
-                    return;
-                }
-                const generation = transitionCoordinator.beginTransition();
-                try {
-                    storageService.deleteCommentsForReview(reviewId);
-                } catch (error: unknown) {
-                    session.settleTransition(generation);
-                    vscode.window.showErrorMessage(
-                        `Could not delete comments: ${errorMessage(error)}`
-                    );
-                    return;
-                }
-                if (reviewRegistry.getActiveReview()?.id === reviewId) {
-                    await session.transitionToReview(review, {
-                        ensureCommentsFile: false,
-                    }, generation);
-                } else {
+                return session.confirmChange(`Delete all comments for "${formatReviewLabel(review)}"?`, 'Delete', async work => {
+                    work.targetReviewId = reviewId;
+                    if (!mutate(() => { storageService.deleteCommentsForReview(reviewId); }, 'Could not delete comments')) {
+                        return 'failed';
+                    }
+                    if (reviewRegistry.getActiveReview()?.id === reviewId) {
+                        return session.transitionToReview(review, { ensureCommentsFile: false }, work);
+                    }
                     reviewCommentsProvider.refresh();
-                    session.settleTransition(generation);
-                }
+                    return 'applied';
+                });
             }
         );
     });

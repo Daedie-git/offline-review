@@ -18,7 +18,7 @@ export type StablePreparationResult<T> =
     | { readonly status: 'retry'; readonly attempts: number };
 
 interface StablePreparationOptions<T> {
-    readonly generation: number;
+    readonly isCurrent: () => boolean;
     readonly reviewId: string;
     readonly worktreeRoot?: string;
     readonly prepare: () => Promise<T>;
@@ -26,26 +26,12 @@ interface StablePreparationOptions<T> {
 }
 
 /**
- * Latest-request-wins coordinator for asynchronously prepared review state.
- * It also guards the comment bucket and current worktree inputs read by a plan.
+ * Checks that a preparation still owns its inputs and its right to publish.
  */
 export class ReviewTransitionCoordinator {
-    private generation = 0;
     private readonly worktreeRevisions = new Map<string, number>();
 
     constructor(private readonly storageService: StorageService) {}
-
-    beginTransition(): number {
-        return ++this.generation;
-    }
-
-    get currentGeneration(): number {
-        return this.generation;
-    }
-
-    isCurrent(generation: number): boolean {
-        return generation === this.generation;
-    }
 
     markWorktreeChanged(worktreeRoot: string): void {
         this.worktreeRevisions.set(
@@ -78,15 +64,22 @@ export class ReviewTransitionCoordinator {
     ): Promise<StablePreparationResult<T>> {
         const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
         for (let attempts = 1; attempts <= maxAttempts; attempts++) {
-            if (!this.isCurrent(options.generation)) {
+            if (!options.isCurrent()) {
                 return { status: 'superseded', attempts: attempts - 1 };
             }
             const snapshot = this.captureInputs(
                 options.reviewId,
                 options.worktreeRoot
             );
-            const value = await options.prepare();
-            if (!this.isCurrent(options.generation)) {
+            let value: T;
+            try {
+                value = await options.prepare();
+            } catch (error: unknown) {
+                if (!options.isCurrent()) return { status: 'superseded', attempts };
+                if (this.inputsAreCurrent(snapshot)) throw error;
+                continue;
+            }
+            if (!options.isCurrent()) {
                 return { status: 'superseded', attempts };
             }
             if (this.inputsAreCurrent(snapshot)) {

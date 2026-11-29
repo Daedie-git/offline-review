@@ -100,11 +100,9 @@ test('a ref change during startup restore is checked after the saved comparison 
     const refs = watchRefs(t);
     const opening = ui.activate();
     await scan.entered;
-    const deferred = refs();
+    const resumed = refs();
     advanceTrackingRef(repo);
     ui.notifyGit();
-    await (await deferred).result;
-    const resumed = refs();
     scan.release();
     await opening;
     await (await resumed).result;
@@ -129,12 +127,10 @@ test('a ref change waits while Uncommitted is preparing and cannot replace it', 
     const refs = watchRefs(t);
     const switching = ui.command('reviewUncommitted');
     await scan.entered;
-    const deferred = refs();
+    const resumed = refs();
     advanceTrackingRef(repo);
     ui.notifyGit();
-    await (await deferred).result;
     assert.equal(ui.provider.getDiffPlan().kind, 'branch');
-    const resumed = refs();
     scan.release();
     await switching;
     await (await resumed).result;
@@ -166,8 +162,8 @@ test('a ref lookup overtaken by a cancelled dialog is retried', async t => {
     ui.notifyGit();
     await blocked.entered;
     ui.vscode.window.showWarningMessage = async () => 'Cancel';
-    await ui.command('activateReview', other.id);
     const resumed = refs();
+    await ui.command('activateReview', other.id);
     blocked.release();
     await (await check).result;
     await (await resumed).result;
@@ -180,7 +176,7 @@ test('a branch comparison uses local target commits and excludes uncommitted fil
     repo.trackMain();
     const ui = editor(t, repo);
     await ui.activate();
-    const head = observe(t, 'session/reviewSession', 'ReviewSession', 'handleHeadChanged')();
+    const head = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshHead')();
     const local = repo.commit('local-only.txt');
     repo.write('draft.txt', 'uncommitted\n');
     ui.notifyGit();

@@ -320,16 +320,18 @@ export class GitService {
         const disposable = this.repo.state.onDidChange(() => {
             const currentBranch = this.repo?.state.HEAD?.name;
             const currentCommit = this.repo?.state.HEAD?.commit;
-            if (currentBranch !== this._lastBranch) {
-                const previousBranch = this._lastBranch;
-                this._lastBranch = currentBranch;
-                this._lastCommit = currentCommit;
+            const previousBranch = this._lastBranch;
+            const previousCommit = this._lastCommit;
+            this._lastBranch = currentBranch;
+            this._lastCommit = currentCommit;
+            // The state notice wakes earlier failed HEAD checks. Emit it before
+            // the new HEAD notice so it cannot wake a check from this event.
+            this._onDidChangeRepositoryState.fire();
+            if (currentBranch !== previousBranch) {
                 this._onDidChangeCheckout.fire({ previousBranch, branch: currentBranch });
-            } else if (currentCommit !== this._lastCommit) {
-                this._lastCommit = currentCommit;
+            } else if (currentCommit !== previousCommit) {
                 this._onDidChangeHead.fire();
             }
-            this._onDidChangeRepositoryState.fire();
         });
         this.disposables.push(disposable);
     }
@@ -357,10 +359,12 @@ export class GitService {
     }
 
     /** Select one currently linked and accessible checkout for this session. */
-    async selectWorktree(root: string): Promise<GitWorktreeInfo> {
+    async selectWorktree(root: string, signal?: AbortSignal): Promise<GitWorktreeInfo> {
+        signal?.throwIfAborted();
         const generation = ++this.worktreeSelectionGeneration;
         const normalized = normalizeRoot(root);
         const worktrees = await this.listWorktrees();
+        signal?.throwIfAborted();
         const currentSelection = (): GitWorktreeInfo | undefined => worktrees.find(candidate =>
             sameRoot(candidate.root, this.selectedWorktreeRoot)
         );
@@ -381,7 +385,8 @@ export class GitService {
         }
 
         // A slower, older request must not overwrite the user's latest choice.
-        if (generation !== this.worktreeSelectionGeneration) {
+        signal?.throwIfAborted();
+        if (this.disposed || generation !== this.worktreeSelectionGeneration) {
             return currentSelection() ?? selected;
         }
 
@@ -453,12 +458,12 @@ export class GitService {
 
         // Fail closed, and return the live selector to Local when an external
         // checkout disappears or is replaced while the extension is running.
-        if (sameRoot(root, this.selectedWorktreeRoot)
+        if (!this.disposed && sameRoot(root, this.selectedWorktreeRoot)
             && !sameRoot(root, this.localWorktreeRoot)
             && await this.isLinkedWorktreeRoot(this.localWorktreeRoot)) {
             const worktrees = await this.listWorktrees();
             const local = worktrees.find(candidate => candidate.isLocal);
-            if (local) {
+            if (local && !this.disposed && sameRoot(root, this.selectedWorktreeRoot)) {
                 this.worktreeSelectionGeneration++;
                 this.selectedWorktreeRoot = local.root;
                 this._onDidChangeWorktreeSelection.fire(local);
@@ -634,13 +639,15 @@ export class GitService {
         return (await this.getCurrentBranch()) === branch;
     }
 
-    async checkoutBranch(branch: string): Promise<void> {
+    async checkoutBranch(branch: string, signal?: AbortSignal): Promise<void> {
+        signal?.throwIfAborted();
         if (!branch) {
             throw new Error('Cannot switch to an empty branch name');
         }
         const worktreeRoot = this.selectedWorktreeRoot;
         await this.requireLinkedWorktreeRoot(worktreeRoot);
-        await this.execGit(['checkout', branch], DEFAULT_GIT_TIMEOUT, worktreeRoot);
+        signal?.throwIfAborted();
+        await this.execGit(['checkout', branch], DEFAULT_GIT_TIMEOUT, worktreeRoot, signal);
     }
 
     /** Resolve a persisted review into one explicit, immutable diff strategy. */
@@ -991,8 +998,12 @@ export class GitService {
     private execGit(
         args: readonly string[],
         timeout: number = DEFAULT_GIT_TIMEOUT,
-        worktreeRoot: string = this.selectedWorktreeRoot
+        worktreeRoot: string = this.selectedWorktreeRoot,
+        signal?: AbortSignal
     ): Promise<string> {
+        if (this.disposed) {
+            return Promise.reject(new Error('Git service has been disposed'));
+        }
         if (!worktreeRoot) {
             return Promise.reject(new Error('No workspace folder is open'));
         }
@@ -1003,6 +1014,7 @@ export class GitService {
                 encoding: 'utf8',
                 maxBuffer: MAX_GIT_OUTPUT,
                 timeout,
+                signal,
                 env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
             }, (error, stdout, stderr) => {
                 if (error) {

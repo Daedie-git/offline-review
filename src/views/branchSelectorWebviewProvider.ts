@@ -3,7 +3,6 @@ import { GitService } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
 import { GitWorktreeInfo, Review, ReviewMode } from '../types';
 import { getNonce } from './webviewNonce';
-import { errorMessage } from '../util/guards';
 
 interface BranchSelection {
     base: string;
@@ -22,6 +21,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     public static readonly viewType = 'localPrReview.branchSelector';
 
     private view: vscode.WebviewView | undefined;
+    private messages: vscode.Disposable | undefined;
     private readonly _onDidSelectBranches = new vscode.EventEmitter<BranchSelection>();
     readonly onDidSelectBranches = this._onDidSelectBranches.event;
 
@@ -54,7 +54,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media')],
         };
         webviewView.webview.html = this.getHtml(webviewView.webview);
-        webviewView.webview.onDidReceiveMessage(async (message: unknown) => {
+        this.messages?.dispose();
+        this.messages = webviewView.webview.onDidReceiveMessage(async (message: unknown) => {
             if (!isWebviewMessage(message)) {
                 return;
             }
@@ -65,14 +66,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     break;
                 case 'selectWorktree':
                     if (typeof message.root === 'string' && message.root) {
-                        try {
-                            await this.gitService.selectWorktree(message.root);
-                        } catch (error: unknown) {
-                            vscode.window.showErrorMessage(
-                                `Could not select Git worktree: ${errorMessage(error)}`
-                            );
-                        }
-                        await this.pushFullState();
+                        await vscode.commands.executeCommand('localPrReview.selectWorktree', message.root);
                     }
                     break;
                 case 'selectBase':
@@ -266,6 +260,9 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     }
 
     dispose(): void {
+        this.stateGeneration++;
+        this.view = undefined;
+        this.messages?.dispose();
         this._onDidSelectBranches.dispose();
     }
 

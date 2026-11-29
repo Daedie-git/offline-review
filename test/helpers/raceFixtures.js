@@ -169,7 +169,7 @@ function editor(t, repo, { late = false } = {}) {
         } });
     }
     return {
-        vscode, notices, connectSelector,
+        vscode, notices, connectSelector, dispose,
         get provider() { return provider; },
         get state() { return state; },
         get branches() { return branches; },

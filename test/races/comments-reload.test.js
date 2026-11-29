@@ -186,6 +186,5 @@ test('a failed Clear unlocks watcher reload after the registry recovers', async 
     ui.notifyComments(registry.getCommentsFilePath(review));
     const reload = await reloading;
     await reload.result;
-    assert.equal(reload.receiver.isIdle(), true);
     assert.equal(reload.receiver.reviewAnchorResolver.getAppliedState().projections[0].anchorStatus, 'current');
 });

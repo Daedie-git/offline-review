@@ -22,6 +22,7 @@ function raceSession(t, { reviews, initial, initialPlan, prepare, branch = 'link
         gitService: {
             getCurrentBranch: async () => branch, getSelectedWorktreeRoot: () => root,
             isLocalWorktreeSelected: () => true, getBranches: async () => ['main', branch],
+            selectWorktree: async () => {},
         },
         reviewRegistry: {
             getActiveReview: () => active,

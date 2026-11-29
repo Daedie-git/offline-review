@@ -30,18 +30,18 @@ for (const outcome of ['success', 'failure', 'deleted']) {
             },
         });
         fixture.session.gitService.getCommitHash = async () => 'after';
-        const awaitRetry = observe(t, 'session/reviewSession', 'ReviewSession', 'awaitRetry')();
+        const delayed = observe(t, 'session/requestScheduler', 'Ownership', 'delay')();
         const selected = fixture.select('next');
-        if (outcome === 'success') await fixture.session.handleHeadChanged();
-        await awaitRetry;
+        const head = outcome === 'success' ? fixture.session.handleHeadChanged() : undefined;
+        await delayed;
         if (outcome === 'deleted') fixture.delete(next.id);
-        await selected;
+        assert.equal(await selected, outcome === 'success' ? 'applied' : 'failed');
+        await head;
         const expected = outcome === 'success' ? 'next' : 'main';
         assert.equal(fixture.active.baseBranch, expected);
         assert.equal(fixture.plan.baseBranch, expected);
         assert.equal(fixture.base, expected);
         assert.equal(fixture.preference, expected);
-        assert.equal(fixture.session.isIdle(), true);
         assert.equal(scans, { success: 7, failure: 4, deleted: 3 }[outcome]);
         if (outcome === 'success') assert.equal(fixture.plan.targetCommit, 'after');
     });

@@ -103,11 +103,9 @@ for (const scenario of ['alone', 'clear before discovery', 'preserve clear', 'sw
             await wait.entered;
             await ui.command('reviewUncommitted');
         }
-        const deferredRestore = late();
         wait.release();
         await clicked;
         await firstRestore.result;
-        if (scenario === 'cancel dialog') await (await deferredRestore).result;
         const plan = ui.provider.getDiffPlan();
         if (scenario === 'alone' || scenario === 'cancel dialog') {
             assert.equal(plan.reviewId, saved.id);

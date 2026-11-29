@@ -21,7 +21,7 @@ for (const secondCheckout of [false, true]) {
             if (plan.targetBranch === 'other' && secondCheckout) await second.wait();
             return original.call(this, plan, ...args);
         });
-        const open = observe(t, 'session/reviewSession', 'ReviewSession', 'reviewActiveBranch');
+        const open = observe(t, 'session/reviewSession', 'ReviewSession', 'openMode');
         const activating = ui.activate();
         await first.entered;
         repo.git('switch', 'other');
@@ -77,8 +77,8 @@ for (const scenario of ['clear', 'explicit', 'retry']) {
             return original.call(this, plan, ...args);
         });
         const restore = observe(t, 'session/reviewSession', 'ReviewSession', 'restoreLate');
-        const open = observe(t, 'session/reviewSession', 'ReviewSession', 'reviewActiveBranch');
-        const awaitRetry = observe(t, 'session/reviewSession', 'ReviewSession', 'awaitRetry');
+        const open = observe(t, 'session/reviewSession', 'ReviewSession', 'openMode');
+        const awaitRetry = observe(t, 'session/requestScheduler', 'Ownership', 'delay');
         await ui.activate();
         const restoring = restore();
         const retryPending = awaitRetry();

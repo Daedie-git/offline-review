@@ -208,10 +208,8 @@ test('production transition coordinator retries in-process comment mutations and
     const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
     const resolver = new ReviewAnchorResolver(gitService, storage);
     const coordinator = new ReviewTransitionCoordinator(storage);
-    const generation = coordinator.beginTransition();
     const preparing = coordinator.prepareStable({
-        generation,
-        reviewId: review.id,
+        isCurrent: () => true,        reviewId: review.id,
         worktreeRoot: workspace,
         prepare: () => resolver.prepare(plan, [{ status: 'modified', filePath: 'file.ts' }]),
     });
@@ -264,9 +262,8 @@ test('production transition coordinator retries source and watcher dirtiness and
     const sourceReady = new Promise(resolve => { sourceStarted = resolve; });
     const sourceBlocked = new Promise(resolve => { releaseSource = resolve; });
     let sourceCalls = 0;
-    const sourceGeneration = coordinator.beginTransition();
     const sourcePreparation = coordinator.prepareStable({
-        generation: sourceGeneration,
+        isCurrent: () => true,
         reviewId: review.id,
         worktreeRoot: workspace,
         prepare: async () => {
@@ -296,9 +293,8 @@ test('production transition coordinator retries source and watcher dirtiness and
     const watcherReady = new Promise(resolve => { watcherStarted = resolve; });
     const watcherBlocked = new Promise(resolve => { watcherRelease = resolve; });
     let watcherCalls = 0;
-    const watcherGeneration = coordinator.beginTransition();
     const watcherPreparation = coordinator.prepareStable({
-        generation: watcherGeneration,
+        isCurrent: () => true,
         reviewId: review.id,
         prepare: async () => {
             watcherCalls++;
@@ -331,9 +327,9 @@ test('production transition coordinator retries source and watcher dirtiness and
     let oldStarted;
     const oldReady = new Promise(resolve => { oldStarted = resolve; });
     const oldBlocked = new Promise(resolve => { releaseOld = resolve; });
-    const oldGeneration = coordinator.beginTransition();
+    const oldOwner = new AbortController();
     const old = coordinator.prepareStable({
-        generation: oldGeneration,
+        isCurrent: () => !oldOwner.signal.aborted,
         reviewId: review.id,
         prepare: async () => {
             oldStarted();
@@ -342,9 +338,9 @@ test('production transition coordinator retries source and watcher dirtiness and
         },
     });
     await oldReady;
-    const latestGeneration = coordinator.beginTransition();
+    oldOwner.abort();
     const latest = await coordinator.prepareStable({
-        generation: latestGeneration,
+        isCurrent: () => true,
         reviewId: newerReview.id,
         prepare: async () => 'latest-plan',
     });
@@ -353,9 +349,8 @@ test('production transition coordinator retries source and watcher dirtiness and
     assert.equal(latest.value, 'latest-plan');
     assert.equal((await old).status, 'superseded');
 
-    const noisyGeneration = coordinator.beginTransition();
     const noisy = await coordinator.prepareStable({
-        generation: noisyGeneration,
+        isCurrent: () => true,
         reviewId: review.id,
         worktreeRoot: workspace,
         maxAttempts: 3,
@@ -1161,7 +1156,7 @@ function staleReloadSession(activeReview) {
         fileDecorationProvider: { refresh() {} },
         gitFileContentProvider: { refreshAllWorkingTree: root => state.contentRefreshes.push(root) },
     });
-    return { session, state, transitionCoordinator };
+    return { session, state };
 }
 
 const ticks = async (count = 5) => {
@@ -1170,37 +1165,35 @@ const ticks = async (count = 5) => {
     }
 };
 
-test('a stale reload refreshes only the applied plan\'s comments and claims no generation', async () => {
+test('a stale reload refreshes only the applied plan\'s comments', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
-    const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
-    const generation = transitionCoordinator.currentGeneration;
+    const { session, state } = staleReloadSession({ id: 'review-a' });
     session.markCommentsStale('review-a');
     await ticks();
     assert.equal(state.applied.length, 1);
     assert.deepEqual(state.loaded, [state.plan], 'threads reload against the same plan object');
-    assert.equal(transitionCoordinator.currentGeneration, generation, 'no pending switch can be superseded');
     session.dispose();
 });
 
 test('a stale reload that races a transition retries, and drops once another review is active', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
-    const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
+    const { session, state } = staleReloadSession({ id: 'review-a' });
     let release;
     state.nextPrepare = () => new Promise(resolve => { release = () => resolve({}); });
     session.markCommentsStale('review-a');
     await ticks();
-    transitionCoordinator.beginTransition(); // the user switches to B (or anything else moves)
+    let finishRequest;
+    const request = session.scheduler.run(undefined, () => new Promise(resolve => { finishRequest = resolve; }));
     state.nextPrepare = undefined;
     release();
     await ticks();
     assert.equal(state.applied.length, 0, 'a reload that raced a transition does not publish');
 
-    await new Promise(resolve => setTimeout(resolve, 230));
-    assert.equal(state.applied.length, 0, 'while B is unsettled the reload waits, without polling');
-    session.settleTransition(transitionCoordinator.currentGeneration); // B failed; A stays applied
+    assert.equal(state.prepares, 1, 'while B is unsettled the reload waits, without polling');
+    finishRequest('failed'); // B failed; A stays applied
+    await request;
     await ticks();
     assert.equal(state.applied.length, 1, 'the deferred reload publishes once the request settles');
-    assert.ok(transitionCoordinator.currentGeneration >= 1);
 
     session.markCommentsStale('review-a');
     state.active = { id: 'review-b' };
@@ -1229,12 +1222,11 @@ test('a stale reload whose comments revision moved during the read retries', asy
 
 test('a disposed session starts and publishes no stale reloads', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
-    const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
+    const { session, state } = staleReloadSession({ id: 'review-a' });
     let release;
     state.nextPrepare = () => new Promise(resolve => { release = () => resolve({}); });
     session.markCommentsStale('review-a');
     await ticks();
-    transitionCoordinator.beginTransition();
     session.dispose();
     release();
     await new Promise(resolve => setTimeout(resolve, 230));
@@ -1280,18 +1272,16 @@ test('a stale reload whose read fails does not retry in a loop', async () => {
 
 test('a stale uncommitted review reloads in place and refreshes its open documents', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
-    const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
+    const { session, state } = staleReloadSession({ id: 'review-a' });
     state.plan = { kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload' };
-    const generation = transitionCoordinator.currentGeneration;
     session.markCommentsStale('review-a');
     await ticks();
     assert.equal(state.applied.length, 1);
     assert.deepEqual(state.contentRefreshes, ['/tmp/offline-review-stale-reload']);
-    assert.equal(transitionCoordinator.currentGeneration, generation, 'no transition, no registry write');
     session.dispose();
 });
 
-test('a detached checkout in branch mode leaves the session idle', () => {
+test('a detached checkout in branch mode does not block comment reload', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
     const { session, state } = staleReloadSession({ id: 'review-a', mode: 'branch' });
     session.gitService.isLocalWorktreeSelected = () => true;
@@ -1300,7 +1290,8 @@ test('a detached checkout in branch mode leaves the session idle', () => {
     session.gitFileContentProvider.refreshAllWorkingTree = () => {};
     assert.ok(state.active);
     session.handleCheckoutChanged({ previousBranch: 'feature', branch: undefined });
-    assert.equal(session.isIdle(), true, 'its reservation is settled, so background refreshes are not blocked');
+    await session.markCommentsStale('review-a');
+    assert.equal(state.applied.length, 1);
     session.dispose();
 });
 
@@ -1308,7 +1299,7 @@ test('a stale notice already shown by a later apply does not reload again', asyn
     installVscodeMock('/tmp/offline-review-stale-reload');
     const { session, state } = staleReloadSession({ id: 'review-a' });
     state.revision = 3;
-    session.noteCommentsApplied('review-a', 3); // e.g. Refresh Files published it
+    session.appliedCommentsRevisions.set('review-a', 3); // e.g. Refresh Files published it
     session.markCommentsStale('review-a');
     await ticks();
     assert.equal(state.prepares, 0);
@@ -1345,8 +1336,8 @@ test('a failed stale read keeps a newer notice that arrived while it ran', async
     session.markCommentsStale('review-a');
     await ticks();
     state.revision++; // a second external reply bumps the comments revision
-    session.markCommentsStale('review-a');
     state.nextPrepare = undefined;
+    session.markCommentsStale('review-a');
     fail();
     await new Promise(resolve => setTimeout(resolve, 230));
     assert.equal(state.prepares, 2);
@@ -1390,7 +1381,7 @@ test('an uncommitted reload whose file-list check fails still shows the comment 
 
 test('a stale worktree reload that finds a newer switch completed does not reapply the old review', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
-    const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
+    const { session, state } = staleReloadSession({ id: 'review-a' });
     state.plan = {
         kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload',
         branch: 'feature', headCommit: 'a'.repeat(40),
@@ -1404,10 +1395,11 @@ test('a stale worktree reload that finds a newer switch completed does not reapp
     session.markCommentsStale('review-a');
     await ticks();
     // The user switches to B and that switch completes while Git is scanning.
-    const generation = transitionCoordinator.beginTransition();
-    state.active = { id: 'review-b' };
-    state.plan = { kind: 'branch', reviewId: 'review-b' };
-    session.settleTransition(generation);
+    await session.scheduler.run(undefined, async () => {
+        state.active = { id: 'review-b' };
+        state.plan = { kind: 'branch', reviewId: 'review-b' };
+        return 'applied';
+    });
     finishScan();
     await ticks();
     assert.deepEqual(transitions, []);

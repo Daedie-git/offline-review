@@ -1753,10 +1753,8 @@ test('ReviewSession is testable in isolation: a detached checkout clears an unco
         gitFileContentProvider: { refreshAllWorkingTree: record('content.refresh') },
     });
     try {
-        const generationBefore = transitionCoordinator.currentGeneration;
         session.handleCheckoutChanged({ previousBranch: 'feature', branch: undefined });
         await new Promise(resolve => setImmediate(resolve));
-        assert.ok(transitionCoordinator.currentGeneration > generationBefore, 'in-flight work is superseded');
         assert.ok(calls.includes('deactivate'));
         assert.ok(calls.includes('files.clear'));
         assert.equal(warnings.length, 1);
@@ -1808,7 +1806,7 @@ function bugFixSession(overrides = {}) {
         ...overrides.registry,
     };
     const session = new ReviewSession({
-        gitService: { getCurrentBranch: async () => 'feature', ...overrides.gitService },
+        gitService: { getCurrentBranch: async () => 'feature', getSelectedWorktreeRoot: () => '/r', ...overrides.gitService },
         reviewRegistry: registry,
         storageService: {},
         transitionCoordinator: new ReviewTransitionCoordinator({ getReviewRevision: () => 0 }),
@@ -1821,13 +1819,18 @@ function bugFixSession(overrides = {}) {
         fileDecorationProvider: { refresh() {} },
         gitFileContentProvider: {},
     });
-    session.reviewActiveBranch = async options => { calls.push(['branch', options]); return overrides.branchResult ?? 'applied'; };
-    session.reviewUncommitted = async options => { calls.push(['uncommitted', options]); return 'applied'; };
-    session.transitionToReview = async (review, options) => {
+    session.openMode = async (mode, options) => { calls.push([mode, options]); return overrides.branchResult ?? 'applied'; };
+    session.prepareAndApply = async (review, options) => {
         calls.push(['transition', review.id, options]);
-        return overrides.transitionResult ?? true;
+        return overrides.transitionResult ?? 'applied';
     };
     return { session, calls, registry };
+}
+
+function parkRequest(session) {
+    let finish;
+    const result = session.scheduler.run(undefined, () => new Promise(resolve => { finish = resolve; }));
+    return { result, finish: () => finish('failed') };
 }
 
 test('first use opens the default review mode instead of an empty Changed Files tree', async () => {
@@ -1847,7 +1850,7 @@ test('a failed restore keeps the saved review so Refresh can retry it', async ()
     const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
     const { session, calls, registry } = bugFixSession({
         registry: { active: saved },
-        transitionResult: false,
+        transitionResult: 'failed',
     });
     await session.restore();
     assert.equal(registry.active, saved);
@@ -1858,7 +1861,7 @@ test('selecting a base in branch mode applies it to the Changed Files view', () 
     installVscodeMock('/tmp/offline-review-base-select');
     const branch = bugFixSession({ registry: { mode: 'branch' } });
     branch.session.handleBaseSelected();
-    assert.deepEqual(branch.calls, [['branch', undefined]]);
+    assert.deepEqual(branch.calls, [['branch', {}]]);
     const uncommitted = bugFixSession({ registry: { mode: 'uncommitted' } });
     uncommitted.session.handleBaseSelected();
     assert.deepEqual(uncommitted.calls, [], 'the base does not apply to uncommitted reviews');
@@ -1976,12 +1979,12 @@ test('a ref check waits while a user request is unsettled, and survives a delete
         },
         changedFilesProvider: { getDiffPlan: () => plan },
     });
-    const coordinator = session.transitionCoordinator;
-    coordinator.beginTransition(); // e.g. the user clicked Uncommitted
+    const request = parkRequest(session);
     session.handleRepositoryStateChanged();
     await new Promise(resolve => setTimeout(resolve, 560));
     assert.deepEqual(calls, [], 'no generation is reserved over the pending request');
-    session.settleTransition(coordinator.currentGeneration);
+    request.finish();
+    await request.result;
     await new Promise(resolve => setTimeout(resolve, 560));
     assert.deepEqual(calls, [['transition', 'r', { showError: false, persistSelection: false }]],
         'the surviving endpoint is followed even though the other was deleted');
@@ -1992,13 +1995,20 @@ test('a superseded restore does not clear the review that superseded it', async 
     installVscodeMock('/tmp/offline-review-restore-superseded');
     const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
     const { session, calls } = bugFixSession({ registry: { active: saved } });
-    session.transitionToReview = async () => {
-        session.transitionCoordinator.beginTransition(); // the user switched meanwhile
-        return false;
-    };
+    let release;
+    let applied;
+    session.prepareAndApply = () => new Promise(resolve => { release = resolve; });
+    session.changedFilesProvider.getDiffPlan = () => applied;
+    const stale = session.restore();
+    await session.scheduler.run(undefined, async () => {
+        applied = { reviewId: 'new' };
+        return 'applied';
+    });
+    release('failed');
     let cleared = 0;
     session.clearReviewUi = async () => { cleared++; };
-    await session.restore();
+    assert.equal(await stale, 'superseded');
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(cleared, 0);
     assert.ok(!calls.includes('deactivate'));
 });
@@ -2007,8 +2017,8 @@ test('Refresh retries the saved review when no comparison is applied', async () 
     installVscodeMock('/tmp/offline-review-refresh-retry');
     const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
     const { session, calls } = bugFixSession({ registry: { active: saved } });
-    assert.equal(await session.retryActiveReview(), true);
-    assert.deepEqual(calls, [['transition', 'saved', undefined]]);
+    assert.equal(await session.refreshFiles(), 'applied');
+    assert.deepEqual(calls, [['transition', 'saved', { showError: true }]]);
 });
 
 test('first use ends with the first registry change, so a cleared review is not recreated', async () => {
@@ -2028,10 +2038,12 @@ test('reselecting the shown base cancels a base change that is still pending', a
     const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
     const { session, calls } = bugFixSession({ registry: { active: saved } });
     session.getOrCreateBranchReview = async base => ({ ...saved, id: base, baseBranch: base });
-    session.transitionCoordinator.beginTransition(); // origin/main is still preparing
+    const older = parkRequest(session);
     session.branchSelectorProvider.getSourceBranch = () => 'main';
     await session.handleBaseSelected();
-    assert.deepEqual(calls, [['transition', 'main', {}]], 'the latest choice reserves the winning generation');
+    assert.equal(await older.result, 'superseded');
+    older.finish();
+    assert.deepEqual(calls, [['transition', 'main', {}]]);
 });
 
 test('a base change that cannot be applied puts the selector back on the shown base', async () => {
@@ -2051,22 +2063,21 @@ test('a base change that cannot be applied puts the selector back on the shown b
 
 test('a late repository open does not replace a comparison the user already has', async () => {
     installVscodeMock('/tmp/offline-review-late-restore');
+    let plan = { kind: 'worktree', reviewId: 'kept' };
     const { session, calls } = bugFixSession({
-        registry: { firstUse: false },
-        changedFilesProvider: { getDiffPlan: () => ({ kind: 'worktree', reviewId: 'kept' }) },
+        registry: { firstUse: true },
+        changedFilesProvider: { getDiffPlan: () => plan },
     });
-    let restored = 0;
-    session.restore = async () => { restored++; };
     await session.restoreLate();
-    assert.equal(restored, 0, 'an established comparison (even after Clear) stays');
-    session.changedFilesProvider.getDiffPlan = () => undefined;
-    session.transitionCoordinator.beginTransition(); // a user request is in flight
-    await session.restoreLate();
-    assert.equal(restored, 0, 'an in-flight user request wins');
-    session.settleTransition(session.transitionCoordinator.currentGeneration);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(restored, 1, 'the deferred restore runs once that request settles');
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, [], 'an established comparison (even after Clear) stays');
+    plan = undefined;
+    const request = parkRequest(session);
+    const restore = session.restoreLate();
+    assert.deepEqual(calls, [], 'an in-flight user request wins');
+    request.finish();
+    await restore;
+    assert.deepEqual(calls, [['branch', { quiet: true }]], 'restore runs once that request settles');
+    session.dispose();
 });
 
 test('a ref check deferred by a pending request runs when that request settles', async () => {
@@ -2092,11 +2103,12 @@ test('a ref check deferred by a pending request runs when that request settles',
     });
     session.handleRepositoryStateChanged();
     await new Promise(resolve => setTimeout(resolve, 520));
-    const generation = session.transitionCoordinator.beginTransition(); // a dialog opens...
+    const request = parkRequest(session); // a dialog opens...
     release();
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls, [], 'the outdated lookup is discarded');
-    session.settleTransition(generation); // ...and is cancelled
+    request.finish(); // ...and is cancelled
+    await request.result;
     await new Promise(resolve => setTimeout(resolve, 560));
     assert.deepEqual(calls, [['transition', 'r', { showError: false, persistSelection: false }]], 'the notice was kept');
     session.dispose();
@@ -2115,10 +2127,12 @@ test('a superseded base selection that fails leaves the newer selection alone', 
     });
     const older = session.handleBaseSelected();
     await new Promise(resolve => setImmediate(resolve));
-    session.transitionCoordinator.beginTransition(); // the user picked origin/main meanwhile
+    const newer = parkRequest(session); // the user picked origin/main meanwhile
     shownBase = 'origin/main';
     failLookup();
     await older;
+    newer.finish();
+    await newer.result;
     assert.equal(shownBase, 'origin/main');
 });
 
@@ -2127,7 +2141,7 @@ test('a base whose comparison cannot be prepared puts the selector back on the s
     const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
     const { session } = bugFixSession({
         registry: { active: saved },
-        transitionResult: false,
+        transitionResult: 'failed',
         changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', baseBranch: 'main' }) },
     });
     let shownBase;
@@ -2140,15 +2154,14 @@ test('a base whose comparison cannot be prepared puts the selector back on the s
 
 test('a late repository open during a dialog restores once the dialog is cancelled', async () => {
     installVscodeMock('/tmp/offline-review-late-cancel');
-    const { session } = bugFixSession();
-    let restored = 0;
-    session.restore = async () => { restored++; };
-    const generation = session.transitionCoordinator.beginTransition(); // dialog open
-    await session.restoreLate();
-    assert.equal(restored, 0);
-    session.settleTransition(generation); // cancelled
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(restored, 1);
+    const { session, calls } = bugFixSession({ registry: { firstUse: true } });
+    const request = parkRequest(session);
+    const restoring = session.restoreLate();
+    assert.deepEqual(calls, []);
+    request.finish();
+    await restoring;
+    assert.deepEqual(calls, [['branch', { quiet: true }]]);
+    session.dispose();
 });
 
 test('rolling back a failed base restores the preference only if it is still that base', async () => {
@@ -2181,11 +2194,13 @@ test('a HEAD refresh that a review switch overtook is discarded', async () => {
     const refreshing = session.handleHeadChanged();
     await new Promise(resolve => setImmediate(resolve));
     // The user switches to the branch review while Git answers.
-    session.transitionCoordinator.beginTransition();
+    const switching = parkRequest(session);
     registry.active = { id: 'b', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
     answerBranch();
     await refreshing;
     assert.deepEqual(calls, []);
+    session.dispose();
+    switching.finish();
 });
 
 test('a HEAD change during a pending request is handled once that request settles', async () => {
@@ -2195,11 +2210,11 @@ test('a HEAD change during a pending request is handled once that request settle
         registry: { active: uncommitted },
         gitService: { isLocalWorktreeSelected: () => true, getCurrentBranch: async () => 'feature', isCheckoutAt: async () => false },
     });
-    const generation = session.transitionCoordinator.beginTransition(); // a checkout prompt is open
-    await session.handleHeadChanged();
+    const request = parkRequest(session); // a checkout prompt is open
+    const refreshing = session.handleHeadChanged();
     assert.deepEqual(calls, [], 'no transition is reserved over the pending request');
-    session.settleTransition(generation); // the prompt is cancelled
-    await new Promise(resolve => setTimeout(resolve, 10));
+    request.finish(); // the prompt is cancelled
+    await refreshing;
     assert.deepEqual(calls, [['transition', 'u', { persistSelection: false }]]);
 });
 
@@ -2217,9 +2232,8 @@ test('a mode switch whose first Git lookup fails does not leave the session busy
         fileDecorationProvider: {}, gitFileContentProvider: {},
     });
     assert.equal(await session.reviewUncommitted({ quiet: true }), 'failed', 'a quiet caller gets a result, not a rejection');
-    assert.equal(session.isIdle(), true);
-    await session.activateReviewFromUi({ id: 'u', mode: 'uncommitted', branch: 'feature' });
-    assert.equal(session.isIdle(), true);
+    assert.equal(await session.activateReviewFromUi({ id: 'u', mode: 'uncommitted', branch: 'feature' }), 'failed');
+    assert.equal(await session.scheduler.enqueue('check', async () => 'applied'), 'applied');
     session.dispose();
 });
 
@@ -2287,9 +2301,11 @@ test('a superseded lookup failure leaves the newer review alone', async () => {
     });
     const older = session.reviewUncommitted({ quiet: true });
     await new Promise(resolve => setImmediate(resolve));
-    coordinator.beginTransition(); // the user's newer request
-    failLookup();
+    const newer = parkRequest(session);
     assert.equal(await older, 'superseded');
+    failLookup();
+    newer.finish();
+    await newer.result;
     session.dispose();
 });
 
@@ -2309,11 +2325,13 @@ test('a HEAD check that a switch overtook during its last Git read does not repu
     });
     const handling = session.handleHeadChanged();
     await new Promise(resolve => setTimeout(resolve, 5));
-    session.transitionCoordinator.beginTransition(); // switch to B starts and wins
+    const switching = parkRequest(session); // switch to B starts and wins
     registry.active = { id: 'b', mode: 'uncommitted', branch: 'feature' };
     answer();
     await handling;
     assert.deepEqual(calls, []);
+    session.dispose();
+    switching.finish();
 });
 
 test('a worktree plan with the same HEAD but different files is rebuilt on a HEAD change', async () => {
@@ -2354,64 +2372,20 @@ test('a retrying switch whose target was deleted settles and reports failure', a
     const coordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
     let exists = true;
     const session = new ReviewSession({
-        gitService: {}, reviewRegistry: { getReviewById: () => (exists ? { id: 'b' } : undefined) },
+        gitService: { getSelectedWorktreeRoot: () => '/r' },
+        reviewRegistry: { getReviewById: () => (exists ? { id: 'b' } : undefined) },
         storageService: {}, transitionCoordinator: coordinator,
         reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
         branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},
         fileDecorationProvider: {}, gitFileContentProvider: {},
     });
-    coordinator.prepareStable = async () => ({ status: 'retry', attempts: 3 });
-    const generation = coordinator.beginTransition();
-    assert.equal(await session.transitionToReview({ id: 'b', mode: 'branch' }, {}, generation), 'pending');
-    const final = session.awaitRetry(generation);
-    exists = false; // deleted through the Reviews view before the retry fires
-    assert.equal(await final, false);
-    assert.equal(session.isIdle(), true);
-    session.dispose();
-});
-
-test('a base change that fails on its delayed retry still rolls the selector back', async () => {
-    installVscodeMock('/tmp/offline-review-retry-rollback');
-    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
-    const { session } = bugFixSession({
-        registry: { active: saved },
-        changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', baseBranch: 'main' }) },
-    });
-    let shownBase;
-    session.branchSelectorProvider.getSourceBranch = () => 'next';
-    session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
-    session.getOrCreateBranchReview = async base => ({ ...saved, id: base, baseBranch: base });
-    session.transitionToReview = async () => 'pending';
-    session.awaitRetry = async () => false; // the retry failed
-    await session.handleBaseSelected();
-    assert.equal(shownBase, 'main');
-});
-
-test('a base change survives a second retry of the same request', async () => {
-    installVscodeMock('/tmp/offline-review-retry-twice');
-    const { ReviewSession } = built('session/reviewSession');
-    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
-    const coordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
-    const session = new ReviewSession({
-        gitService: {}, reviewRegistry: { getReviewById: () => ({ id: 'b' }) },
-        storageService: {}, transitionCoordinator: coordinator,
-        reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
-        branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},
-        fileDecorationProvider: {}, gitFileContentProvider: {},
-    });
-    let batches = 0;
-    coordinator.prepareStable = async () => {
-        batches++;
-        return batches < 3 ? { status: 'retry', attempts: 3 } : { status: 'superseded', attempts: 1 };
-    };
-    const generation = coordinator.beginTransition();
-    assert.equal(await session.transitionToReview({ id: 'b', mode: 'branch' }, {}, generation), 'pending');
-    let resolved;
-    session.awaitRetry(generation).then(value => { resolved = value; });
-    await new Promise(resolve => setTimeout(resolve, 130)); // first retry: retries again
-    assert.equal(resolved, undefined, 'rescheduling the same request keeps its waiter');
-    await new Promise(resolve => setTimeout(resolve, 130));
-    assert.equal(resolved, false, 'only the terminal result resolves it');
+    let retrying;
+    const scheduled = new Promise(resolve => { retrying = resolve; });
+    coordinator.prepareStable = async () => { retrying(); return { status: 'retry', attempts: 3 }; };
+    const final = session.transitionToReview({ id: 'b', mode: 'branch' });
+    await scheduled;
+    exists = false; // deleted before the retry fires
+    assert.equal(await final, 'failed');
     session.dispose();
 });
 
@@ -2435,10 +2409,9 @@ test('a checkout during the first-use open opens the new branch instead of clear
     session.gitFileContentProvider.refreshAllWorkingTree = () => {};
     let finishFirstOpen;
     let opens = 0;
-    delete session.reviewActiveBranch; // use the real, tracked mode open
-    session.openReviewForCurrentBranch = options => {
+    session.openMode = (mode, options) => {
         opens++;
-        calls.push(['branch', options]);
+        calls.push([mode, options]);
         return opens === 1
             ? new Promise(resolve => { finishFirstOpen = () => resolve('superseded'); })
             : Promise.resolve('applied');
@@ -2458,9 +2431,8 @@ function firstUseCheckoutSession() {
     session.gitService.getSelectedWorktreeRoot = () => '/tmp/offline-review-first-use';
     session.gitFileContentProvider.refreshAllWorkingTree = () => {};
     const pending = [];
-    delete session.reviewActiveBranch; // use the real, tracked mode open
-    session.openReviewForCurrentBranch = options => {
-        context.calls.push(['branch', options]);
+    session.openMode = (mode, options) => {
+        context.calls.push([mode, options]);
         return new Promise(resolve => pending.push(resolve));
     };
     return { ...context, pending };
@@ -2471,7 +2443,8 @@ test('a checkout after Clear All during the first-use open does not recreate a r
     const { session, calls, pending } = firstUseCheckoutSession();
     const restoring = session.restore();
     await new Promise(resolve => setImmediate(resolve));
-    await session.clearReviewUi(undefined, true); // Clear All keeps the comparison, ends first use
+    session.reviewRegistry.firstUse = false; // Clear All updated the registry.
+    await session.clearReviewUi(undefined, true);
     session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' });
     pending[0]('superseded');
     await restoring;
@@ -2498,131 +2471,8 @@ test('a checkout during an explicit, still-preparing Active branch request resta
     session.reviewRegistry.firstUse = false;
     const clicked = session.reviewActiveBranch(); // explicit, not quiet
     session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' });
-    assert.deepEqual(calls.filter(call => Array.isArray(call)), [['branch', {}], ['branch', { quiet: false }]]);
+    assert.deepEqual(calls.filter(call => Array.isArray(call)), [['branch', {}], ['branch', {}]]);
     pending[0]('superseded');
     pending[1]('applied');
     await clicked;
-});
-
-test('deleting the review a pending open targets stops a checkout from recreating it', async () => {
-    installVscodeMock('/tmp/offline-review-delete-pending');
-    const { session, calls } = firstUseCheckoutSession();
-    session.reviewRegistry.firstUse = false;
-    session.openReviewForCurrentBranch = (options, _label, _find, _describe, noteTarget) => {
-        calls.push(['branch', options]);
-        noteTarget('review-a');
-        return new Promise(() => {}); // still preparing
-    };
-    void session.reviewActiveBranch();
-    await new Promise(resolve => setImmediate(resolve));
-    session.cancelPendingOpenFor('review-a'); // Delete in the Reviews view
-    let cleared = 0;
-    session.clearReviewUi = async () => { cleared++; };
-    session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' });
-    assert.equal(calls.filter(call => Array.isArray(call)).length, 1, 'no restart for the deleted review');
-    assert.equal(cleared, 1);
-});
-
-test('a worktree refresh superseded by an explicit open does not retry over it', async () => {
-    installVscodeMock('/tmp/offline-review-worktree-click');
-    const { session, registry } = bugFixSession({
-        registry: { active: { id: 'b', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' } },
-        changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', worktreeRoot: '/local' }) },
-    });
-    registry.getActiveMode = () => 'branch';
-    session.gitService.getSelectedWorktreeRoot = () => '/linked';
-    session.branchSelectorProvider.refresh = () => {};
-    let branchOpens = 0;
-    session.reviewActiveBranch = async () => {
-        branchOpens++;
-        session.pendingOpen = { owner: 99, mode: 'uncommitted', quiet: false }; // the user clicked Uncommitted
-        return 'superseded';
-    };
-    await session.handleWorktreeSelectionChanged();
-    assert.equal(branchOpens, 1);
-});
-
-test('a worktree refresh superseded by a background refresh still retries', async () => {
-    installVscodeMock('/tmp/offline-review-worktree-save');
-    const { session, registry } = bugFixSession({
-        registry: { active: { id: 'u', mode: 'uncommitted', branch: 'feature' } },
-        changedFilesProvider: { getDiffPlan: () => ({ kind: 'worktree', worktreeRoot: '/local' }) },
-    });
-    registry.getActiveMode = () => 'uncommitted';
-    session.gitService.getSelectedWorktreeRoot = () => '/linked';
-    session.branchSelectorProvider.refresh = () => {};
-    let opens = 0;
-    let appliedRoot = '/local';
-    session.changedFilesProvider.getDiffPlan = () => ({ kind: 'worktree', worktreeRoot: appliedRoot });
-    const runScenario = async saveRefreshApplies => {
-        opens = 0;
-        appliedRoot = '/local';
-        session.reviewUncommitted = async () => {
-            opens++;
-            if (opens === 1) {
-                // A save refresh takes over and ends, applying the selected root or not.
-                const done = Promise.resolve().then(() => {
-                    if (saveRefreshApplies) { appliedRoot = '/linked'; }
-                    session.pendingOpen = undefined;
-                });
-                session.pendingOpen = { owner: 99, mode: 'uncommitted', quiet: true, done };
-                return 'superseded';
-            }
-            return 'applied';
-        };
-        await session.handleWorktreeSelectionChanged();
-    };
-    await runScenario(false);
-    assert.equal(opens, 2, 'a failed background refresh: retry so the selection stays authoritative');
-    await runScenario(true);
-    assert.equal(opens, 1, 'a successful background refresh: no redundant retry');
-});
-
-test('a worktree switch waits through successive background refreshes and stops after dispose', async () => {
-    installVscodeMock('/tmp/offline-review-worktree-chain');
-    const { session, registry } = bugFixSession({
-        registry: { active: { id: 'u', mode: 'uncommitted', branch: 'feature' } },
-    });
-    registry.getActiveMode = () => 'uncommitted';
-    session.gitService.getSelectedWorktreeRoot = () => '/linked';
-    session.branchSelectorProvider.refresh = () => {};
-    let appliedRoot = '/local';
-    session.changedFilesProvider.getDiffPlan = () => ({ kind: 'worktree', worktreeRoot: appliedRoot });
-    let opens = 0;
-    session.reviewUncommitted = async () => {
-        opens++;
-        // Save 1 takes over; when it ends, save 2 is still running and applies /linked.
-        const second = new Promise(resolve => setTimeout(resolve, 10)).then(() => {
-            appliedRoot = '/linked';
-            session.pendingOpen = undefined;
-        });
-        const first = Promise.resolve().then(() => {
-            session.pendingOpen = { owner: 101, mode: 'uncommitted', quiet: true, done: second };
-        });
-        session.pendingOpen = { owner: 100, mode: 'uncommitted', quiet: true, done: first };
-        return 'superseded';
-    };
-    await session.handleWorktreeSelectionChanged();
-    assert.equal(opens, 1, 'no retry: the second refresh applied the selected root');
-
-    opens = 0;
-    appliedRoot = '/local';
-    let release;
-    session.reviewUncommitted = async () => {
-        opens++;
-        session.pendingOpen = {
-            owner: 102, mode: 'uncommitted', quiet: true,
-            done: new Promise(resolve => { release = resolve; }),
-        };
-        return 'superseded';
-    };
-    let cleared = 0;
-    session.clearReviewUi = async () => { cleared++; };
-    const switching = session.handleWorktreeSelectionChanged();
-    await new Promise(resolve => setImmediate(resolve));
-    session.dispose();
-    release();
-    await switching;
-    assert.equal(opens, 1, 'no new scan after dispose');
-    assert.equal(cleared, 0, 'nothing is cleared or deactivated after dispose');
 });

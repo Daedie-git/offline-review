@@ -324,10 +324,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(...registerReviewCommands({
         extensionUri: context.extensionUri,
         session,
-        gitService,
         reviewRegistry,
         storageService,
-        transitionCoordinator,
         changedFilesProvider,
         changedFilesTreeView,
         commentController,
@@ -335,7 +333,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         reviewsProvider,
         reviewCommentsProvider,
         fileDecorationProvider,
-        gitFileContentProvider,
     }));
 
     context.subscriptions.push(...registerCommentCommands({
