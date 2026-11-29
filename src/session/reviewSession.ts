@@ -694,12 +694,17 @@ export class ReviewSession implements vscode.Disposable {
     private async refreshMovedBranchReview(work: Work): Promise<RequestResult> {
         const active = this.reviewRegistry.getActiveReview();
         const plan = this.changedFilesProvider.getDiffPlan();
-        if (active?.mode === 'uncommitted' && plan?.kind === 'worktree' && plan.reviewId === active.id) {
+        if (active?.mode === 'uncommitted' && plan?.kind === 'worktree' && plan.reviewId === active.id
+            // Only linked checkouts: the local one has checkout and HEAD
+            // notices (whose follow path honours deletion exclusions).
+            && !this.gitService.isLocalWorktreeSelected()) {
             // A linked checkout sends no checkout or HEAD notices here, only
             // status: verify it like a branch plan's endpoints.
-            const stillCurrent = await this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
+            const state = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
             if (!this.ownsComparison(work, active, plan)) return 'superseded';
-            if (stillCurrent) return 'applied';
+            // Rebuild only on a confirmed move: an unreadable checkout keeps
+            // the plan (and open diffs) as they are until the next notice.
+            if (state !== 'moved') return 'applied';
             return this.followWorktreeCheckout(work, active, plan.worktreeRoot);
         }
         if (active?.mode !== 'branch' || plan?.kind !== 'branch' || plan.reviewId !== active.id) return 'applied';

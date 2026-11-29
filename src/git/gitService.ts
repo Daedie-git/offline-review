@@ -498,6 +498,25 @@ export class GitService {
     }
 
     /** Whether `worktreeRoot` still has `branch` checked out at `headCommit`. */
+    /**
+     * Like isCheckoutAt, but says 'unknown' when Git could not be read, so a
+     * transient failure is not mistaken for a moved checkout.
+     */
+    async checkoutState(
+        worktreeRoot: string,
+        branch: string,
+        headCommit: string
+    ): Promise<'match' | 'moved' | 'unknown'> {
+        try {
+            return await this.getCurrentBranchAt(worktreeRoot, true) === branch
+                && await this.resolveCommit('HEAD', worktreeRoot) === headCommit
+                ? 'match'
+                : 'moved';
+        } catch {
+            return 'unknown';
+        }
+    }
+
     async isCheckoutAt(worktreeRoot: string, branch: string, headCommit: string): Promise<boolean> {
         try {
             return await this.getCurrentBranchAt(worktreeRoot, true) === branch

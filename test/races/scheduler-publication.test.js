@@ -233,3 +233,62 @@ test('steady status notices cannot postpone the refresh that corrects a moved ba
         clearInterval(timer);
     }
 });
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+test('an inactive uncommitted review deleted during its checkout follow stays deleted', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry } = seedRegistry(t, repo);
+    const saved = await registry.createUncommittedReview('main', false);
+    await ui.activate();
+    await ui.command('reviewUncommitted');                        // uncommitted on feature
+    const git = built('git/gitService').GitService.prototype;
+    const scan = git.getChangedFiles;
+    const held = gate();
+    let first = true;
+    t.mock.method(git, 'getChangedFiles', async function (...args) {
+        if (first && args[0].branch === 'main') { first = false; await held.wait(); }
+        return scan.apply(this, args);
+    });
+    repo.git('switch', 'main');
+    ui.notifyGit();
+    await held.entered;                                           // checkout follow is opening main's review
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    assert.equal(await ui.command('deleteReview', saved.id), 'applied');
+    held.release();
+    await sleep(300);
+    const mainReviews = () => repo.registry().reviews.filter(r => r.mode === 'uncommitted' && r.branch === 'main').length;
+    assert.equal(mainReviews(), 0);
+    await sleep(1500);                                            // the refs check runs
+    assert.equal(mainReviews(), 0, 'the follow-up refs check does not recreate it');
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'feature');
+});
+
+test('an unreadable linked checkout during the follow-up check keeps the plan and open diffs', async t => {
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo, { base: 'origin/main' });
+    await review();
+    const starting = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const session = (await starting).receiver;
+    const linked = path.join(repo.root, '.git', 'linked-unknown');
+    repo.git('worktree', 'add', '-b', 'linked-unknown', linked, 'main');
+    await ui.message({ type: 'selectWorktree', root: linked });
+    await session.scheduler.enqueue('drain', async () => 'applied');
+    const saved = await registry.createUncommittedReview('linked-unknown', false);
+    session.reviewRegistry.reloadFromDisk();
+    assert.equal(await ui.command('activateReview', saved.id), 'applied');
+    const plan = ui.provider.getDiffPlan();
+    assert.equal(plan?.kind, 'worktree');
+    // symbolic-ref failed once: the boolean check reports false, the
+    // tri-state check reports unknown.
+    t.mock.method(gitPrototype(), 'isCheckoutAt', async () => false);
+    if (gitPrototype().checkoutState) {
+        t.mock.method(gitPrototype(), 'checkoutState', async () => 'unknown');
+    }
+    ui.notifyGit();
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    assert.equal(ui.provider.getDiffPlan(), plan, 'the same plan object: open diffs still take comments');
+});
