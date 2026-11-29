@@ -1789,3 +1789,155 @@ test('a failed command registration disposes the commands its group already regi
     }
     assert.deepEqual(disposed, ['first', 'second']);
 });
+
+function bugFixSession(overrides = {}) {
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    const calls = [];
+    const registry = {
+        active: undefined,
+        mode: 'branch',
+        firstUse: false,
+        getActiveReview() { return this.active; },
+        getActiveMode() { return this.mode; },
+        isFirstUse() { return this.firstUse; },
+        deactivateReview() { calls.push('deactivate'); this.active = undefined; },
+        ...overrides.registry,
+    };
+    const session = new ReviewSession({
+        gitService: { getCurrentBranch: async () => 'feature', ...overrides.gitService },
+        reviewRegistry: registry,
+        storageService: {},
+        transitionCoordinator: new ReviewTransitionCoordinator({ getReviewRevision: () => 0 }),
+        reviewAnchorResolver: { clear() {} },
+        changedFilesProvider: { clear() {}, clearReviewProgress() {}, getDiffPlan: () => undefined, ...overrides.changedFilesProvider },
+        commentController: { setReviewableFiles() {}, loadAllThreads() {} },
+        branchSelectorProvider: { setReviewState() {} },
+        reviewsProvider: { refresh() {} },
+        reviewCommentsProvider: { refresh() {} },
+        fileDecorationProvider: { refresh() {} },
+        gitFileContentProvider: {},
+    });
+    session.reviewActiveBranch = async options => { calls.push(['branch', options]); return overrides.branchResult ?? 'applied'; };
+    session.reviewUncommitted = async options => { calls.push(['uncommitted', options]); return 'applied'; };
+    session.transitionToReview = async (review, options) => {
+        calls.push(['transition', review.id, options]);
+        return overrides.transitionResult ?? true;
+    };
+    return { session, calls, registry };
+}
+
+test('first use opens the default review mode instead of an empty Changed Files tree', async () => {
+    installVscodeMock('/tmp/offline-review-first-use');
+    const { session, calls } = bugFixSession({ registry: { firstUse: true } });
+    await session.restore();
+    assert.deepEqual(calls, [['branch', { quiet: true }]]);
+
+    const later = bugFixSession({ registry: { firstUse: false } });
+    await later.session.restore();
+    assert.ok(!later.calls.some(call => Array.isArray(call) && call[0] === 'branch'),
+        'a workspace whose reviews were cleared is not reopened automatically');
+});
+
+test('a failed restore keeps the saved review so Refresh can retry it', async () => {
+    installVscodeMock('/tmp/offline-review-restore-failure');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const { session, calls, registry } = bugFixSession({
+        registry: { active: saved },
+        transitionResult: false,
+    });
+    await session.restore();
+    assert.equal(registry.active, saved);
+    assert.ok(!calls.includes('deactivate'));
+});
+
+test('selecting a base in branch mode applies it to the Changed Files view', () => {
+    installVscodeMock('/tmp/offline-review-base-select');
+    const branch = bugFixSession({ registry: { mode: 'branch' } });
+    branch.session.handleBaseSelected();
+    assert.deepEqual(branch.calls, [['branch', undefined]]);
+    const uncommitted = bugFixSession({ registry: { mode: 'uncommitted' } });
+    uncommitted.session.handleBaseSelected();
+    assert.deepEqual(uncommitted.calls, [], 'the base does not apply to uncommitted reviews');
+});
+
+test('a branch review re-runs when a fetch or commit moves either compared ref', async () => {
+    installVscodeMock('/tmp/offline-review-refs-moved');
+    const review = { id: 'r', mode: 'branch', baseBranch: 'origin/main', targetBranch: 'feature' };
+    const plan = {
+        kind: 'branch', reviewId: 'r', baseBranch: 'origin/main', targetBranch: 'feature',
+        baseCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40),
+    };
+    const commits = { 'origin/main': 'a'.repeat(40), feature: 'b'.repeat(40) };
+    const { session, calls } = bugFixSession({
+        registry: { active: review },
+        gitService: { getCommitHash: async ref => commits[ref] },
+        changedFilesProvider: { getDiffPlan: () => plan },
+    });
+    const settle = () => new Promise(resolve => setTimeout(resolve, 560));
+    session.handleRepositoryStateChanged();
+    await settle();
+    assert.deepEqual(calls, [], 'unchanged refs do not re-run the review');
+    commits['origin/main'] = 'c'.repeat(40); // fetched
+    session.handleRepositoryStateChanged();
+    session.handleRepositoryStateChanged();
+    await settle();
+    assert.deepEqual(calls, [['transition', 'r', { showError: false }]]);
+    session.dispose();
+});
+
+test('GitService reports a repository that opens after the initial wait', async () => {
+    const repository = temporaryDirectory('offline-review-late-open-');
+    git(repository, 'init', '-b', 'main');
+    installVscodeMock(repository);
+    let listener;
+    const api = {
+        repositories: [],
+        onDidOpenRepository(callback) { listener = callback; return { dispose() { listener = undefined; } }; },
+    };
+    const originalGetExtension = vscode.extensions.getExtension;
+    vscode.extensions.getExtension = () => ({ isActive: true, exports: { getAPI: () => api } });
+    const originalSetTimeout = global.setTimeout;
+    const { GitService } = built('git/gitService');
+    const service = new GitService(repository);
+    try {
+        // Make the 10 s discovery wait elapse immediately.
+        global.setTimeout = (callback, ms, ...args) =>
+            originalSetTimeout(callback, ms === 10_000 ? 0 : ms, ...args);
+        assert.equal(await service.initialize(), false);
+        global.setTimeout = originalSetTimeout;
+        let late = 0;
+        service.onDidOpenRepositoryLate(() => late++);
+        assert.ok(listener, 'discovery keeps listening after the wait');
+        listener({
+            rootUri: vscode.Uri.file(repository),
+            state: { HEAD: { name: 'main' }, onDidChange: () => ({ dispose() {} }) },
+        });
+        assert.equal(late, 1);
+        assert.equal(listener, undefined, 'the listener is released once the repository opened');
+    } finally {
+        global.setTimeout = originalSetTimeout;
+        service.dispose();
+        vscode.extensions.getExtension = originalGetExtension;
+    }
+});
+
+test('the default base prefers the remote-tracking primary over a local copy', async () => {
+    const origin = temporaryDirectory('offline-review-primary-origin-');
+    git(origin, 'init', '-b', 'main');
+    git(origin, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '--allow-empty', '-m', 'base');
+    const clone = temporaryDirectory('offline-review-primary-clone-');
+    execFileSync('git', ['clone', '-q', origin, clone]);
+    installVscodeMock(clone);
+    const { GitService } = built('git/gitService');
+    const service = new GitService(clone);
+    try {
+        await service.initializeLocalWorktreeRoot();
+        assert.equal(
+            await service.getPrimaryBranch(['main', 'origin/main'], 'feature'),
+            'origin/main'
+        );
+    } finally {
+        service.dispose();
+    }
+});

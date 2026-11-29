@@ -28,6 +28,7 @@ export class ReviewRegistry {
     private activeReviewId: string | undefined;
     private readonly storageDir: string;
     private readonly reviewsDir: string;
+    private readonly registryExistedAtLoad: boolean;
     private readonly registryPath: string;
     private readonly pendingReviewCreations = new Map<string, Promise<Review>>();
     /** Destructive operations invalidate older in-flight review creations. */
@@ -43,6 +44,7 @@ export class ReviewRegistry {
         this.storageDir = path.join(workspaceRoot, '.vscode', 'offline-reviews');
         this.reviewsDir = path.join(this.storageDir, 'reviews');
         this.registryPath = path.join(this.storageDir, 'registry.json');
+        this.registryExistedAtLoad = fs.existsSync(this.registryPath);
         this.loadRegistry();
         this.activeReviewId = this.registry.activeReviewId;
     }
@@ -363,6 +365,11 @@ export class ReviewRegistry {
             }
             return true;
         });
+    }
+
+    /** No registry existed when the workspace opened and no review was made since. */
+    isFirstUse(): boolean {
+        return !this.registryExistedAtLoad && this.listReviews().length === 0;
     }
 
     getActiveReview(): Review | undefined {

@@ -27,6 +27,7 @@ export interface ReviewModeOptions {
 export type ReviewAttempt = 'applied' | 'superseded' | 'failed' | 'pending';
 
 const STALE_RELOAD_RETRY_MS = 200;
+const REFS_CHECK_DEBOUNCE_MS = 500;
 
 export interface ReviewSessionDependencies {
     readonly gitService: GitService;
@@ -73,6 +74,7 @@ export class ReviewSession implements vscode.Disposable {
     private readonly staleReviews = new Set<string>();
     private staleReloadRunning = false;
     private staleReloadTimer: ReturnType<typeof setTimeout> | undefined;
+    private refsCheckTimer: ReturnType<typeof setTimeout> | undefined;
     private disposed = false;
 
     constructor(dependencies: ReviewSessionDependencies) {
@@ -101,6 +103,9 @@ export class ReviewSession implements vscode.Disposable {
         if (this.staleReloadTimer) {
             clearTimeout(this.staleReloadTimer);
         }
+        if (this.refsCheckTimer) {
+            clearTimeout(this.refsCheckTimer);
+        }
         if (this.refreshTimer) {
             clearTimeout(this.refreshTimer);
         }
@@ -109,19 +114,32 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
-    /** Restore the persisted active review after Git is ready. */
+    /**
+     * Restore the persisted active review after Git is ready. On first use
+     * there is none, so open the default mode rather than an empty tree. If
+     * restoring fails, keep the saved review so Refresh can retry it; a
+     * transient Git error must not forget which review was open.
+     */
     async restore(): Promise<void> {
         const active = this.reviewRegistry.getActiveReview();
         if (!active) {
+            if (this.reviewRegistry.isFirstUse()) {
+                const attempt = this.reviewRegistry.getActiveMode() === 'uncommitted'
+                    ? await this.reviewUncommitted({ quiet: true })
+                    : await this.reviewActiveBranch({ quiet: true });
+                if (attempt !== 'failed') {
+                    return;
+                }
+            }
             await this.clearReviewUi();
             return;
         }
         const restored = active.mode === 'uncommitted'
             // Local is the default worktree; never auto-checkout a saved branch.
             ? await this.reviewUncommitted({ quiet: true }) !== 'failed'
-            : await this.transitionToReview(active);
+            : await this.transitionToReview(active, { showError: false });
         if (!restored) {
-            await this.clearReviewUi();
+            await this.clearReviewUi(undefined, false, { keepActiveReview: true });
         }
     }
 
@@ -225,13 +243,16 @@ export class ReviewSession implements vscode.Disposable {
 
     async clearReviewUi(
         reservedGeneration?: number,
-        preserveComparison = false
+        preserveComparison = false,
+        { keepActiveReview = false }: { keepActiveReview?: boolean } = {}
     ): Promise<void> {
         const generation = reservedGeneration ?? this.transitionCoordinator.beginTransition();
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return;
         }
-        this.reviewRegistry.deactivateReview();
+        if (!keepActiveReview) {
+            this.reviewRegistry.deactivateReview();
+        }
         this.reviewAnchorResolver.clear();
         if (preserveComparison) {
             this.changedFilesProvider.clearReviewProgress();
@@ -546,6 +567,58 @@ export class ReviewSession implements vscode.Disposable {
             this.staleReloadTimer = undefined;
             void this.reloadStaleComments();
         }, STALE_RELOAD_RETRY_MS);
+    }
+
+    /**
+     * The user picked a base branch in the selector. In branch mode, compare
+     * against it now; the selector would otherwise describe a comparison the
+     * Changed Files view is not showing.
+     */
+    handleBaseSelected(): void {
+        if (this.reviewRegistry.getActiveMode() === 'branch') {
+            void this.reviewActiveBranch();
+        }
+    }
+
+    /**
+     * Repository state changed (a fetch, commit or ref update among others).
+     * A branch review compares refs, so re-run it when either endpoint moved.
+     */
+    handleRepositoryStateChanged(): void {
+        if (this.disposed) {
+            return;
+        }
+        if (this.refsCheckTimer) {
+            clearTimeout(this.refsCheckTimer);
+        }
+        this.refsCheckTimer = setTimeout(() => {
+            this.refsCheckTimer = undefined;
+            void this.refreshMovedBranchReview();
+        }, REFS_CHECK_DEBOUNCE_MS);
+    }
+
+    private async refreshMovedBranchReview(): Promise<void> {
+        const active = this.reviewRegistry.getActiveReview();
+        const plan = this.changedFilesProvider.getDiffPlan();
+        if (this.disposed || active?.mode !== 'branch'
+            || plan?.kind !== 'branch' || plan.reviewId !== active.id) {
+            return;
+        }
+        let baseCommit: string;
+        let targetCommit: string;
+        try {
+            [baseCommit, targetCommit] = await Promise.all([
+                this.gitService.getCommitHash(plan.baseBranch),
+                this.gitService.getCommitHash(plan.targetBranch),
+            ]);
+        } catch {
+            return; // A missing ref surfaces on the next explicit refresh.
+        }
+        if (!this.disposed
+            && this.changedFilesProvider.getDiffPlan() === plan
+            && (baseCommit !== plan.baseCommit || targetCommit !== plan.targetCommit)) {
+            await this.transitionToReview(active, { showError: false });
+        }
     }
 
     /** Refresh views that show comment counts after a comment mutation. */

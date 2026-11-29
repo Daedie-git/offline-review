@@ -18,6 +18,7 @@ import { ReviewRegistry } from './services/reviewRegistry';
 import { ReviewCommentsWatcherCoordinator } from './services/reviewCommentsWatcherCoordinator';
 import { ReviewTransitionCoordinator } from './services/reviewTransitionCoordinator';
 import { ReviewSession } from './session/reviewSession';
+import { formatReviewLabel } from './types';
 import { StorageService } from './storage/storageService';
 import { LocalReviewTool } from './tools/localReviewTool';
 import { errorMessage } from './util/guards';
@@ -234,8 +235,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         gitService.onDidChangeCheckout(change => session.handleCheckoutChanged(change)),
         gitService.onDidChangeHead(() => {
             void session.handleHeadChanged();
+        }),
+        gitService.onDidChangeRepositoryState(() => session.handleRepositoryStateChanged()),
+        gitService.onDidOpenRepositoryLate(() => {
+            void session.restore();
+        }),
+        branchSelectorProvider.onDidSelectBranches(() => session.handleBaseSelected()),
+        changedFilesProvider.onDidChangeTreeData(() => {
+            changedFilesTreeView.message = changedFilesMessage();
         })
     );
+    // The tree is empty without a comparison; say why instead of showing nothing.
+    function changedFilesMessage(): string | undefined {
+        if (changedFilesProvider.getDiffPlan()) {
+            return undefined;
+        }
+        const active = reviewRegistry.getActiveReview();
+        return active
+            ? `Could not load "${formatReviewLabel(active)}". Use Refresh to retry.`
+            : 'No review is open. Choose Uncommitted or Active branch in Branch Selector.';
+    }
+    changedFilesTreeView.message = changedFilesMessage();
 
     const commentsWatcherCoordinator = new ReviewCommentsWatcherCoordinator(
         storageService,

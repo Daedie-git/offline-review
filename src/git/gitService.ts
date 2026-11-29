@@ -190,6 +190,12 @@ export class GitService {
     readonly onDidChangeCheckout = this._onDidChangeCheckout.event;
     private readonly _onDidChangeHead = new vscode.EventEmitter<void>();
     readonly onDidChangeHead = this._onDidChangeHead.event;
+    /** Any repository state change, including fetched or moved branch refs. */
+    private readonly _onDidChangeRepositoryState = new vscode.EventEmitter<void>();
+    readonly onDidChangeRepositoryState = this._onDidChangeRepositoryState.event;
+    /** The repository opened after initialize() already gave up waiting. */
+    private readonly _onDidOpenRepositoryLate = new vscode.EventEmitter<void>();
+    readonly onDidOpenRepositoryLate = this._onDidOpenRepositoryLate.event;
     private _lastBranch: string | undefined;
     private _lastCommit: string | undefined;
 
@@ -197,6 +203,8 @@ export class GitService {
         this._onDidChangeWorktreeSelection,
         this._onDidChangeCheckout,
         this._onDidChangeHead,
+        this._onDidChangeRepositoryState,
+        this._onDidOpenRepositoryLate,
     ];
 
     /** @param workspaceRoot The workspace folder the extension was opened on. */
@@ -246,28 +254,45 @@ export class GitService {
         }
 
         return new Promise<boolean>((resolve) => {
-            // Disposal while waiting abandons discovery rather than attaching
-            // a listener to an already torn-down service.
-            const finish = (repo: GitRepository | undefined): void => {
+            // After the timeout, activation continues without the repository
+            // but keeps listening: a slow vscode.git can still open it, and
+            // onDidOpenRepositoryLate lets the session restore then. Disposal
+            // abandons discovery rather than attaching to a torn-down service.
+            let settled = false;
+            const settle = (value: boolean): void => {
+                if (!settled) {
+                    settled = true;
+                    resolve(value);
+                }
+            };
+            const stopListening = (): void => {
                 clearTimeout(timeout);
                 listener.dispose();
                 const index = this.disposables.indexOf(cancel);
                 if (index >= 0) {
                     this.disposables.splice(index, 1);
                 }
-                if (repo) {
-                    this.repo = repo;
-                    this.trackBranchChanges();
-                }
-                resolve(Boolean(repo));
             };
-            const timeout = setTimeout(() => finish(undefined), 10_000);
+            const timeout = setTimeout(() => settle(false), 10_000);
             const listener = api.onDidOpenRepository((repo: GitRepository) => {
-                if (sameRoot(repo.rootUri.fsPath, this.localWorktreeRoot)) {
-                    finish(repo);
+                if (!sameRoot(repo.rootUri.fsPath, this.localWorktreeRoot) || this.disposed) {
+                    return;
+                }
+                stopListening();
+                this.repo = repo;
+                this.trackBranchChanges();
+                if (settled) {
+                    this._onDidOpenRepositoryLate.fire();
+                } else {
+                    settle(true);
                 }
             });
-            const cancel = { dispose: () => finish(undefined) };
+            const cancel = {
+                dispose: () => {
+                    stopListening();
+                    settle(false);
+                },
+            };
             this.disposables.push(cancel);
         });
     }
@@ -304,6 +329,7 @@ export class GitService {
                 this._lastCommit = currentCommit;
                 this._onDidChangeHead.fire();
             }
+            this._onDidChangeRepositoryState.fire();
         });
         this.disposables.push(disposable);
     }
@@ -516,15 +542,18 @@ export class GitService {
             return branch !== excludeBranch && !mirrorsExcluded;
         };
 
+        // Prefer the remote-tracking primary (origin/main) over a local copy:
+        // a pull request compares against the remote branch, and a stale
+        // local main would list files that are already merged upstream.
         const selectRemoteHead = (remote: string, remoteHead: string): string | undefined => {
             const localHead = remoteHead.startsWith(`${remote}/`)
                 ? remoteHead.slice(remote.length + 1)
                 : remoteHead;
-            if (isEligible(localHead)) {
-                return localHead;
-            }
             if (isEligible(remoteHead)) {
                 return remoteHead;
+            }
+            if (isEligible(localHead)) {
+                return localHead;
             }
             return allowUnavailable && localHead !== excludeBranch ? localHead : undefined;
         };
