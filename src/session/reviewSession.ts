@@ -283,7 +283,7 @@ export class ReviewSession implements vscode.Disposable {
                     review.mode === 'branch' ? current.catch(() => undefined) : current,
                 ]);
                 if (!work.current) return undefined;
-                const preparedComments = await this.reviewAnchorResolver.prepare(prepared.plan, prepared.files);
+                const preparedComments = await this.reviewAnchorResolver.prepare(prepared.plan, prepared.files, undefined, work.signal);
                 pendingComments = preparedComments;
                 if (!work.current) discardComments();
                 return { prepared, currentBranch, preparedComments, notice };
@@ -694,6 +694,7 @@ export class ReviewSession implements vscode.Disposable {
         work: Work,
         { trustCheckoutOnScanFailure = true }: { trustCheckoutOnScanFailure?: boolean } = {}
     ): Promise<boolean> {
+        const inputs = this.transitionCoordinator.captureInputs(active.id, plan.worktreeRoot);
         let fresh: PreparedDiffState;
         try {
             fresh = await this.changedFilesProvider.prepareRefresh(active, work.signal);
@@ -704,17 +705,21 @@ export class ReviewSession implements vscode.Disposable {
             return work.current && trustCheckoutOnScanFailure
                 && this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
         }
-        // JSON keeps paths containing separators distinct; the plain sort
-        // compares code units, so distinct Unicode spellings stay distinct.
-        const key = (list: PreparedDiffState['files']): string => list
-            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath, file.contentHash ?? null]))
-            .sort()
-            .join('\n');
-        return fresh.plan.kind === 'worktree'
-            && fresh.plan.worktreeRoot === plan.worktreeRoot
-            && fresh.plan.branch === plan.branch
-            && fresh.plan.headCommit === plan.headCommit
-            && key(fresh.files) === key(files);
+        if (fresh.plan.kind !== 'worktree' || fresh.plan.worktreeRoot !== plan.worktreeRoot
+            || fresh.plan.branch !== plan.branch || fresh.plan.headCommit !== plan.headCommit
+            || fresh.files.length !== files.length) return false;
+        // JSON keeps paths containing separators and distinct Unicode spellings separate.
+        const key = (file: PreparedDiffState['files'][number]) => JSON.stringify([file.status, file.oldFilePath, file.filePath]);
+        const before = new Map(files.map(file => [key(file), file]));
+        const unchanged = fresh.files.every(file => {
+            const previous = before.get(key(file));
+            return previous !== undefined && (previous.contentHash === undefined || file.contentHash === undefined
+                || previous.contentHash === file.contentHash);
+        });
+        if (unchanged && this.ownsComparison(work, active, plan) && this.transitionCoordinator.inputsAreCurrent(inputs)) {
+            this.changedFilesProvider.updateWorktreeHashBaselines?.(plan, fresh.files);
+        }
+        return unchanged;
     }
 
     private ownsComparison(work: Work, active: Review, plan: DiffPlan | undefined): boolean {
@@ -726,7 +731,7 @@ export class ReviewSession implements vscode.Disposable {
     private async reloadCommentsInPlace(
         active: Review, plan: DiffPlan, files: PreparedDiffState['files'], inputs: ReviewInputSnapshot, work: Work
     ): Promise<boolean> {
-        const comments = await this.reviewAnchorResolver.prepare(plan, files);
+        const comments = await this.reviewAnchorResolver.prepare(plan, files, undefined, work.signal);
         try {
             if (!this.ownsComparison(work, active, plan) || !this.transitionCoordinator.inputsAreCurrent(inputs)) {
                 return false;
@@ -1164,9 +1169,10 @@ export class ReviewSession implements vscode.Disposable {
         }
         if (!this.ownsComparison(work, active, plan)) return 'superseded';
         if (detached) return this.clearReviewUi(work);
-        if (await this.planShowsCurrentHead(active, plan, work)) return 'applied';
+        const unchanged = await this.planShowsCurrentHead(active, plan, work);
         if (!this.ownsComparison(work, active, plan)) return 'superseded';
-        return this.prepareAndApply(active, { persistSelection: false }, work);
+        if (plan?.kind === 'worktree') this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot, plan.planId);
+        return unchanged ? 'applied' : this.prepareAndApply(active, { persistSelection: false }, work);
     }
 }
 

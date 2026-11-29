@@ -404,7 +404,10 @@ test('a suggestion submitted after close resolves against disk before showing an
     assert.equal(newProjection().thread.sourceAnchor, 'number one');
 });
 
-test('an older close read cannot place a suggestion waiting for a newer read', async t => {
+test('an older close read cannot place a suggestion waiting for a newer read', t => checkCloseReadOwnership(t, false));
+test('the newer close read places all waiting threads on the same anchor', t => checkCloseReadOwnership(t, true));
+
+async function checkCloseReadOwnership(t, newerFirst) {
     const { repo, ui, document, saved, resolver } = await openWorktreeComment(t);
     ui.editVirtualDocument(document, 'inserted\nnumber one\n');
     const draft = { uri: document.uri, range: new ui.vscode.Range(1, 0, 1, 0), comments: [], dispose() {} };
@@ -435,15 +438,22 @@ test('an older close read cannot place a suggestion waiting for a newer read', a
     await reads[1].entered;
     const line = () => resolver.getAppliedState().projections.find(projection => projection.thread.id !== saved.id).effectiveStartLine;
     try {
-        reads[0].release();
-        await (await older).result;
-        assert.equal(line(), undefined);
+        if (newerFirst) {
+            reads[1].release();
+            await (await newer).result;
+        } else {
+            reads[0].release();
+            await (await older).result;
+            assert.equal(line(), undefined);
+        }
     } finally {
+        reads[0].release();
         reads[1].release();
     }
-    await (await newer).result;
+    await Promise.all([(await older).result, (await newer).result]);
     assert.equal(line(), 1);
-});
+    if (newerFirst) assert.deepEqual(resolver.getAppliedState().projections.map(projection => projection.effectiveStartLine), [1, 1]);
+}
 
 test('unrelated editor events do not invalidate a prepared worktree anchor', async t => {
     const { ui, resolver } = await openWorktreeComment(t);
@@ -537,6 +547,72 @@ test('a worktree scan leaves a large unannotated file unread', async t => {
     assert.equal(await ui.command('refreshFiles'), 'applied');
     assert.ok(ui.provider.getAllFilePaths().includes('large.bin'));
     assert.deepEqual(inspected, []);
+});
+
+test('the first foreign annotation keeps the open comparison and records a hash baseline', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.write('draft.txt', 'one\ntwo\n');
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const plan = ui.provider.getDiffPlan();
+    const document = await ui.openVirtualDocument(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').rightUri);
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    const saved = worktreeThread(storage, plan, 'draft.txt', 'one');
+    const reloading = watchReload(t);
+    async function reload() {
+        const notice = reloading();
+        ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
+        await (await notice).result;
+    }
+    await reload();
+    assert.equal(ui.provider.getDiffPlan(), plan);
+    const visible = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
+    assert.equal(visible().uri.toString(), document.uri.toString());
+    assert.match(ui.provider.getPreparedState().files.find(file => file.filePath === 'draft.txt').contentHash, /^[0-9a-f]{64}$/);
+
+    repo.write('draft.txt', 'two\none\n');
+    storage.addReplyToThread(plan.reviewId, saved.id, 'another reply', 'Reviewer');
+    await reload();
+    assert.notEqual(ui.provider.getDiffPlan(), plan, 'a later byte change is compared with the newly learned baseline');
+    assert.equal(visible().range.start.line, 1);
+});
+
+test('superseding comment preparation releases completed files before a stalled read returns', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo);
+    await review();
+    const saved = await registry.createUncommittedReview('feature', false);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    for (const file of ['completed.txt', 'stalled.txt']) {
+        repo.write(file, 'number one\n');
+        worktreeThread(storage, { reviewId: saved.id, headCommit: repo.feature, planId: saved.id }, file);
+    }
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const resolver = (await restoring).receiver.reviewAnchorResolver;
+    const reading = gate();
+    const git = built('git/gitService').GitService.prototype;
+    const original = git.getFileContentResult;
+    let completed;
+    const ready = new Promise(resolve => { completed = resolve; });
+    t.mock.method(git, 'getFileContentResult', async function (target, file) {
+        if (target.kind === 'worktree' && file === 'stalled.txt') await reading.wait();
+        const result = await original.call(this, target, file);
+        if (target.kind === 'worktree' && file === 'completed.txt') completed();
+        return result;
+    });
+    const opening = ui.command('reviewUncommitted');
+    await Promise.all([reading.entered, ready]);
+    try {
+        assert.equal(await ui.command('reviewActiveBranch'), 'applied');
+        assert.equal(await opening, 'superseded');
+        assert.equal(resolver.documentRevisions.size, 0);
+    } finally {
+        reading.release();
+    }
 });
 
 test('a failed Clear unlocks watcher reload after the registry recovers', async t => {

@@ -221,6 +221,13 @@ function editor(t, repo, { late = false } = {}) {
             opens.fire(document);
             return document;
         },
+        onVirtualContentChange(listener) {
+            const subscription = content.onDidChange(listener);
+            t.after(() => subscription.dispose());
+        },
+        async refreshVirtualDocument(document) {
+            this.editVirtualDocument(document, await content.provideTextDocumentContent(document.uri));
+        },
         editVirtualDocument(document, text) {
             setDocumentText(document, text);
             edits.fire({ document, contentChanges: [{ text }] });

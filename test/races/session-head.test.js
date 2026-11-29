@@ -145,6 +145,44 @@ for (const samePath of [false, true]) {
     });
 }
 
+test('a reset pair refreshes bytes in the existing unannotated worktree tab', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry } = seedRegistry(t, repo);
+    const other = await registry.createUncommittedReview('main', false);
+    repo.write('base.txt', 'one\ntwo\n');
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const plan = ui.provider.getDiffPlan();
+    const document = await ui.openVirtualDocument(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'base.txt').rightUri);
+    const obsoleteUri = built('git/gitService').getDiffDocumentUri({ ...plan.right, planId: other.id },
+        'base.txt', 'modified', plan.reviewId, plan.worktreeRoot);
+    await ui.openVirtualDocument(obsoleteUri);
+    const changes = [];
+    const reads = [];
+    ui.onVirtualContentChange(uri => {
+        changes.push(uri.toString());
+        if (uri.toString() === document.uri.toString()) reads.push(ui.refreshVirtualDocument(document));
+    });
+    const dialog = gate();
+    ui.vscode.window.showWarningMessage = async () => { await dialog.wait(); return 'Cancel'; };
+    const choosing = ui.command('activateReview', other.id);
+    await dialog.entered;
+    const checking = headCheck(t)();
+    repo.git('reset', '--soft', 'main');
+    ui.notifyGit();
+    repo.write('base.txt', 'two\none\n');
+    repo.git('reset', '--soft', repo.feature);
+    ui.notifyGit();
+    dialog.release();
+    await choosing;
+    await (await checking).result;
+    await Promise.all(reads);
+    assert.equal(ui.provider.getDiffPlan(), plan);
+    assert.deepEqual(changes, [document.uri.toString()]);
+    assert.equal(document.getText(), 'two\none\n');
+});
+
 test('a superseded worktree scan stops after the current annotated file', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);

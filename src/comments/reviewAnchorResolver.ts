@@ -67,8 +67,10 @@ export class ReviewAnchorResolver {
     async prepare(
         plan: DiffPlan,
         files: readonly FileChange[],
-        threads: readonly ReviewThread[] = this.storageService.loadCommentsForReview(plan.reviewId)?.threads ?? []
+        threads: readonly ReviewThread[] = this.storageService.loadCommentsForReview(plan.reviewId)?.threads ?? [],
+        signal?: AbortSignal
     ): Promise<PreparedReviewCommentState> {
+        signal?.throwIfAborted();
         const candidates = new Map<string, Candidate>();
         for (const file of files) {
             const side = file.status === 'deleted' ? 'original' : 'modified';
@@ -124,16 +126,20 @@ export class ReviewAnchorResolver {
             }
             return pending;
         };
+        signal?.addEventListener('abort', release, { once: true });
         try {
             const projections = await Promise.all(threads.map(thread =>
                 this.resolveThread(plan, thread, candidates, read, worktreeRead)
             ));
+            signal?.throwIfAborted();
             const state = freezeState(plan, projections);
             this.preparations.set(state, { files, release });
             return state;
         } catch (error) {
             release();
             throw error;
+        } finally {
+            signal?.removeEventListener('abort', release);
         }
     }
 
@@ -324,6 +330,14 @@ export class ReviewAnchorResolver {
             ? freezeState(state.plan, projections) : state;
         this.appliedState = applied;
         if (applied.plan.kind === 'worktree') {
+            // Once a newer read starts it owns all waiting anchors for this URI.
+            for (const projection of applied.projections) {
+                const source = this.worktreeAnchors.get(projection);
+                const read = projection.currentPlanUri && stale.get(projection.currentPlanUri);
+                if (source?.diskRead && read && source.diskRead !== read.owner) {
+                    this.worktreeAnchors.set(projection, { ...source, stamp: read.stamp, diskRead: read.owner });
+                }
+            }
             for (const [uri, { filePath, stamp, owner }] of stale) {
                 void this.refreshClosedDocument(applied.plan, uri, filePath, stamp, owner);
             }

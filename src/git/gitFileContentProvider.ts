@@ -31,12 +31,13 @@ export class GitFileContentProvider implements vscode.TextDocumentContentProvide
         }
     }
 
-    /** Invalidate open WORKTREE documents, optionally for one checkout only. */
-    refreshAllWorkingTree(worktreeRoot?: string): void {
+    /** Invalidate open WORKTREE documents, optionally for one checkout or plan. */
+    refreshAllWorkingTree(worktreeRoot?: string, planId?: string): void {
         for (const document of vscode.workspace.textDocuments) {
             const parsed = parseDiffDocumentUri(document.uri);
             if (parsed?.document.kind === 'worktree'
-                && (!worktreeRoot || parsed.document.worktreeRoot === worktreeRoot)) {
+                && (!worktreeRoot || parsed.document.worktreeRoot === worktreeRoot)
+                && (!planId || parsed.document.planId === planId)) {
                 this._onDidChange.fire(document.uri);
             }
         }

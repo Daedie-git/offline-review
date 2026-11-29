@@ -1822,7 +1822,7 @@ function bugFixSession(overrides = {}) {
         reviewsProvider: { refresh() {} },
         reviewCommentsProvider: { refresh() {} },
         fileDecorationProvider: { refresh() {} },
-        gitFileContentProvider: {},
+        gitFileContentProvider: { refreshAllWorkingTree() {} },
     });
     session.openMode = async (mode, options) => { calls.push([mode, options]); return overrides.branchResult ?? 'applied'; };
     session.prepareAndApply = async (review, options) => {

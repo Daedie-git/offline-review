@@ -283,6 +283,13 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
         this._onDidChangeTreeData.fire(undefined);
     }
 
+    /** Adopt the scan's hash baselines without replacing any displayed file rows or URIs. */
+    updateWorktreeHashBaselines(plan: DiffPlan, files: readonly FileChange[]): void {
+        if (this.preparedState?.plan === plan) {
+            this.preparedState = Object.freeze({ ...this.preparedState, files });
+        }
+    }
+
     getPreparedState(): PreparedDiffState | undefined {
         return this.preparedState;
     }
