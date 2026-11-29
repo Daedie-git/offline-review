@@ -20,6 +20,8 @@ import {
 import { isFullObjectId, isUuid } from '../util/guards';
 
 const MAX_GIT_OUTPUT = 10 * 1024 * 1024;
+// Anchor matching decodes one file at a time. Larger worktree files have no placement.
+const MAX_WORKTREE_ANCHOR_BYTES = 64 * 1024 * 1024;
 const DEFAULT_GIT_TIMEOUT = 30_000;
 const GIT_URI_SCHEME = 'git-local-review';
 const REVIEW_STORAGE_PATHS = [
@@ -865,10 +867,19 @@ export class GitService {
     }
 
     /** Read the exact bytes used for both hashing and positioning worktree anchors. */
-    async getWorktreeAnchorBytes(document: WorktreeDiffDocument, filePath: string, signal?: AbortSignal): Promise<Buffer | undefined> {
-        if (!await this.isLinkedWorktreeRoot(document.worktreeRoot).catch(() => false)) return undefined;
-        return this.readWorkingTreePath(document.worktreeRoot, filePath,
-            realFile => fs.promises.readFile(realFile, { signal }), link => fs.promises.readlink(link, 'buffer'));
+    async getWorktreeAnchorBytes(
+        document: WorktreeDiffDocument, filePath: string, signal?: AbortSignal,
+        validatedRoots = new Map<string, Promise<boolean>>()
+    ): Promise<Buffer | undefined> {
+        const root = document.worktreeRoot;
+        let validated = validatedRoots.get(root);
+        if (!validated) {
+            validated = this.isLinkedWorktreeRoot(root).catch(() => false);
+            validatedRoots.set(root, validated);
+        }
+        if (!await validated) return undefined;
+        return this.readWorkingTreePath(root, filePath,
+            realFile => readBoundedAnchorFile(realFile, signal), link => fs.promises.readlink(link, 'buffer'));
     }
 
     /** Read content while preserving the distinction between an empty blob and failure. */
@@ -1175,6 +1186,27 @@ function parseNameStatus(output: string): FileChange[] {
         files.push({ status: toFileChangeStatus(statusChar), filePath });
     }
     return files;
+}
+
+async function readBoundedAnchorFile(file: string, signal?: AbortSignal): Promise<Buffer | undefined> {
+    signal?.throwIfAborted();
+    const handle = await fs.promises.open(file, 'r');
+    try {
+        const { size } = await handle.stat();
+        if (size > MAX_WORKTREE_ANCHOR_BYTES) return undefined;
+        // The extra byte detects growth without reading beyond the original size.
+        const bytes = Buffer.allocUnsafe(size + 1);
+        let offset = 0;
+        while (offset < bytes.length) {
+            signal?.throwIfAborted();
+            const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+            if (!bytesRead) return bytes.subarray(0, offset);
+            offset += bytesRead;
+        }
+        return undefined;
+    } finally {
+        await handle.close();
+    }
 }
 
 function toFileChangeStatus(statusChar: string): FileChangeStatus {

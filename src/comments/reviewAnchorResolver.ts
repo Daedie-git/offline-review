@@ -116,10 +116,11 @@ export class ReviewAnchorResolver {
                     groups.set(uri, group);
                 }
                 // Keep only one file's bytes live at a time, even on large checks.
+                const validatedRoots = new Map<string, Promise<boolean>>();
                 for (const [uri, indexes] of groups) {
                     signal?.throwIfAborted();
                     const recipes = indexes.map(index => projections[index]);
-                    const pending = this.startDiskRead(plan, uri, recipes, previous, signal);
+                    const pending = this.startDiskRead(plan, uri, recipes, previous, signal, validatedRoots);
                     releases.push(pending.release);
                     const resolved = await pending.result;
                     indexes.forEach((index, offset) => { projections[index] = resolved[offset]; });
@@ -168,11 +169,7 @@ export class ReviewAnchorResolver {
     }
 
     hasPendingVerification(plan: DiffPlan): boolean {
-        return this.getAppliedState(plan)?.projections.some(projection => {
-            const source = this.worktreeAnchors.get(projection);
-            return source?.retry || (projection.anchorStatus === 'unavailable' && !projection.currentPlanUri
-                && projection.thread.target.kind === 'worktree');
-        }) ?? false;
+        return this.getAppliedState(plan)?.projections.some(projection => this.worktreeAnchors.get(projection)?.retry) ?? false;
     }
 
     getAppliedState(plan?: DiffPlan): PreparedReviewCommentState | undefined {
@@ -377,25 +374,28 @@ export class ReviewAnchorResolver {
 
     private startDiskRead(
         plan: Extract<DiffPlan, { kind: 'worktree' }>, uri: string, recipes: readonly ReviewThreadProjection[],
-        previous: ReadonlyMap<string, ReviewThreadProjection>, signal?: AbortSignal
+        previous: ReadonlyMap<string, ReviewThreadProjection>, signal?: AbortSignal,
+        validatedRoots?: Map<string, Promise<boolean>>
     ) {
         const release = this.retainDocumentRead(uri);
         const owner = Symbol();
         this.trackDocument(uri).owner = owner;
         const stamp = this.documentStamp(uri);
-        const result = this.resolveDiskFile(plan, recipes, previous, stamp, owner, signal);
+        const result = this.resolveDiskFile(plan, recipes, previous, stamp, owner, signal, validatedRoots);
         return { owner, stamp, result, release };
     }
 
     private async resolveDiskFile(
         plan: Extract<DiffPlan, { kind: 'worktree' }>, recipes: readonly ReviewThreadProjection[],
-        previous: ReadonlyMap<string, ReviewThreadProjection>, stamp: DocumentStamp, owner: symbol, signal?: AbortSignal
+        previous: ReadonlyMap<string, ReviewThreadProjection>, stamp: DocumentStamp, owner: symbol, signal?: AbortSignal,
+        validatedRoots?: Map<string, Promise<boolean>>
     ): Promise<ReviewThreadProjection[]> {
-        const bytes = await this.gitService.getWorktreeAnchorBytes(plan.right, recipes[0].thread.filePath, signal)
+        const bytes = await this.gitService.getWorktreeAnchorBytes(plan.right, recipes[0].thread.filePath, signal, validatedRoots)
             .catch(() => undefined);
         signal?.throwIfAborted();
         const hash = bytes && createHash('sha256').update(bytes).digest('hex');
         let lines: readonly string[] | undefined;
+        let decodingFailed = false;
         return recipes.map(recipe => {
             const source = this.worktreeAnchors.get(recipe)!;
             const prior = previous.get(recipe.thread.id);
@@ -405,8 +405,15 @@ export class ReviewAnchorResolver {
                 this.worktreeAnchors.set(projection, { ...source, stamp, diskRead: owner });
                 return projection;
             }
-            if (bytes) lines ??= splitExactLines(bytes.toString('utf8'));
-            return this.projectWorktree(source.anchor, stamp, lines, owner, hash ?? old?.contentHash, bytes === undefined);
+            if (bytes && !lines && !decodingFailed) {
+                try {
+                    lines = splitExactLines(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+                } catch {
+                    decodingFailed = true;
+                }
+            }
+            return this.projectWorktree(source.anchor, stamp, lines, owner,
+                lines ? hash : old?.contentHash, !lines);
         });
     }
 

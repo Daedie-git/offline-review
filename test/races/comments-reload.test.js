@@ -604,11 +604,10 @@ test('a verification records the hash of the same bytes used for placement', asy
     const hash = () => session.reviewAnchorResolver.getAppliedState().projections[0].contentHash;
     assert.equal(line(), 0);
     repo.write('draft.txt', 'two\none\n');
-    const read = fs.promises.readFile;
     let replaced = false;
-    t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
-        const bytes = await read(file, ...args);
-        if (!replaced && file === path.join(repo.root, 'draft.txt')) {
+    mockAnchorReads(t, async (read, file) => {
+        const bytes = await read();
+        if (!replaced && file === 'draft.txt') {
             replaced = true;
             repo.write('draft.txt', 'one\ntwo\n');
         }
@@ -631,13 +630,10 @@ test('a failed anchor read leaves only that file unavailable and retries without
     worktreeThread(storage, ui.provider.getDiffPlan(), 'other.txt');
     await ui.command('refreshFiles');
     const plan = ui.provider.getDiffPlan();
-    const read = fs.promises.readFile;
     let failures = 0;
-    t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
-        if (file === path.join(repo.root, 'draft.txt') && failures++ === 0) {
-            throw Object.assign(new Error('transient I/O failure'), { code: 'EIO' });
-        }
-        return read(file, ...args);
+    mockAnchorReads(t, async (read, file) => {
+        if (file === 'draft.txt' && failures++ === 0) throw new Error('transient I/O failure');
+        return read();
     });
     const projection = file => resolver.getAppliedState().projections.find(candidate => candidate.thread.filePath === file);
     const before = projection('draft.txt').contentHash;
@@ -666,12 +662,9 @@ test('a failed comment anchor read retries at the same comments revision', async
     const { registry } = seedRegistry(t, repo);
     const storage = new (built('storage/storageService').StorageService)(registry);
     let reads = 0;
-    const read = fs.promises.readFile;
-    t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
-        if (file === path.join(repo.root, 'draft.txt') && reads++ === 0) {
-            throw Object.assign(new Error('transient I/O failure'), { code: 'EIO' });
-        }
-        return read(file, ...args);
+    mockAnchorReads(t, async (read, file) => {
+        if (file === 'draft.txt' && reads++ === 0) throw new Error('transient I/O failure');
+        return read();
     });
     storage.addReplyToThread(plan.reviewId, saved.id, 'foreign reply', 'Reviewer');
     const reload = watchReload(t)();
@@ -687,12 +680,19 @@ test('a failed comment anchor read retries at the same comments revision', async
     assert.equal(reads, 2);
 });
 
-function pauseAnchorReads(t, repo, file, pauses) {
-    const read = fs.promises.readFile;
+function mockAnchorReads(t, handle) {
+    const git = built('git/gitService').GitService.prototype;
+    const read = git.getWorktreeAnchorBytes;
+    t.mock.method(git, 'getWorktreeAnchorBytes', function (target, file, ...args) {
+        return handle(() => read.call(this, target, file, ...args), file);
+    });
+}
+
+function pauseAnchorReads(t, file, pauses) {
     let count = 0;
-    t.mock.method(fs.promises, 'readFile', async (name, ...args) => {
-        const bytes = await read(name, ...args);
-        if (name === path.join(repo.root, file)) await pauses[count++]?.wait();
+    mockAnchorReads(t, async (read, name) => {
+        const bytes = await read();
+        if (name === file) await pauses[count++]?.wait();
         return bytes;
     });
     return () => count;
@@ -703,7 +703,7 @@ for (const order of ['close first', 'HEAD first', 'reopen']) {
         const { repo, ui, document, resolver, session } = await openWorktreeComment(t);
         const plan = ui.provider.getDiffPlan();
         const pauses = [gate(), gate()];
-        const reads = pauseAnchorReads(t, repo, 'draft.txt', pauses);
+        const reads = pauseAnchorReads(t, 'draft.txt', pauses);
         const closing = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument')();
         ui.closeVirtualDocument(document);
         await pauses[0].entered;
@@ -745,7 +745,7 @@ test('a delayed verification preserves replies, deletions, and same-id anchor ed
     await ui.command('refreshFiles');
     repo.write('draft.txt', 'another anchor\nnumber one\n');
     const read = gate();
-    pauseAnchorReads(t, repo, 'draft.txt', [read]);
+    pauseAnchorReads(t, 'draft.txt', [read]);
     const checking = session.handleHeadChanged();
     await Promise.race([read.entered, checking]);
     try {
@@ -805,12 +805,9 @@ test('a HEAD check reads each closed annotated file once and no unannotated file
     repo.write('unannotated.txt', 'body\n');
     await ui.command('refreshFiles');
     const counts = new Map();
-    const read = fs.promises.readFile;
-    t.mock.method(fs.promises, 'readFile', async (name, ...args) => {
-        if (typeof name === 'string' && ['draft.txt', 'unannotated.txt'].includes(path.basename(name))) {
-            counts.set(path.basename(name), (counts.get(path.basename(name)) ?? 0) + 1);
-        }
-        return read(name, ...args);
+    mockAnchorReads(t, async (read, name) => {
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+        return read();
     });
     await session.handleHeadChanged();
     assert.deepEqual([...counts], [['draft.txt', 1]]);
@@ -850,6 +847,152 @@ test('superseding comment preparation releases completed files before a stalled 
     } finally {
         reading.release();
     }
+});
+
+for (const problem of ['oversized', 'invalid UTF-8']) {
+    test(`an ${problem} worktree file does not block anchors in other files`, async t => {
+        const { repo, ui, resolver } = await openWorktreeComment(t);
+        const name = 'problem.txt';
+        const file = path.join(repo.root, name);
+        repo.write(name, 'number one\n');
+        let oversizedReads = 0;
+        if (problem === 'oversized') {
+            fs.truncateSync(file, 600 * 1024 * 1024);
+            const read = fs.promises.readFile;
+            // Catch an attempted whole-file read without allocating 600 MiB on regression.
+            t.mock.method(fs.promises, 'readFile', (target, ...args) => {
+                if (target !== file) return read(target, ...args);
+                oversizedReads++;
+                return Promise.resolve(Buffer.from('number one\n'));
+            });
+            const open = fs.promises.open;
+            t.mock.method(fs.promises, 'open', async (target, ...args) => {
+                const handle = await open(target, ...args);
+                if (target === file && args[0] === 'r') {
+                    t.mock.method(handle, 'read', () => {
+                        oversizedReads++;
+                        return Promise.resolve({ bytesRead: 0 });
+                    });
+                }
+                return handle;
+            });
+        } else {
+            fs.appendFileSync(file, Buffer.from([0xff]));
+        }
+        const { registry } = seedRegistry(t, repo);
+        const storage = new (built('storage/storageService').StorageService)(registry);
+        worktreeThread(storage, ui.provider.getDiffPlan(), name);
+        for (const command of ['refreshComments', 'refreshFiles']) {
+            assert.equal(await ui.command(command), 'applied');
+            const byPath = new Map(resolver.getAppliedState().projections.map(projection => [projection.thread.filePath, projection]));
+            assert.equal(oversizedReads, 0, 'oversized file must not reach a data read');
+            assert.equal(byPath.get(name).anchorStatus, 'unavailable');
+            assert.equal(byPath.get('draft.txt').effectiveStartLine, 0);
+        }
+    });
+}
+
+test('a refs placement check does not consume a comment notice before its file scan', async t => {
+    const { repo, ui, saved } = await openWorktreeComment(t);
+    const plan = ui.provider.getDiffPlan();
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    const reading = gate();
+    const git = built('git/gitService').GitService.prototype;
+    const original = git.checkoutState;
+    let paused = false;
+    t.mock.method(git, 'checkoutState', async function (...args) {
+        const state = await original.apply(this, args);
+        if (!paused) { paused = true; await reading.wait(); }
+        return state;
+    });
+    const refs = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview')();
+    ui.notifyGit();
+    await reading.entered;
+    repo.write('later.txt', 'untracked\n');
+    storage.addReplyToThread(plan.reviewId, saved.id, 'foreign reply', 'Reviewer');
+    const comments = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(registry.getReviewById(plan.reviewId)));
+    reading.release();
+    await (await refs).result;
+    await (await comments).result;
+    assert.ok(ui.provider.getAllFilePaths().includes('later.txt'));
+    assert.equal(ui.vscode.__createdCommentThreads.find(thread => !thread.disposed).comments.at(-1).body.value, 'foreign reply');
+});
+
+test('a linked checkout notice invalidates its in-flight placement check', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.git('switch', '-c', 'replacement');
+    repo.commit('base.txt', 'new branch\nnumber one\n');
+    repo.git('switch', 'feature');
+    const root = path.join(repo.root, '.git', 'linked');
+    repo.git('worktree', 'add', '-b', 'linked', root, 'feature');
+    fs.writeFileSync(path.join(root, 'base.txt'), 'number one\n');
+    await ui.activate();
+    const selection = observe(t, 'session/reviewSession', 'ReviewSession', 'handleWorktreeSelectionChanged')();
+    await ui.message({ type: 'selectWorktree', root });
+    await (await selection).result;
+    await ui.command('reviewUncommitted');
+    const { registry } = seedRegistry(t, repo);
+    worktreeThread(new (built('storage/storageService').StorageService)(registry), ui.provider.getDiffPlan(), 'base.txt');
+    await ui.command('refreshFiles');
+    const reading = gate();
+    let paused = false;
+    mockAnchorReads(t, async (read, file) => {
+        if (file === 'base.txt' && !paused) { paused = true; await reading.wait(); }
+        return read();
+    });
+    const check = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview');
+    const first = check();
+    ui.notifyGit();
+    await reading.entered;
+    repo.git('-C', root, 'switch', '-f', 'replacement');
+    ui.notifyGit();
+    reading.release();
+    const call = await first;
+    await call.result;
+    const state = call.receiver.reviewAnchorResolver.getAppliedState();
+    assert.equal(state.plan.branch, 'linked');
+    assert.equal(state.projections[0].effectiveStartLine, 0);
+    await (await check()).result;
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'replacement');
+});
+
+test('a thread on a file that left the diff does not retry the same comment revision', async t => {
+    const { repo, ui, resolver, session, saved } = await openWorktreeComment(t);
+    fs.unlinkSync(path.join(repo.root, 'draft.txt'));
+    await ui.command('refreshFiles');
+    assert.equal(resolver.getAppliedState().projections[0].anchorStatus, 'unavailable');
+    const scans = t.mock.method(ui.provider, 'prepareRefresh');
+    await session.markCommentsStale(saved.target.reviewId);
+    assert.equal(scans.mock.callCount(), 0);
+});
+
+test('projection verification backs off when its comment revision changes', async t => {
+    const { ui, session } = await openWorktreeComment(t);
+    await ui.command('refreshFiles');
+    const plan = ui.provider.getDiffPlan();
+    let changed = false;
+    mockAnchorReads(t, async read => {
+        if (!changed) { changed = true; session.storageService.markExternalChange(plan.reviewId); }
+        return read();
+    });
+    const delay = gate();
+    const waits = [];
+    const verify = session.verifyWorktreeProjections;
+    t.mock.method(session, 'verifyWorktreeProjections', function (active, shown, work, ...args) {
+        t.mock.method(work, 'delay', async ms => { waits.push(ms); await delay.wait(); });
+        return verify.call(this, active, shown, work, ...args);
+    });
+    const checking = session.handleHeadChanged();
+    try {
+        await Promise.race([delay.entered, checking]);
+        assert.deepEqual(waits, [200]);
+    } finally {
+        delay.release();
+    }
+    assert.equal(await checking, 'applied');
 });
 
 test('a failed Clear unlocks watcher reload after the registry recovers', async t => {

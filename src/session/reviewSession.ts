@@ -671,6 +671,7 @@ export class ReviewSession implements vscode.Disposable {
         if (!prepared || prepared.plan.reviewId !== reviewId) return 'failed';
         const { plan, files } = prepared;
         while (this.ownsComparison(work, active, plan)) {
+            const notice = this.refsNotice;
             const inputs = this.transitionCoordinator.captureInputs(reviewId, plan.kind === 'worktree' ? plan.worktreeRoot : undefined);
             const unchanged = plan.kind !== 'worktree' || await this.worktreeFilesUnchanged(active, plan, files, work);
             if (!this.ownsComparison(work, active, plan)) return 'superseded';
@@ -678,7 +679,9 @@ export class ReviewSession implements vscode.Disposable {
                 if (!unchanged) {
                     return this.prepareAndApply(active, { ensureCommentsFile: false, showError: false, persistSelection: false }, work);
                 }
-                if (await this.reloadCommentsInPlace(active, plan, files, inputs, work)) return 'applied';
+                const applied = await this.reloadCommentsInPlace(active, plan, files, inputs, work, false, notice);
+                if (applied === 'checkout-changed') return 'superseded';
+                if (applied) return 'applied';
             }
             await work.delay(COMMENTS_RETRY_MS);
         }
@@ -724,10 +727,15 @@ export class ReviewSession implements vscode.Disposable {
     /** Re-read comments without invalidating the plan or recording a selection. */
     private async reloadCommentsInPlace(
         active: Review, plan: DiffPlan, files: PreparedDiffState['files'], inputs: ReviewInputSnapshot, work: Work,
-        verification = false
-    ): Promise<boolean> {
+        verification = false, notice = this.refsNotice
+    ): Promise<boolean | 'checkout-changed'> {
         const comments = await this.reviewAnchorResolver.prepare(plan, files, undefined, work.signal);
         try {
+            if (this.ownsComparison(work, active, plan) && plan.kind === 'worktree'
+                && notice !== this.refsNotice && !this.gitService.isLocalWorktreeSelected()) {
+                const verifyingNotice = this.refsNotice;
+                if (!await this.matchesCheckout(plan) || verifyingNotice !== this.refsNotice) return 'checkout-changed';
+            }
             if (!this.ownsComparison(work, active, plan) || !this.transitionCoordinator.inputsAreCurrent(inputs)) {
                 return false;
             }
@@ -742,7 +750,8 @@ export class ReviewSession implements vscode.Disposable {
             } else {
                 this.commentController.loadAllThreads(plan, this.reviewAnchorResolver.applyPreparedState(comments));
             }
-            this.appliedCommentsRevisions.set(active.id, inputs.commentsRevision);
+            // Placement-only checks do not validate the list for a comment notice.
+            if (!verification) this.appliedCommentsRevisions.set(active.id, inputs.commentsRevision);
             this.refreshCommentUi();
             return true;
         } finally {
@@ -853,12 +862,13 @@ export class ReviewSession implements vscode.Disposable {
         if (active?.mode === 'uncommitted' && plan?.kind === 'worktree' && plan.reviewId === active.id) {
             // Local checkout moves are handled by the checkout/HEAD follow paths.
             // Status notices can still verify the closed projections.
+            const verificationNotice = this.refsNotice;
             const state = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
             if (!this.ownsComparison(work, active, plan)) return 'superseded';
             // Seeing the shown branch there ends exclusions made for another.
             if (state === 'match') {
                 this.expireExclusions(plan.worktreeRoot, plan.branch);
-                return this.verifyWorktreeProjections(active, plan, work);
+                return this.verifyWorktreeProjections(active, plan, work, verificationNotice);
             }
             // Rebuild only on a confirmed move of a linked checkout.
             if (state !== 'moved' || this.gitService.isLocalWorktreeSelected()) return 'applied';
@@ -1171,12 +1181,15 @@ export class ReviewSession implements vscode.Disposable {
         return plan?.kind === 'worktree' ? this.verifyWorktreeProjections(active, plan, work) : 'applied';
     }
 
-    private async verifyWorktreeProjections(active: Review, plan: WorktreeDiffPlan, work: Work): Promise<RequestResult> {
+    private async verifyWorktreeProjections(active: Review, plan: WorktreeDiffPlan, work: Work, notice = this.refsNotice): Promise<RequestResult> {
         const prepared = this.changedFilesProvider.getPreparedState();
         if (prepared?.plan !== plan || !this.reviewAnchorResolver.getAppliedState?.(plan)) return 'applied';
         while (this.ownsComparison(work, active, plan)) {
             const inputs = this.transitionCoordinator.captureInputs(active.id, plan.worktreeRoot);
-            if (await this.reloadCommentsInPlace(active, plan, prepared.files, inputs, work, true)) return 'applied';
+            const applied = await this.reloadCommentsInPlace(active, plan, prepared.files, inputs, work, true, notice);
+            if (applied === 'checkout-changed') return 'superseded';
+            if (applied) return 'applied';
+            if (work.current) await work.delay(COMMENTS_RETRY_MS);
         }
         return 'superseded';
     }
