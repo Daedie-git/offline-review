@@ -52,19 +52,14 @@ export class ReviewRegistry {
     }
 
     private loadRegistry(strict = false): void {
-        if (!fs.existsSync(this.registryPath)) {
-            this.registry = EMPTY_REGISTRY();
-            return;
-        }
-
         try {
             const parsed: unknown = JSON.parse(fs.readFileSync(this.registryPath, 'utf8'));
             if (!isCurrentRegistry(parsed)) {
                 throw new Error('Unsupported Offline Review registry format');
             }
             this.registry = parsed;
-        } catch {
-            if (strict) {
+        } catch (error: unknown) {
+            if (strict && !isMissing(error)) {
                 throw new Error('Review registry is malformed or unreadable; refusing to overwrite it');
             }
             // Unsupported or malformed registries are ignored. This release
@@ -99,6 +94,22 @@ export class ReviewRegistry {
             this._onDidChange.fire();
         }
         return result;
+    }
+
+    /** Read membership strictly while holding registry → review through publication. */
+    withReviewBucket<T>(reviewId: string, action: (review: Review) => T): T {
+        return this.mutateRegistry(() => {
+            const review = this.getReviewById(reviewId);
+            if (!review) throw new Error(`Offline Review ${reviewId} no longer exists`);
+            return this.lockReviewBucket(review, () => action(review));
+        });
+    }
+
+    /** The caller holds the registry lock. Keep the lock outside the directory being deleted. */
+    private lockReviewBucket<T>(review: Review, action: () => T): T {
+        this.getReviewDir(review); // Validate the UUID before building the lock path.
+        fs.mkdirSync(this.reviewsDir, { recursive: true });
+        return withFileLock(path.join(this.reviewsDir, `.${review.id.toLowerCase()}.lock`), action);
     }
 
     private saveRegistry(): void {
@@ -354,7 +365,7 @@ export class ReviewRegistry {
             if (!review) {
                 return;
             }
-            fs.rmSync(this.getReviewDir(review), { recursive: true, force: true });
+            this.lockReviewBucket(review, () => fs.rmSync(this.getReviewDir(review), { recursive: true, force: true }));
             this.registry.reviews = this.registry.reviews.filter(candidate => candidate.id !== id);
             if (this.registry.activeReviewId === id) {
                 this.registry.activeReviewId = undefined;
@@ -377,7 +388,7 @@ export class ReviewRegistry {
             const remove = (id: string): boolean => !confirmedIds || confirmedIds.has(id);
             this.registry.reviews = this.registry.reviews.filter(review => {
                 if (!remove(review.id)) return true;
-                fs.rmSync(this.getReviewDir(review), { recursive: true, force: true });
+                this.lockReviewBucket(review, () => fs.rmSync(this.getReviewDir(review), { recursive: true, force: true }));
                 return false;
             });
             if (this.registry.activeReviewId && remove(this.registry.activeReviewId)) this.registry.activeReviewId = undefined;

@@ -15,7 +15,6 @@ import { ReviewRegistry } from '../services/reviewRegistry';
 import { isFullObjectId, isMissing, isRecord, isUuid } from '../util/guards';
 import { OwnWriteTracker } from '../util/ownWrites';
 import { removeTemporaries, writeFileAtomic } from '../util/atomicWrite';
-import { withFileLock } from '../util/fileLock';
 
 /** Temporaries of writers that hold the review lock carry this tag. */
 const LOCKED_WRITER_TAG = 'locked';
@@ -157,7 +156,7 @@ export class StorageService {
         if (fs.existsSync(filePath)) {
             return;
         }
-        this.withReviewLock(reviewId, () => {
+        this.withReviewLock(reviewId, review => {
             if (fs.existsSync(filePath)) {
                 return;
             }
@@ -200,17 +199,8 @@ export class StorageService {
      * processes. The lock lives beside, not inside, the review directory, so
      * deleting the directory cannot remove a held lock.
      */
-    private withReviewLock<T>(reviewId: string, action: () => T): T {
-        // Another window may have deleted the review; never write comments
-        // for a review that is no longer registered.
-        this.reviewRegistry.reloadFromDisk();
-        const review = this.reviewRegistry.getReviewById(reviewId);
-        if (!review) {
-            throw new Error(`Offline Review ${reviewId} no longer exists`);
-        }
-        const reviewsDir = path.dirname(path.dirname(this.reviewRegistry.getCommentsFilePath(review)));
-        fs.mkdirSync(reviewsDir, { recursive: true });
-        return withFileLock(path.join(reviewsDir, `.${review.id.toLowerCase()}.lock`), action);
+    private withReviewLock<T>(reviewId: string, action: (review: Review) => T): T {
+        return this.reviewRegistry.withReviewBucket(reviewId, action);
     }
 
     /**
@@ -255,12 +245,8 @@ export class StorageService {
         author: string,
         sourceAnchor?: string
     ): ReviewThread {
-        const review = this.reviewRegistry.getReviewById(reviewId);
-        if (!review) {
-            throw new Error(`Offline Review ${reviewId} no longer exists`);
-        }
-        validateThreadTarget(review, target, filePath);
-        return this.withReviewLock(reviewId, () => {
+        return this.withReviewLock(reviewId, review => {
+            validateThreadTarget(review, target, filePath);
             const comments = this.loadCommentsForMutation(reviewId);
 
             const thread: ReviewThread = {

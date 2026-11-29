@@ -191,6 +191,11 @@
         "icon": "$(trash)"
       },
       {
+        "command": "localPrReview.resetStorageLock",
+        "title": "Reset Storage Lock",
+        "category": "Offline Review"
+      },
+      {
         "command": "localPrReview.activateReview",
         "title": "Activate Review"
       },

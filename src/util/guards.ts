@@ -20,7 +20,7 @@ export function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-function hasErrorCode(error: unknown, code: string): boolean {
+export function hasErrorCode(error: unknown, code: string): boolean {
     return error instanceof Error && 'code' in error
         && (error as NodeJS.ErrnoException).code === code;
 }
@@ -31,14 +31,4 @@ export function isMissing(error: unknown): boolean {
 
 export function isAlreadyExists(error: unknown): boolean {
     return hasErrorCode(error, 'EEXIST');
-}
-
-/** True only when `pid` provably no longer exists (not merely inaccessible). */
-export function isProcessDead(pid: number): boolean {
-    try {
-        process.kill(pid, 0);
-        return false;
-    } catch (error: unknown) {
-        return hasErrorCode(error, 'ESRCH');
-    }
 }

@@ -7,6 +7,7 @@ import {
     registerCommentCommands,
 } from './commands/commentCommands';
 import { registerReviewCommands } from './commands/reviewCommands';
+import { registerStorageLockReset } from './commands/storageLockCommands';
 import { registerWorkspaceCommentViewCommands } from './commands/workspaceCommentViewCommands';
 import { ReviewAnchorResolver } from './comments/reviewAnchorResolver';
 import { ReviewCommentController } from './comments/commentController';
@@ -22,6 +23,7 @@ import { formatReviewLabel } from './types';
 import { StorageService } from './storage/storageService';
 import { LocalReviewTool } from './tools/localReviewTool';
 import { errorMessage } from './util/guards';
+import { onLegacyFileLock } from './util/fileLock';
 import { BranchSelectorWebviewProvider } from './views/branchSelectorWebviewProvider';
 import { ChangedFilesProvider, FileChangeItem } from './views/changedFilesProvider';
 import { ReviewCommentsProvider } from './views/reviewCommentsProvider';
@@ -51,7 +53,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     const gitService = new GitService(workspaceRoot);
-    context.subscriptions.push(gitService);
+    context.subscriptions.push(
+        gitService,
+        registerStorageLockReset(workspaceRoot),
+        new vscode.Disposable(onLegacyFileLock(() => {
+            void vscode.window.showWarningMessage('An old storage lock was found. All windows must run the same Offline Review version.');
+        }))
+    );
     const reviewRegistry = new ReviewRegistry(gitService, workspaceRoot);
     const storageService = new StorageService(reviewRegistry);
     const transitionCoordinator = new ReviewTransitionCoordinator(storageService);

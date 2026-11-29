@@ -1,16 +1,25 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import { errorMessage, isAlreadyExists, isMissing, isProcessDead, isUuid } from './guards';
+import * as os from 'os';
+import { errorMessage, hasErrorCode, isAlreadyExists, isMissing, isRecord, isUuid } from './guards';
 
 const RETRY_MS = 25;
 const TIMEOUT_MS = 1000;
-const STALE_MS = 30_000;
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 
+interface LocalIdentity {
+    readonly bootId: string;
+    readonly pidNamespace: string;
+}
+
 interface LockRecord {
+    readonly version?: 2;
     readonly pid: number;
     readonly createdAt: number;
     readonly token: string;
+    readonly host?: string;
+    readonly bootId?: string;
+    readonly pidNamespace?: string;
 }
 
 interface AcquiredLock {
@@ -18,11 +27,46 @@ interface AcquiredLock {
     readonly token: string;
 }
 
-interface LockEntryIdentity {
-    readonly dev: number;
-    readonly ino: number;
-    readonly size: number;
-    readonly mtimeMs: number;
+export interface FileLockEntry {
+    readonly path: string;
+    readonly stat: fs.Stats;
+    readonly bytes: Buffer;
+    readonly record?: LockRecord;
+}
+
+let legacyWarning: (() => void) | undefined;
+let warnedLegacy = false;
+
+export function onLegacyFileLock(warn: () => void): () => void {
+    legacyWarning = warn;
+    return () => { if (legacyWarning === warn) legacyWarning = undefined; };
+}
+
+/** Read this process's view each time; an unavailable procfs proves nothing. */
+function localIdentity(): LocalIdentity | undefined {
+    if (process.platform !== 'linux') return undefined;
+    try {
+        const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+        const namespace = fs.statSync('/proc/self/ns/pid', { bigint: true }).ino;
+        if (isUuid(bootId) && namespace > 0n) return { bootId, pidNamespace: namespace.toString() };
+    } catch {
+        // No proof of a common boot and namespace.
+    }
+    return undefined;
+}
+
+function ownerState(record?: LockRecord): 'live' | 'dead' | 'unknown' {
+    if (record?.version !== 2 || !record.bootId || !record.pidNamespace) return 'unknown';
+    const local = localIdentity();
+    if (!local || local.bootId !== record.bootId || local.pidNamespace !== record.pidNamespace) return 'unknown';
+    try {
+        process.kill(record.pid, 0);
+        return 'live';
+    } catch (error: unknown) {
+        if (hasErrorCode(error, 'ESRCH')) return 'dead';
+        // EPERM means the matching namespace has a process we cannot signal.
+        return hasErrorCode(error, 'EPERM') ? 'live' : 'unknown';
+    }
 }
 
 export function withFileLock<T>(
@@ -37,183 +81,190 @@ export function withFileLock<T>(
         verifyDirectory();
         return result;
     } finally {
-        try {
-            fs.closeSync(acquired.descriptor);
-        } catch {
-            // Best effort only after the protected action has completed.
-        }
-        releaseOwnedLock(lockPath, acquired.token);
+        release(lockPath, acquired);
+    }
+}
+
+function createEntry(filePath: string, verifyDirectory: () => void): AcquiredLock {
+    const token = crypto.randomUUID();
+    verifyDirectory();
+    const descriptor = fs.openSync(filePath, 'wx', 0o600);
+    try {
+        verifyDirectory();
+        const record: LockRecord = {
+            version: 2, token, pid: process.pid, createdAt: Date.now(), host: os.hostname(), ...localIdentity(),
+        };
+        fs.writeFileSync(descriptor, `${JSON.stringify(record)}\n`, 'utf8');
+        verifyDirectory();
+        return { descriptor, token };
+    } catch (error: unknown) {
+        release(filePath, { descriptor, token });
+        throw error;
     }
 }
 
 function acquire(lockPath: string, verifyDirectory: () => void): AcquiredLock {
+    const marker = `${lockPath}.reclaim`;
     const started = Date.now();
     while (true) {
-        const token = crypto.randomUUID();
-        let descriptor: number | undefined;
-        try {
-            verifyDirectory();
-            descriptor = fs.openSync(lockPath, 'wx', 0o600);
-            verifyDirectory();
-            const record: LockRecord = { pid: process.pid, createdAt: Date.now(), token };
-            fs.writeFileSync(descriptor, `${JSON.stringify(record)}\n`, 'utf8');
-            // The lock is live coordination only. Comment-data crash durability is
-            // established by the separate temporary/publication directory milestones.
-            verifyDirectory();
-            return { descriptor, token };
-        } catch (error: unknown) {
-            if (descriptor !== undefined) {
-                try {
-                    fs.closeSync(descriptor);
-                } catch {
-                    // Preserve the acquisition error.
+        verifyDirectory();
+        if (!inspectEntry(marker)) {
+            let acquired: AcquiredLock | undefined;
+            try {
+                acquired = createEntry(lockPath, verifyDirectory);
+            } catch (error: unknown) {
+                if (!isAlreadyExists(error)) {
+                    throw new Error(`Offline Review storage lock could not be acquired: ${errorMessage(error)}`);
                 }
-                removeOwnedLockAfterFailedAcquire(lockPath, token);
             }
-            if (!isAlreadyExists(error)) {
-                throw new Error(`Offline Review storage lock could not be acquired: ${errorMessage(error)}`);
+            if (acquired) {
+                // A process may have checked the marker before a reclaimer
+                // created it and then acquired the lock after the unlink.
+                let blocked = true;
+                try {
+                    blocked = Boolean(inspectEntry(marker));
+                } finally {
+                    if (blocked) release(lockPath, acquired);
+                }
+                if (!blocked) return acquired;
             }
-            verifyDirectory();
-            tryReclaimDeadStaleLock(lockPath);
-            verifyDirectory();
-            if (Date.now() - started >= TIMEOUT_MS) {
-                throw new Error('Offline Review storage is busy in another process; reload and try again');
-            }
-            Atomics.wait(sleeper, 0, 0, RETRY_MS);
+            if (tryReclaim(lockPath, marker, verifyDirectory)) continue;
         }
+        if (Date.now() - started >= TIMEOUT_MS) {
+            const blocking = inspectFileLock(marker) ?? inspectFileLock(lockPath);
+            throw new Error(`Offline Review storage is busy in another process (${describeFileLock(blocking)}). `
+                + 'Retry, or use Offline Review: Reset Storage Lock after stopping all writers.');
+        }
+        Atomics.wait(sleeper, 0, 0, RETRY_MS);
     }
 }
 
-function tryReclaimDeadStaleLock(lockPath: string): void {
-    const identity = inspectLockEntry(lockPath);
-    if (!identity) {
-        return;
-    }
-    const record = readLockRecord(lockPath);
-    const reclaimable = record
-        ? Date.now() - record.createdAt >= STALE_MS && isProcessDead(record.pid)
-        : Date.now() - identity.mtimeMs >= STALE_MS;
-    if (!reclaimable) {
-        return;
-    }
-
-    const quarantinePath = uniqueQuarantinePath(lockPath);
+function tryReclaim(lockPath: string, marker: string, verifyDirectory: () => void): boolean {
+    const observed = inspectFileLock(lockPath)?.record;
+    if (!observed || ownerState(observed) !== 'dead') return false;
+    let reclaim: AcquiredLock;
     try {
-        fs.renameSync(lockPath, quarantinePath);
+        reclaim = createEntry(marker, verifyDirectory);
     } catch (error: unknown) {
-        if (isMissing(error)) {
-            return;
-        }
+        if (isAlreadyExists(error)) return false;
         throw error;
     }
-
-    const quarantinedIdentity = inspectLockEntry(quarantinePath);
-    const quarantinedRecord = record ? readLockRecord(quarantinePath) : undefined;
-    if (quarantinedIdentity
-        && sameLockEntry(identity, quarantinedIdentity)
-        && (!record || quarantinedRecord?.token === record.token)) {
-        unlinkBestEffort(quarantinePath);
-        return;
-    }
-    restoreQuarantineWithoutOverwrite(quarantinePath, lockPath);
-}
-
-function releaseOwnedLock(lockPath: string, token: string): void {
-    const record = readLockRecord(lockPath);
-    if (record?.token !== token) {
-        return;
-    }
-
-    const quarantinePath = uniqueQuarantinePath(lockPath);
     try {
-        fs.renameSync(lockPath, quarantinePath);
-    } catch {
-        return;
+        verifyDirectory();
+        const current = inspectFileLock(lockPath)?.record;
+        if (!current || current.token !== observed.token || ownerState(current) !== 'dead') return false;
+        verifyDirectory();
+        fs.unlinkSync(lockPath);
+        return true;
+    } finally {
+        release(marker, reclaim);
     }
-    const quarantined = readLockRecord(quarantinePath);
-    if (quarantined?.token === token) {
-        unlinkBestEffort(quarantinePath);
-        return;
-    }
-    restoreQuarantineWithoutOverwrite(quarantinePath, lockPath);
 }
 
-function removeOwnedLockAfterFailedAcquire(lockPath: string, token: string): void {
-    releaseOwnedLock(lockPath, token);
-}
-
-function restoreQuarantineWithoutOverwrite(quarantinePath: string, lockPath: string): void {
+function release(filePath: string, acquired: AcquiredLock): void {
+    try { fs.closeSync(acquired.descriptor); } catch { /* Already closed. */ }
+    // Use a quarantine on release so a replacement is never quietly unlinked.
     try {
-        fs.linkSync(quarantinePath, lockPath);
-        fs.unlinkSync(quarantinePath);
-    } catch {
-        // Preserve the quarantined record if another owner already has the lock.
-    }
-}
-
-function readLockRecord(lockPath: string): LockRecord | undefined {
-    let value: unknown;
-    try {
-        const stat = fs.lstatSync(lockPath);
-        if (stat.isSymbolicLink() || !stat.isFile()) {
-            return undefined;
+        if (inspectFileLock(filePath)?.record?.token !== acquired.token) return;
+        const quarantine = `${filePath}.${process.pid}.${crypto.randomUUID()}.quarantine`;
+        fs.renameSync(filePath, quarantine);
+        if (inspectFileLock(quarantine)?.record?.token === acquired.token) {
+            fs.unlinkSync(quarantine);
+        } else {
+            fs.linkSync(quarantine, filePath);
+            fs.unlinkSync(quarantine);
         }
-        value = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
     } catch {
-        return undefined;
+        // Best effort after the protected operation. A remaining entry fails closed.
     }
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-        return undefined;
-    }
-    const candidate = value as Record<string, unknown>;
-    if (Object.keys(candidate).length !== 3
-        || !Object.prototype.hasOwnProperty.call(candidate, 'pid')
-        || !Object.prototype.hasOwnProperty.call(candidate, 'createdAt')
-        || !Object.prototype.hasOwnProperty.call(candidate, 'token')
-        || typeof candidate.pid !== 'number'
-        || !Number.isSafeInteger(candidate.pid)
-        || candidate.pid <= 0
-        || typeof candidate.createdAt !== 'number'
-        || !Number.isFinite(candidate.createdAt)
-        || candidate.createdAt < 0
-        || typeof candidate.token !== 'string'
-        || !isUuid(candidate.token)) {
-        return undefined;
-    }
-    return candidate as unknown as LockRecord;
 }
 
-function inspectLockEntry(lockPath: string): LockEntryIdentity | undefined {
+function parseLockRecord(bytes: Buffer): LockRecord | undefined {
     try {
-        const stat = fs.lstatSync(lockPath);
-        if (stat.isSymbolicLink() || !stat.isFile()) {
-            throw new Error(`Unsafe Offline Review storage lock: ${lockPath}`);
+        const value: unknown = JSON.parse(bytes.toString('utf8'));
+        if (!isRecord(value) || typeof value.pid !== 'number' || !Number.isSafeInteger(value.pid) || value.pid <= 0
+            || typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt) || value.createdAt < 0
+            || typeof value.token !== 'string' || !isUuid(value.token)) return undefined;
+        if (value.version === 2 && typeof value.host === 'string'
+            && (value.bootId === undefined || (typeof value.bootId === 'string' && isUuid(value.bootId)))
+            && (value.pidNamespace === undefined || (typeof value.pidNamespace === 'string' && /^[1-9]\d*$/.test(value.pidNamespace)))) {
+            return value as unknown as LockRecord;
         }
-        return { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
+        if (Object.keys(value).length === 3) return { pid: value.pid, createdAt: value.createdAt, token: value.token };
+    } catch {
+        // A record that did not finish publishing cannot prove its owner.
+    }
+    return undefined;
+}
+
+function inspectEntry(filePath: string): fs.Stats | undefined {
+    try {
+        const stat = fs.lstatSync(filePath);
+        if (!stat.isFile()) throw new Error(`Unsafe Offline Review storage lock: ${filePath}`);
+        return stat;
     } catch (error: unknown) {
-        if (isMissing(error)) {
-            return undefined;
-        }
+        if (isMissing(error)) return undefined;
         throw error;
     }
 }
 
-function sameLockEntry(before: LockEntryIdentity, after: LockEntryIdentity): boolean {
-    if (before.dev !== 0 && before.ino !== 0 && after.dev !== 0 && after.ino !== 0) {
-        return before.dev === after.dev && before.ino === after.ino;
-    }
-    return before.size === after.size && before.mtimeMs === after.mtimeMs;
+function sameStat(a: fs.Stats, b: fs.Stats): boolean {
+    return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
-function uniqueQuarantinePath(lockPath: string): string {
-    return `${lockPath}.${process.pid}.${crypto.randomUUID()}.quarantine`;
-}
-
-function unlinkBestEffort(filePath: string): void {
+/** Capture an exact regular entry, not just its parsed token. */
+export function inspectFileLock(filePath: string): FileLockEntry | undefined {
+    const stat = inspectEntry(filePath);
+    if (!stat) return undefined;
     try {
-        fs.unlinkSync(filePath);
-    } catch {
-        // Best effort cleanup; an orphaned quarantine never acts as the lock.
+        const descriptor = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        let bytes: Buffer;
+        try {
+            const opened = fs.fstatSync(descriptor);
+            if (!opened.isFile() || !sameStat(stat, opened)) return undefined;
+            bytes = fs.readFileSync(descriptor);
+        } finally {
+            fs.closeSync(descriptor);
+        }
+        const after = inspectEntry(filePath);
+        if (!after || !sameStat(stat, after)) return undefined;
+        const record = parseLockRecord(bytes);
+        if (record && !record.version && legacyWarning && !warnedLegacy) {
+            warnedLegacy = true;
+            legacyWarning();
+        }
+        return { path: filePath, stat, bytes, record };
+    } catch (error: unknown) {
+        if (isMissing(error)) return undefined;
+        throw error;
     }
 }
 
+export function describeFileLock(entry?: FileLockEntry): string {
+    const record = entry?.record;
+    const created = record?.createdAt ?? entry?.stat.mtimeMs;
+    const age = created === undefined ? 'unknown' : `${Math.floor(Math.max(0, Date.now() - created) / 1000)}s`;
+    return `pid ${record?.pid ?? 'unknown'}, age ${age}, host ${record?.host || 'unknown'}`;
+}
+
+export function refuseLiveFileLock(entry: FileLockEntry): void {
+    if (ownerState(entry.record) === 'live') {
+        throw new Error(`Cannot reset a live local storage lock (${describeFileLock(entry)}).`);
+    }
+}
+
+/** Manual reset requires cooperating writers (including other resets) to be quiescent. */
+export function resetFileLocks(entries: readonly FileLockEntry[]): void {
+    const verify = (entry: FileLockEntry): void => {
+        const current = inspectFileLock(entry.path);
+        if (!current || !sameStat(entry.stat, current.stat) || !entry.bytes.equals(current.bytes)) {
+            throw new Error(`Storage lock changed since confirmation: ${entry.path}`);
+        }
+        refuseLiveFileLock(current);
+    };
+    entries.forEach(verify);
+    for (const entry of entries) {
+        verify(entry);
+        fs.unlinkSync(entry.path);
+    }
+}

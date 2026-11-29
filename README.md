@@ -117,6 +117,8 @@ Everything is offline under the workspace:
 
 Storage supports Windows, macOS, and Linux. Review comments and the review registry are replaced atomically (synced temporary file, then rename), so a crash never leaves a truncated file. Workspace-comment writes use a cooperating lock, synced temporary files, and recoverable publication. On filesystems without hard links (such as FAT/exFAT and some network mounts) workspace comments publish by rename instead; this only weakens protection against writers that ignore the lock. Linux additionally uses descriptor-relative paths to resist concurrent directory replacement. Other platforms validate canonical directory identities before and after I/O, but cannot provide the same race-free traversal guarantee through Node's filesystem API. On Windows, directory handles cannot be flushed; file contents are synced, but directory-entry durability across sudden power loss is not guaranteed. Windows file access follows the workspace's ACLs rather than POSIX permission bits.
 
+When sharing a workspace, upgrade every Offline Review window on every host together. Older versions do not use the same lock protocol. On Linux, a storage lock is recovered automatically only when its recorded boot and PID namespace match and the owner PID is gone. A reused live PID, an older lock record, or an interrupted lock or reclaim-marker creation can require **Offline Review: Reset Storage Lock**. Stop all Offline Review activity on every host before confirming, including other resets. The command checks the displayed entries again; it cannot enforce that quiescence across hosts.
+
 ## Performance
 
 Comments are read from local disk, so agent queries stay local instead of round-tripping a remote PR API:

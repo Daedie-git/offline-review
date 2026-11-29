@@ -3,92 +3,292 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { fork } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
-const { built, repository, seedRegistry } = require('../helpers/raceFixtures');
+const { built, editor, gate, repository, seedRegistry, temporaryDirectory } = require('../helpers/raceFixtures');
 
-test('deletion and a comment write cannot leave an orphan review bucket', {
-    todo: 'limitation: deleting after the membership check leaves an orphan comments file',
-}, async t => {
+const linux = { skip: process.platform !== 'linux' };
+
+function worker(t, input) {
+    built('util/fileLock');
+    const modulePath = Object.keys(require.cache).find(name => name.endsWith('/util/fileLock.js')
+        && name.includes('offline-review-race-build-'));
+    const compiledRoot = path.dirname(path.dirname(modulePath));
+    const child = fork(require.resolve('../helpers/storageLockWorker'), [JSON.stringify({ ...input, compiledRoot })]);
+    t.after(() => child.kill());
+    const events = [];
+    let wake;
+    let ended = false;
+    child.on('message', event => { events.push(event); wake?.(); });
+    const exit = new Promise(resolve => child.once('exit', (code, signal) => {
+        ended = true;
+        wake?.();
+        resolve({ code, signal });
+    }));
+    async function next(...types) {
+        for (;;) {
+            const index = events.findIndex(event => types.includes(event.type));
+            if (index >= 0) return events.splice(index, 1)[0];
+            if (ended) assert.fail(`worker exited without a ${types.join(' or ')} event`);
+            await new Promise(resolve => { wake = resolve; });
+        }
+    }
+    return { next, result: () => next('result'), exit };
+}
+
+async function leaveDeadLock(t, lock) {
+    const owner = worker(t, { operation: 'lock', lock, crashInLock: true });
+    assert.deepEqual(await owner.exit, { code: 0, signal: null });
+    return JSON.parse(fs.readFileSync(lock, 'utf8'));
+}
+
+function lockPath(repo, name = '.registry.lock') {
+    return path.join(path.dirname(repo.registryPath), name);
+}
+
+for (const field of ['bootId', 'pidNamespace']) {
+    test(`a contender cannot reclaim a dead PID from a different ${field}`, linux, async t => {
+        const lock = path.join(temporaryDirectory(t), '.registry.lock');
+        const record = await leaveDeadLock(t, lock);
+        record[field] = field === 'bootId' ? randomUUID() : String(BigInt(record.pidNamespace) + 1n);
+        fs.writeFileSync(lock, JSON.stringify(record));
+        const result = await worker(t, { operation: 'lock', lock }).result();
+        assert.equal(result.ok, false);
+        assert.match(result.error, new RegExp(`pid ${record.pid}, age \\d+s, host `));
+        assert.deepEqual(JSON.parse(fs.readFileSync(lock, 'utf8')), record);
+    });
+}
+
+test('another process reclaims a provably dead same-boot, same-namespace owner', linux, async t => {
+    const lock = path.join(temporaryDirectory(t), '.registry.lock');
+    const dead = await leaveDeadLock(t, lock);
+    assert.equal(dead.bootId, fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim());
+    assert.equal(dead.pidNamespace, String(fs.statSync('/proc/self/ns/pid', { bigint: true }).ino));
+    assert.equal((await worker(t, { operation: 'lock', lock }).result()).ok, true);
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(fs.existsSync(`${lock}.reclaim`), false);
+});
+
+for (const probeFailure of ['EPERM', 'procfs']) {
+    test(`${probeFailure} cannot authorize reclaim of a stale lock`, linux, async t => {
+        const lock = path.join(temporaryDirectory(t), '.registry.lock');
+        const record = await leaveDeadLock(t, lock);
+        const result = await worker(t, { operation: 'lock', lock, probeFailure, ownerPid: record.pid }).result();
+        assert.equal(result.ok, false);
+        assert.match(result.error, /busy in another process/);
+        assert.deepEqual(JSON.parse(fs.readFileSync(lock, 'utf8')), record);
+    });
+}
+
+test('a live owner blocks acquisition and cannot be reset', linux, async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo).review();
+    await ui.activate();
+    const lock = lockPath(repo);
+    const release = path.join(repo.root, '.git', 'release');
+    const owner = worker(t, { operation: 'lock', lock, gate: release });
+    await owner.next('held');
+    const contents = fs.readFileSync(lock);
+    let confirmed = false;
+    ui.vscode.window.showWarningMessage = async () => { confirmed = true; return 'Reset Storage Locks'; };
+    await ui.command('resetStorageLock');
+    assert.equal(confirmed, false);
+    assert.match(ui.notices.at(-1), /Cannot reset a live local storage lock/);
+    const contender = await worker(t, { operation: 'lock', lock }).result();
+    assert.equal(contender.ok, false);
+    assert.deepEqual(fs.readFileSync(lock), contents);
+    fs.writeFileSync(release, '');
+    assert.equal((await owner.result()).ok, true);
+});
+
+test('a delayed second reclaimer revalidates the token and does not unlink a live new owner', linux, async t => {
+    const root = temporaryDirectory(t);
+    const lock = path.join(root, '.registry.lock');
+    await leaveDeadLock(t, lock);
+    const resumeReclaim = path.join(root, 'resume-reclaim');
+    const late = worker(t, { operation: 'lock', lock, gate: resumeReclaim, beforeWx: `${lock}.reclaim` });
+    await late.next('held'); // It read the dead owner, but has not claimed the marker.
+    const releaseNew = path.join(root, 'release-new');
+    const winner = worker(t, { operation: 'lock', lock, gate: releaseNew });
+    await winner.next('held');
+    const replacement = fs.readFileSync(lock);
+    fs.writeFileSync(resumeReclaim, '');
+    assert.equal((await late.result()).ok, false);
+    assert.deepEqual(fs.readFileSync(lock), replacement);
+    fs.writeFileSync(releaseNew, '');
+    assert.equal((await winner.result()).ok, true);
+});
+
+for (const marker of [false, true]) {
+    test(`a crash immediately after ${marker ? 'reclaim-marker' : 'lock'} wx requires manual reset`, marker ? linux : {}, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        await seedRegistry(t, repo).review();
+        await ui.activate();
+        const lock = lockPath(repo);
+        const crashed = marker ? `${lock}.reclaim` : lock;
+        if (marker) await leaveDeadLock(t, lock);
+        const workerExit = await worker(t, { operation: 'lock', lock, crashAfterWx: crashed }).exit;
+        assert.deepEqual(workerExit, { code: 0, signal: null });
+        assert.equal(fs.statSync(crashed).size, 0);
+        if (marker) fs.unlinkSync(lock); // Also cover an orphan marker with no lock behind it.
+        const old = new Date(0);
+        fs.utimesSync(crashed, old, old);
+        const blocked = await worker(t, { operation: 'lock', lock }).result();
+        assert.equal(blocked.ok, false);
+        assert.equal(fs.existsSync(crashed), true);
+        ui.vscode.window.showWarningMessage = async message => {
+            assert.match(message, /every window on every host sharing this workspace/);
+            return 'Reset Storage Locks';
+        };
+        await ui.command('resetStorageLock');
+        assert.equal(fs.existsSync(crashed), false);
+        assert.equal((await worker(t, { operation: 'lock', lock }).result()).ok, true);
+    });
+}
+
+for (const changedEntry of ['token', 'marker']) {
+    test(`reset serializes dialogs and refuses a changed ${changedEntry}`, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        await seedRegistry(t, repo).review();
+        await ui.activate();
+        const lock = lockPath(repo);
+        const marker = `${lock}.reclaim`;
+        const record = { version: 2, token: randomUUID(), pid: 1, host: 'unknown-host', createdAt: Date.now() };
+        fs.writeFileSync(lock, JSON.stringify(record));
+        fs.writeFileSync(marker, '');
+        const dialog = gate();
+        let prompts = 0;
+        ui.vscode.window.showWarningMessage = async (_message, options) => {
+            prompts++;
+            assert.match(options.detail, /\.registry\.lock\.reclaim/);
+            await dialog.wait();
+            return 'Reset Storage Locks';
+        };
+        const resetting = ui.command('resetStorageLock');
+        await dialog.entered;
+        await ui.command('resetStorageLock');
+        assert.equal(prompts, 1);
+        const next = changedEntry === 'token' ? { ...record, token: randomUUID() } : record;
+        if (changedEntry === 'token') fs.writeFileSync(lock, JSON.stringify(next));
+        else fs.writeFileSync(marker, 'changed token-less marker');
+        dialog.release();
+        await resetting;
+        assert.match(ui.notices.at(-1), /changed since confirmation/);
+        assert.deepEqual(JSON.parse(fs.readFileSync(lock, 'utf8')), next);
+        assert.equal(fs.readFileSync(marker, 'utf8'), changedEntry === 'token' ? '' : 'changed token-less marker');
+    });
+}
+
+test('PID 1 from a different namespace is neither reclaimable nor proven live here', linux, async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo).review();
+    await ui.activate();
+    const lock = lockPath(repo);
+    const record = await leaveDeadLock(t, lock);
+    record.pid = 1;
+    record.pidNamespace = String(BigInt(record.pidNamespace) + 1n);
+    fs.writeFileSync(lock, JSON.stringify(record));
+    const result = await worker(t, { operation: 'lock', lock }).result();
+    assert.equal(result.ok, false);
+    assert.match(result.error, /pid 1, age \d+s, host /);
+    ui.vscode.window.showWarningMessage = async () => 'Reset Storage Locks';
+    await ui.command('resetStorageLock');
+    assert.equal(fs.existsSync(lock), false);
+});
+
+test('the editor warns once when it encounters a legacy lock', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo).review();
+    await ui.activate();
+    const lock = lockPath(repo);
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, createdAt: 0, token: randomUUID() }));
+    const warnings = [];
+    ui.vscode.window.showWarningMessage = async message => { warnings.push(message); return 'Cancel'; };
+    await ui.command('resetStorageLock');
+    await ui.command('resetStorageLock');
+    assert.equal(warnings.filter(message => /all windows must run the same offline review version/i.test(message)).length, 1);
+    assert.equal(fs.existsSync(lock), true);
+});
+
+for (const first of ['write', 'delete']) {
+    test(`delete and a comment write cannot leave an orphan when ${first} owns the registry first`, async t => {
+        const repo = repository(t);
+        const { registry, review } = seedRegistry(t, repo);
+        const saved = await review();
+        const dir = registry.getReviewDir(saved);
+        const release = path.join(repo.root, '.git', 'release');
+        const second = first === 'write' ? 'delete' : 'write';
+        const owner = worker(t, {
+            operation: first, root: repo.root, id: saved.id, gate: release,
+            ...(first === 'write' ? { beforeMkdir: dir } : { beforeRemove: dir }),
+        });
+        await owner.next('held');
+        const contender = worker(t, { operation: second, root: repo.root, id: saved.id, notifyContention: lockPath(repo) });
+        assert.equal((await contender.next('contended', 'result')).type, 'contended');
+        fs.writeFileSync(release, '');
+        assert.equal((await owner.result()).ok, true);
+        const result = await contender.result();
+        assert.equal(result.ok, second === 'delete');
+        if (second === 'write') assert.match(result.error, /no longer exists/);
+        assert.deepEqual(repo.registry().reviews, []);
+        assert.equal(fs.existsSync(dir), false);
+    });
+}
+
+test('Clear All holds the registry through bucket deletion and excludes unconfirmed creations', async t => {
     const repo = repository(t);
     const { registry, review } = seedRegistry(t, repo);
     const saved = await review();
-    const { StorageService } = built('storage/storageService');
-    const storage = new StorageService(registry);
-    const other = seedRegistry(t, repo).registry;
-    const commentsPath = registry.getCommentsFilePath(saved);
-    const reviewDir = path.dirname(commentsPath);
-    const mkdir = fs.mkdirSync;
-    let interleaved = false;
-    let retryDelete = false;
-    t.mock.method(fs, 'mkdirSync', function (target, ...args) {
-        if (target === reviewDir && !interleaved) {
-            interleaved = true;
-            try {
-                other.deleteReview(saved.id);
-            } catch (error) {
-                assert.match(error.message, /busy/);
-                retryDelete = true;
-            }
-        }
-        return mkdir.call(this, target, ...args);
-    });
-    try {
-        storage.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt' },
-            'feature.txt', 0, 0, 'concurrent comment', 'Reviewer');
-    } catch (error) {
-        assert.match(error.message, /no longer exists/);
-    }
-    if (retryDelete) other.deleteReview(saved.id);
-    assert.equal(interleaved, true);
-    assert.deepEqual(repo.registry().reviews, []);
-    assert.equal(fs.existsSync(commentsPath), false);
+    const confirmed = [saved.id];
+    const unconfirmed = await worker(t, { operation: 'create', root: repo.root, branch: 'not-confirmed' }).result();
+    assert.equal(unconfirmed.ok, true);
+    const release = path.join(repo.root, '.git', 'release');
+    const dir = registry.getReviewDir(saved);
+    const clear = worker(t, { operation: 'clear', root: repo.root, confirmed, beforeRemove: dir, gate: release });
+    await clear.next('held');
+    const common = { root: repo.root, notifyContention: lockPath(repo) };
+    const create = worker(t, { ...common, operation: 'create', branch: 'created-during-clear' });
+    const write = worker(t, { ...common, operation: 'write', id: saved.id });
+    assert.equal((await create.next('contended', 'result')).type, 'contended');
+    assert.equal((await write.next('contended', 'result')).type, 'contended');
+    fs.writeFileSync(release, '');
+    assert.equal((await clear.result()).ok, true);
+    const rejected = await write.result();
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /no longer exists/);
+    const created = await create.result();
+    assert.equal(created.ok, true);
+    assert.deepEqual(repo.registry().reviews.map(review => review.id).sort(), [unconfirmed.value, created.value].sort());
+    assert.equal(repo.registry().activeReviewId, created.value);
+    assert.equal(fs.existsSync(dir), false);
 });
 
-test('a stale lock is not reclaimed from a PID invisible in the contender’s namespace', {
-    todo: 'limitation: PID-namespace-local liveness can incorrectly reclaim a storage lock',
-}, async t => {
-    const repo = repository(t);
-    const { registry, review } = seedRegistry(t, repo);
-    await review();
-    const lock = path.join(path.dirname(repo.registryPath), '.registry.lock');
-    const owner = { pid: 12345, createdAt: Date.now() - 120_000, token: randomUUID() };
-    fs.writeFileSync(lock, JSON.stringify(owner));
-    const kill = process.kill;
-    t.mock.method(process, 'kill', function (pid, signal) {
-        if (pid === owner.pid && signal === 0) {
-            throw Object.assign(new Error('PID not present in this namespace'), { code: 'ESRCH' });
+for (const failure of ['unreadable', 'malformed']) {
+    test(`comment publication rejects a ${failure} registry even with cached membership`, async t => {
+        const repo = repository(t);
+        const { registry, review } = seedRegistry(t, repo);
+        const saved = await review();
+        const { StorageService } = built('storage/storageService');
+        const storage = new StorageService(registry);
+        if (failure === 'malformed') {
+            fs.writeFileSync(repo.registryPath, '{');
+        } else {
+            const read = fs.readFileSync;
+            const exists = fs.existsSync;
+            t.mock.method(fs, 'existsSync', file => file === repo.registryPath ? false : exists(file));
+            t.mock.method(fs, 'readFileSync', (file, ...args) => {
+                if (file === repo.registryPath) throw Object.assign(new Error('unreadable registry'), { code: 'EACCES' });
+                return read(file, ...args);
+            });
         }
-        return kill.call(this, pid, signal);
+        assert.throws(() => storage.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt' },
+            'feature.txt', 0, 0, 'not published', 'Reviewer'), /registry is malformed or unreadable/);
+        assert.equal(fs.existsSync(registry.getCommentsFilePath(saved)), false);
     });
-    assert.throws(() => registry.setPreferredBaseBranch('next'), /busy|owner/i);
-    assert.deepEqual(JSON.parse(fs.readFileSync(lock, 'utf8')), owner);
-    assert.equal(repo.registry().preferredBaseBranch, 'main');
-});
-
-test('a lock holder records identity that distinguishes unrelated PID 1 processes', {
-    skip: process.platform !== 'linux',
-    todo: 'limitation: lock records cannot distinguish PID 1 collisions',
-}, t => {
-    const repo = repository(t);
-    const { registry } = seedRegistry(t, repo, { seen: true });
-    const lock = path.join(path.dirname(repo.registryPath), '.registry.lock');
-    const fsWrite = fs.writeFileSync;
-    let owner;
-    t.mock.method(fs, 'writeFileSync', function (target, bytes, ...args) {
-        const result = fsWrite.call(this, target, bytes, ...args);
-        if (typeof target === 'number' && fs.existsSync(lock)) {
-            owner = JSON.parse(fs.readFileSync(lock, 'utf8'));
-        }
-        return result;
-    });
-    registry.setPreferredBaseBranch('next');
-    assert.equal(owner.pid, process.pid);
-    // A token is not mapped to a process. Two different PID 1 processes can
-    // be alive under the same kernel boot, so the namespace must be recorded.
-    const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-    const namespaceInode = String(fs.statSync('/proc/self/ns/pid').ino);
-    const fields = Object.values(owner).map(String);
-    assert.ok(fields.includes(bootId), 'the lock must identify the kernel boot');
-    assert.ok(fields.includes(namespaceInode), 'the lock must distinguish PID namespaces');
-});
+}

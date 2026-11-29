@@ -369,7 +369,7 @@ test('cooperating lock and content fingerprint prevent lost updates', () => {
     assert.equal(storage.load().threads[0].comments.length, 1);
 });
 
-test('old malformed locks are quarantined and recovered', () => {
+test('old malformed locks fail closed instead of being recovered', () => {
     const directory = temporaryDirectory('offline-code-comments-malformed-old-lock-');
     const lockPath = path.join(directory, '.workspace-comments.lock');
     fs.writeFileSync(lockPath, 'not json\n', { mode: 0o600 });
@@ -377,12 +377,8 @@ test('old malformed locks are quarantined and recovered', () => {
     fs.utimesSync(lockPath, old, old);
 
     const { withFileLock } = built('util/fileLock');
-    let ran = false;
-    withFileLock(lockPath, () => {
-        ran = true;
-    });
-    assert.equal(ran, true);
-    assert.equal(fs.existsSync(lockPath), false);
+    assert.throws(() => withFileLock(lockPath, () => assert.fail('the malformed lock was bypassed')), /busy in another process/);
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), 'not json\n');
 });
 
 test('recent malformed locks remain busy', () => {
@@ -395,7 +391,7 @@ test('recent malformed locks remain busy', () => {
     assert.equal(fs.readFileSync(lockPath, 'utf8'), 'not json\n');
 });
 
-test('dead stale JSON locks are recovered', () => {
+test('dead legacy JSON locks fail closed without boot and namespace proof', () => {
     const directory = temporaryDirectory('offline-code-comments-dead-lock-');
     const lockPath = path.join(directory, '.workspace-comments.lock');
     const deadPid = require('node:child_process').spawnSync(
@@ -408,12 +404,8 @@ test('dead stale JSON locks are recovered', () => {
     })}\n`);
 
     const { withFileLock } = built('util/fileLock');
-    let ran = false;
-    withFileLock(lockPath, () => {
-        ran = true;
-    });
-    assert.equal(ran, true);
-    assert.equal(fs.existsSync(lockPath), false);
+    assert.throws(() => withFileLock(lockPath, () => assert.fail('the legacy lock was bypassed')), /busy in another process/);
+    assert.equal(fs.existsSync(lockPath), true);
 });
 
 test('lock release does not delete a replacement owned by another token', () => {
