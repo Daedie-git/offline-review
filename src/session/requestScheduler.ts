@@ -120,6 +120,12 @@ export class RequestScheduler<T> {
         return result;
     }
 
+    /** Whether refresh work whose key starts with `prefix` is queued or running. */
+    hasPending(prefix: string): boolean {
+        return [...this.queued.keys()].some(key => key.startsWith(prefix))
+            || (this.running?.refresh.key.startsWith(prefix) ?? false);
+    }
+
     refreshIntent(key: string): T | undefined {
         return this.queued.get(key)?.intent ?? (this.running?.refresh.key === key ? this.running.work.intent : undefined);
     }

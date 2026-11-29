@@ -148,9 +148,12 @@ export class ReviewSession implements vscode.Disposable {
         if (checkout?.kind === 'checkout') {
             checkout.excluded.add(identity);
         }
-        // Background follows (save, linked-worktree status) must not recreate
-        // it either, until the user acts or the checkout changes again.
-        this.deletedComparisons.add(identity);
+        // A background follow (save, linked-worktree status) already pending
+        // must not recreate it either. Only pending ones: a later checkout or
+        // an independently created review is a new premise.
+        if (this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs')) {
+            this.deletedComparisons.add(identity);
+        }
     }
 
     restore(): Promise<RefreshResult> {
@@ -380,7 +383,12 @@ export class ReviewSession implements vscode.Disposable {
         return this.requestMode('branch', options);
     }
 
-    private async openMode(mode: ReviewMode, options: ReviewModeOptions, work: Work): Promise<RequestResult> {
+    private async openMode(
+        mode: ReviewMode,
+        options: ReviewModeOptions,
+        work: Work,
+        replacePersistedId?: string
+    ): Promise<RequestResult> {
         try {
             const branch = await this.gitService.getCurrentBranch();
             if (!work.current) return 'superseded';
@@ -403,7 +411,7 @@ export class ReviewSession implements vscode.Disposable {
             const review = base ? await this.getOrCreateBranchReview(base, branch, work)
                 : await this.getOrCreateUncommittedReview(branch, work);
             if (!work.current) return 'superseded';
-            const result = await this.prepareAndApply(review, { showError: !options.quiet }, work);
+            const result = await this.prepareAndApply(review, { showError: !options.quiet, replacePersistedId }, work);
             if (work.current && result === 'applied' && !options.quiet) {
                 const count = fileCountLabel(this.changedFilesProvider.getAllFilePaths().length);
                 const suffix = base === branch ? ' (intentional primary-branch self-review)' : '';
@@ -690,6 +698,7 @@ export class ReviewSession implements vscode.Disposable {
                 return await this.refreshMovedBranchReview(work);
             } finally {
                 this.refsCheckRunning = false;
+                this.deletedComparisons.clear(); // the follows pending at deletion have run
                 if (this.refsCheckAgain) {  // the scheduler refuses work after dispose
                     this.refsCheckAgain = false;
                     this.handleRepositoryStateChanged();
@@ -789,7 +798,11 @@ export class ReviewSession implements vscode.Disposable {
             const current = this.reviewRegistry.getActiveReview();
             if (current?.mode !== 'uncommitted' || current.id !== active.id
                 || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'applied';
-            return this.followWorktreeCheckout(work, current, selectedWorktreeRoot);
+            try {
+                return await this.followWorktreeCheckout(work, current, selectedWorktreeRoot);
+            } finally {
+                this.deletedComparisons.clear(); // the follows pending at deletion have run
+            }
         }, { delay: 500 });
     }
 
@@ -901,7 +914,11 @@ export class ReviewSession implements vscode.Disposable {
             const mode = intent?.mode ?? active?.mode;
             if (currentBranch && mode) {
                 const options = intent?.options ?? { quiet: true };
-                return this.openMode(mode, options, work);
+                // An automatic follow records its review only if the shared
+                // pointer still names the one this window showed; another
+                // window's newer choice stays.
+                const explicit = intent?.kind === 'mode' && !intent.options.quiet;
+                return this.openMode(mode, options, work, explicit ? undefined : active?.id);
             }
             if (!active || active.mode === 'uncommitted') {
                 if (!currentBranch && active) void vscode.window.showWarningMessage(

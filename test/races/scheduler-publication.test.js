@@ -365,3 +365,62 @@ test('a failed saved-branch pick still lets the shown review follow a local chec
     assert.equal(shown?.kind, 'worktree');
     assert.equal(shown?.branch, 'main', 'the uncommitted review followed the checkout');
 });
+
+test('deleting an old review does not block a later linked switch to that branch', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry } = seedRegistry(t, repo);
+    const starting = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const session = (await starting).receiver;
+    const linked = path.join(repo.root, '.git', 'linked');
+    repo.git('worktree', 'add', '-b', 'linked', linked, 'main');
+    await ui.message({ type: 'selectWorktree', root: linked });
+    await session.scheduler.enqueue('drain', async () => 'applied');
+    await ui.command('reviewUncommitted');                    // uncommitted on 'linked'
+    repo.git('branch', 'next', 'feature');
+    const old = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', old.id);                  // cleanup, no follow pending
+    await pause(1500);
+    repo.git('-C', linked, 'switch', 'next');                  // much later, in the linked worktree
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next', 'the later linked switch is followed');
+});
+
+test('reconciling a checkout after a failed pick keeps another window\'s newer selection', async t => {
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo, { base: 'origin/main' });
+    const branchReview = await review();
+    await ui.activate();
+    assert.equal(await ui.command('reviewUncommitted'), 'applied');
+    repo.git('branch', 'foreign-choice', 'feature');
+    const foreign = await registry.createUncommittedReview('foreign-choice', false);
+    const held = gate();
+    const scan = gitPrototype().getChangedFiles;
+    let branchReadsFail = true;
+    t.mock.method(gitPrototype(), 'getChangedFiles', async function (...args) {
+        if (branchReadsFail && args[0]?.kind === 'branch') {
+            await held.wait();
+            throw new Error('comparison read failed');
+        }
+        return scan.apply(this, args);
+    });
+    const pick = ui.command('activateReview', branchReview.id);
+    await held.entered;
+    repo.git('switch', 'main');
+    ui.notifyGit();
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    new ReviewRegistry({ async getCommitHash() { return 'a'.repeat(40); } }, repo.root)
+        .setActiveReview(foreign.id); // another window picks a review meanwhile
+    held.release();
+    await pick;
+    branchReadsFail = false;
+    await pause(1200);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'main', 'this window still follows the checkout');
+    assert.equal(repo.registry().activeReviewId, foreign.id, 'the other window\'s choice is kept');
+});
