@@ -9,6 +9,12 @@ export interface AtomicWriteOptions {
      * bits and a new one is created with 0o666 narrowed by the umask.
      */
     readonly mode?: number;
+    /**
+     * Marks temporaries of writers that hold a shared lock, so
+     * removeTemporaries() under that lock never touches temporaries of
+     * writers that do not take it (such as an older extension version).
+     */
+    readonly temporaryTag?: string;
 }
 
 /**
@@ -24,7 +30,7 @@ export function writeFileAtomic(
     const directory = path.dirname(filePath);
     const tempPath = path.join(
         directory,
-        `${temporaryPrefix(filePath)}${process.pid}.${crypto.randomUUID()}.tmp`
+        `${temporaryPrefix(filePath, options.temporaryTag)}${process.pid}.${crypto.randomUUID()}.tmp`
     );
     const mode = options.mode ?? currentMode(filePath);
     let descriptor: number | undefined;
@@ -59,13 +65,13 @@ export function writeFileAtomic(
 }
 
 /**
- * Remove every temporary writeFileAtomic may have left beside `filePath`
- * (a killed writer's). Only call this while holding a lock that every writer
- * of `filePath` also holds, so none of them can be live.
+ * Remove every temporary with `temporaryTag` that writeFileAtomic may have
+ * left beside `filePath` (a killed writer's). Only call this while holding the
+ * lock that every writer using that tag holds, so none of them can be live.
  */
-export function removeTemporaries(filePath: string): void {
+export function removeTemporaries(filePath: string, temporaryTag: string): void {
     const directory = path.dirname(filePath);
-    const prefix = temporaryPrefix(filePath);
+    const prefix = temporaryPrefix(filePath, temporaryTag);
     let names: string[];
     try {
         names = fs.readdirSync(directory);
@@ -92,8 +98,8 @@ export function removeTemporaries(filePath: string): void {
     }
 }
 
-function temporaryPrefix(filePath: string): string {
-    return `.${path.basename(filePath)}.`;
+function temporaryPrefix(filePath: string, temporaryTag?: string): string {
+    return `.${path.basename(filePath)}.${temporaryTag ? `${temporaryTag}.` : ''}`;
 }
 
 function currentMode(filePath: string): number | undefined {

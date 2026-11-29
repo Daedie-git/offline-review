@@ -1043,13 +1043,42 @@ test('review comment deletion holds the review lock and removes every leftover t
 
     // Once no writer holds the lock, any temporary is a killed writer's.
     const leftover = path.join(directory,
-        `.comments.json.${process.pid + 1}.33333333-3333-4333-8333-333333333333.tmp`);
-    const notOurs = path.join(directory, `.comments.json.${process.pid}.${'a'.repeat(36)}.tmp`);
+        `.comments.json.locked.${process.pid + 1}.33333333-3333-4333-8333-333333333333.tmp`);
+    const notOurs = path.join(directory, `.comments.json.locked.${process.pid}.${'a'.repeat(36)}.tmp`);
+    // An older extension version writes untagged temporaries without the lock.
+    const legacy = path.join(directory,
+        `.comments.json.${process.pid + 1}.55555555-5555-4555-8555-555555555555.tmp`);
     fs.writeFileSync(leftover, 'comment text');
     fs.writeFileSync(notOurs, 'unrelated');
+    fs.writeFileSync(legacy, 'possibly live');
     assert.equal(storage.deleteCommentsForReview(review.id), true);
     assert.equal(fs.existsSync(leftover), false, 'leftover comment text is removed');
     assert.equal(fs.existsSync(notOurs), true, 'a name no writer generates is kept');
+    assert.equal(fs.existsSync(legacy), true, 'a lock-less writer\'s temporary is kept');
+});
+
+test('a cleanup failure after a committed review write does not fail the write', async () => {
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'one', 'tester', 'line');
+    const directory = path.join(workspace, '.vscode/offline-reviews/reviews', review.id);
+    const revision = storage.getReviewRevision(review.id);
+    const originalReaddir = fs.readdirSync;
+    fs.readdirSync = (dir, ...rest) => {
+        if (dir === directory) {
+            const error = new Error('I/O error');
+            error.code = 'EIO';
+            throw error;
+        }
+        return originalReaddir(dir, ...rest);
+    };
+    try {
+        storage.addThread(review.id, target, 'file.ts', 0, 0, 'two', 'tester', 'line');
+    } finally {
+        fs.readdirSync = originalReaddir;
+    }
+    assert.equal(storage.loadCommentsForReview(review.id).threads.length, 2);
+    assert.equal(storage.getReviewRevision(review.id), revision + 1);
 });
 
 test('the registry stays 0600 and comment rewrites skip a needless chmod', async (t) => {

@@ -17,6 +17,9 @@ import { OwnWriteTracker } from '../util/ownWrites';
 import { removeTemporaries, writeFileAtomic } from '../util/atomicWrite';
 import { withFileLock } from '../util/fileLock';
 
+/** Temporaries of writers that hold the review lock carry this tag. */
+const LOCKED_WRITER_TAG = 'locked';
+
 export class StorageService {
     private readonly ownWrites = new OwnWriteTracker();
     private readonly reviewRevisions = new Map<string, number>();
@@ -138,10 +141,9 @@ export class StorageService {
         const reviewDir = path.dirname(filePath);
         fs.mkdirSync(reviewDir, { recursive: true });
         const serialized = JSON.stringify(comments, null, 2);
-        writeFileAtomic(filePath, serialized);
+        writeFileAtomic(filePath, serialized, { temporaryTag: LOCKED_WRITER_TAG });
         this.ownWrites.recordWrite(filePath, serialized);
-        // A killed writer's leftover would otherwise linger beside the file.
-        removeTemporaries(filePath);
+        this.removeLeftoverTemporaries(filePath);
         this.markReviewChanged(reviewId);
     }
 
@@ -161,8 +163,9 @@ export class StorageService {
             }
             fs.mkdirSync(path.dirname(filePath), { recursive: true });
             const serialized = JSON.stringify(this.createCommentsShell(review), null, 2);
-            writeFileAtomic(filePath, serialized);
+            writeFileAtomic(filePath, serialized, { temporaryTag: LOCKED_WRITER_TAG });
             this.ownWrites.recordWrite(filePath, serialized);
+            this.removeLeftoverTemporaries(filePath);
         });
     }
 
@@ -177,6 +180,19 @@ export class StorageService {
         }
         this.markReviewChanged(reviewId);
         return true;
+    }
+
+    /**
+     * After a committed write, drop a killed writer's leftover temporary. The
+     * write already succeeded, so a cleanup failure must not be reported as
+     * its failure; the next write or deletion tries again.
+     */
+    private removeLeftoverTemporaries(filePath: string): void {
+        try {
+            removeTemporaries(filePath, LOCKED_WRITER_TAG);
+        } catch {
+            // Best effort only.
+        }
     }
 
     /**
@@ -201,7 +217,7 @@ export class StorageService {
      * Returns whether a comments file existed.
      */
     private removeCommentsFile(filePath: string): boolean {
-        removeTemporaries(filePath);
+        removeTemporaries(filePath, LOCKED_WRITER_TAG);
         const existed = fs.existsSync(filePath);
         if (existed) {
             fs.unlinkSync(filePath);
