@@ -476,3 +476,26 @@ test('Refresh Comments clears both empty-state labels when the saved review was 
     assert.match(ui.treeMessage, /No review is open/);
     assert.equal(ui.state.compare, 'feature');
 });
+
+test('two delayed checkbox events from replaced rows both show their checks', async t => {
+    const { repo, ui, before } = await savedPair(t);
+    repo.commit('second.txt', 'second\n');
+    assert.equal(await ui.command('refreshFiles'), 'applied');
+    const rows = () => ui.provider.getAllFileItems();
+    const first = rows().find(item => item.fileChange.filePath === 'feature.txt'); // from the older plan
+    assert.equal(await ui.command('refreshFiles'), 'applied'); // an identical refresh
+    const second = rows().find(item => item.fileChange.filePath === 'second.txt'); // from the current plan
+    assert.ok(first && second);
+    ui.check(first); // a late click from the older row redraws every row
+    let redrawsForSecond = 0;
+    const listener = ui.provider.onDidChangeTreeData(() => { redrawsForSecond++; });
+    ui.check(second); // its row was replaced again by that redraw
+    listener.dispose();
+    assert.ok(redrawsForSecond > 0, 'VS Code is told to redraw the second row too');
+    ui.provider.getChildren();
+    const visible = path => rows().find(item => item.fileChange.filePath === path).checkboxState;
+    assert.equal(visible('feature.txt'), ui.vscode.TreeItemCheckboxState.Checked);
+    assert.equal(visible('second.txt'), ui.vscode.TreeItemCheckboxState.Checked);
+    const stored = repo.registry().reviews.find(review => review.id === before.id).reviewedFiles ?? [];
+    assert.deepEqual([...stored].sort(), ['feature.txt', 'second.txt']);
+});

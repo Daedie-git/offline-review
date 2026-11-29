@@ -183,9 +183,10 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
             return;
         }
         this.setFileReviewed(filePath, checked);
-        if (item.diffPlan !== this.plan) {
-            // The event came from a row an identical refresh replaced: redraw so
-            // the current row shows the state just saved.
+        if (!this.getAllFileItems().includes(item)) {
+            // The event came from a row that was since replaced (an identical
+            // refresh, or a redraw for another late click): redraw so the
+            // current row shows the state just saved.
             this.fireChange();
         }
     }
