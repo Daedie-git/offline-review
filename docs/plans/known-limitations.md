@@ -161,6 +161,26 @@ case). After a comment mutation the controller re-renders from the snapshot
 it committed under lock, guarded by revision, so a merged foreign reply in
 any thread appears.
 
+**Rev 5 amendment (after five review rounds on content staleness):** the
+hash moves off the changed-file list and onto the projection. Invariant: a
+closed file's projection records the hash of the exact bytes it was
+computed from.
+1. The changed-file staleness key is path, status and checkout only. No
+   content hash on the list, so no baseline learning, and the first
+   comment on a file never replaces the plan.
+2. On a HEAD or refs check, and on comment reload, each closed annotated
+   file is read once; its bytes are hashed and compared with the hash on
+   its projection. On a mismatch it is re-projected from those same bytes,
+   which records their hash. Open files use editor text and document
+   version, with no hash. Unannotated files are not read.
+3. A failed read keeps that file's previous projection and hash and is
+   retried on the next check. Decisions are per file, never aggregated.
+4. Results apply by thread id under the existing revision guard; a file's
+   projection list is never replaced wholesale, so threads added while a
+   check ran are kept.
+5. Open diffs of the current plan still get a content-provider change on
+   HEAD reconciliation, so unannotated open tabs show current bytes.
+
 ## Step 5 — honest selector during Git outages
 
 GitService distinguishes "Git unavailable" from detached HEAD and empty
