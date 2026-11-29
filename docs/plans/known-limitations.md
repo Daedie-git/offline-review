@@ -1,0 +1,146 @@
+# Plan: fix the known limitations
+
+Status: approved by the user; revised after plan review (rev 3). In progress
+on branch `limitations`.
+
+The limitations listed after the quality cleanup share four root causes. The
+plan fixes the causes, in order, each behind the regression tests from step 0.
+Unrelated `bug.md` fixes land as their own commits, not inside the refactors.
+
+## Step 0 — race probes become tests
+
+The review sidecars' probe scripts (`.git/captures/slot7/*.cjs`,
+`~/.cache/pi-tmp/offline-review-slot6/captures/*.cjs`) are rewritten as
+readable, deterministic tests in `test/races/`, discovered by `npm test`
+(verified by a deliberately failing nested test failing `npm run check`).
+Fixed behaviour must pass; known limitations are `todo` until their step.
+
+## Step 1 — explicit ownership in ReviewSession
+
+Replace the flag family (`refsCheckDeferred`, `headCheckDeferred`,
+`staleReloadDeferred`, `lateRestoreDeferred`, `pendingOpen`,
+`settledGeneration`, retry waiters) with three explicit concepts.
+
+1. **Requests** — things the user asked for: mode open, base pick, saved-review
+   activation, worktree pick, Refresh (Changed Files / Comments), Delete,
+   Clear, Clear All. Priority comes from the source (user action), never from
+   `quiet`, which only controls messages.
+   - One current request. Starting one immediately revokes the previous
+     request's right to publish (its generation), without waiting for the
+     previous request's Git call or dialog to return.
+   - A request resolves exactly once: applied, failed or superseded. Its
+     retries belong to it and run while it is unresolved (they are not
+     background work).
+   - Destructive commands take ownership when confirmed, and revalidate their
+     target then. A dialog answered after supersession or disposal does
+     nothing (no delete, checkout, persist or clear).
+   - A request records its target review once known.
+   - Superseding a request settles **its caller's promise** as `superseded`
+     immediately, even if its Git call or dialog never returns.
+   - A destructive dialog captures its generation when displayed; on a late
+     answer (newer request, disposal) it does nothing.
+   - A worktree pick is captured as a request at the webview click, before
+     `selectWorktree()` awaits Git; the resulting selection event (and the
+     automatic fallback to Local) is an input, not a second request.
+2. **Inputs** — facts that changed: checkout (named or detached), HEAD,
+   refs, comments file (per review id), working tree (per worktree root),
+   worktree selection, repository opened late. Each notice records its
+   revision **when it arrives**. An input change that invalidates the
+   current request's assumptions revokes that request at once (for example a
+   checkout during a mode open restarts that mode for the new branch; a
+   checkout never retargets an explicitly selected saved branch review).
+3. **Refresh work** — derived from inputs: re-prepare the comparison, reload
+   comments in place, follow moved refs, late restore. Coalesced per key
+   (review id, worktree root) keeping the latest revision; runs only while
+   no request is unresolved; publishes only if the review, plan and input
+   revision it read are still current; a refresh never revokes a request.
+   A request that preempts running refresh work revokes it.
+4. **Disposal** revokes everything; nothing starts, prompts, persists or
+   publishes afterwards.
+
+Tests must cover both orders: input/refresh arriving during a request, and a
+request preempting running refresh work.
+
+## Step 2 — a commit point for choices; invalidation by request
+
+- An explicit choice (base pick, mode open, saved-review activation) is
+  prepared first, then persisted under the registry lock (active pointer,
+  preferred base), then the prepared result is published synchronously. If
+  persisting fails, nothing is published and the selector shows the
+  displayed comparison. If publishing fails after persisting, this window
+  retries **its own committed choice** (not the shared startup pointer), and
+  until then every review mutation must match the displayed plan's review id. No shared state is
+  ever rolled back, which removes the same-base cross-window overwrite and
+  the drift after a failed deferred retry.
+- Deleting a review revokes requests whose target is (or resolves to) that
+  review's comparison identity. Revocation is tied to those requests, not a
+  timer: a new open started after the deletion is unaffected.
+- A base change for a review whose target branch was deleted creates the new
+  pair from **that review's** fallback target commit (new `ReviewRegistry`
+  API taking explicit commits).
+
+## Step 3 — locks: fail closed, reclaim only on the same kernel boot
+
+Automatic takeover by lease cannot guarantee exclusion (synchronous lock
+bodies cannot renew; a suspended process can resume and publish over its
+successor), and a dead *recorded* process does not prove the lock *now* at
+the path is safe to remove. So:
+
+- **Owner identity.** A lock record stores token, pid, process start time,
+  kernel boot id (Linux `/proc/sys/kernel/random/boot_id`) and PID namespace
+  inode, plus creation time. Records lacking any of these (other platforms,
+  legacy records) are never reclaimed automatically.
+- **Automatic reclaim** only with matching boot id and PID namespace and a
+  dead pid (or one whose start time differs). It runs under an exclusive
+  reclaim marker (`<lock>.reclaim`, created with `wx`), re-reads the record
+  under the marker, and removes it only if the token is unchanged; a second
+  reclaimer that finds the marker or a changed token backs off. Tested with
+  two reclaimers and a live new owner.
+- **Otherwise fail closed**: the operation reports the owner (pid, age,
+  host). **Offline Review: Reset Storage Lock** clears it after a
+  confirmation that all other windows are closed; it refuses a provably live
+  local owner and abandons the reset if the token changed since confirmation.
+- **Scope and order.** Workspace comments keep their own lock. For reviews,
+  upgraded writers use **the registry lock for every review-bucket
+  mutation** (comment writes, deletion, Clear All) plus the existing review
+  lock for comment read-modify-write, always acquired registry → review.
+  Membership is checked with a **strict** registry read under the registry
+  lock. Clear All deletes exactly the reviews it read under that lock;
+  concurrent creates wait for it. This closes the delete-vs-write orphan.
+- **Compatibility.** Lock paths are unchanged. Old windows neither take the
+  registry lock for comment writes nor understand the new record fields, so
+  **all windows must run the new version** (stated in the changelog; the
+  extension shows a one-time notice if it sees an old-format record).
+  Separate-process tests: takeover refusal across namespaces, same-boot dead
+  owner reclaim, PID reuse, two reclaimers, delete/write and Clear All
+  interleaves.
+
+## Step 4 — anchors resolved against what is displayed
+
+Instead of capturing and serving file bytes (memory, lifetime and
+invalidation costs), comment threads in an open working-tree document are
+placed by resolving anchors against that document's current text (the bytes
+the editor shows), keyed by the exact `git-local-review` URI, plan id and
+document version, and reconciled on open, change and close; a delayed disk
+projection is discarded if the file opened or changed meanwhile. The same
+projection feeds the controller, file badges and the LM tool. Thread
+reloads preserve each thread's collapsed state (today `loadAllThreads()`
+recreates threads expanded). Unopened files
+keep on-demand resolution. Staleness of the changed-file list compares
+content hashes as well as path, status and checkout (fixes the reset-pair
+case). After a comment mutation the controller re-renders from the snapshot
+it committed under lock, guarded by revision, so a merged foreign reply in
+any thread appears.
+
+## Step 5 — honest selector during Git outages
+
+GitService distinguishes "Git unavailable" from detached HEAD and empty
+branch lists (some methods currently map failures to `undefined`/`[]`). The
+selector shows "Git unavailable" with Retry.
+
+## Verification
+
+Every step: `npm run check` including `test/races/`, a pi diff review, the
+step's `todo` limitations turned into passing tests. Step 3 adds
+separate-process lock tests. Measure two-window lock hold/wait time and
+refresh latency before and after step 3 and step 4.
