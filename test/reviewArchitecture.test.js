@@ -2192,7 +2192,7 @@ test('a HEAD change during a pending request is handled once that request settle
     const uncommitted = { id: 'u', mode: 'uncommitted', branch: 'feature' };
     const { session, calls } = bugFixSession({
         registry: { active: uncommitted },
-        gitService: { isLocalWorktreeSelected: () => true, getCurrentBranch: async () => 'feature' },
+        gitService: { isLocalWorktreeSelected: () => true, getCurrentBranch: async () => 'feature', isCheckoutAt: async () => false },
     });
     const generation = session.transitionCoordinator.beginTransition(); // a checkout prompt is open
     await session.handleHeadChanged();
@@ -2243,4 +2243,21 @@ test('a HEAD refresh that cannot reach Git retries on the next repository event'
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.deepEqual(calls, [['transition', 'u', { persistSelection: false }]]);
     session.dispose();
+});
+
+test('a HEAD notice that the applied plan already reflects does not rebuild it', async () => {
+    installVscodeMock('/tmp/offline-review-head-redundant');
+    const uncommitted = { id: 'u', mode: 'uncommitted', branch: 'feature' };
+    const plan = { kind: 'worktree', reviewId: 'u', worktreeRoot: '/r', branch: 'feature', headCommit: 'c'.repeat(40) };
+    const { session, calls } = bugFixSession({
+        registry: { active: uncommitted },
+        gitService: {
+            isLocalWorktreeSelected: () => true,
+            getCurrentBranch: async () => 'feature',
+            isCheckoutAt: async (root, branch, head) => root === '/r' && branch === 'feature' && head === 'c'.repeat(40),
+        },
+        changedFilesProvider: { getDiffPlan: () => plan },
+    });
+    await session.handleHeadChanged();
+    assert.deepEqual(calls, [], 'an open diff on the current plan stays usable');
 });

@@ -356,7 +356,8 @@ export class ReviewSession implements vscode.Disposable {
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return;
         }
-        if (!keepActiveReview) {
+        // After Delete or Clear the review (and its pointer) is already gone.
+        if (!keepActiveReview && this.reviewRegistry.getActiveReview()) {
             try {
                 this.reviewRegistry.deactivateReview();
             } catch (error: unknown) {
@@ -1107,6 +1108,21 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
+    /** Whether the applied plan already reflects the checkout's current HEAD. */
+    private async planShowsCurrentHead(plan: DiffPlan | undefined): Promise<boolean> {
+        try {
+            if (plan?.kind === 'worktree') {
+                return await this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
+            }
+            if (plan?.kind === 'branch') {
+                return await this.gitService.getCommitHash(plan.targetBranch) === plan.targetCommit;
+            }
+        } catch {
+            // Unknown: refresh to be safe.
+        }
+        return false;
+    }
+
     async handleHeadChanged(): Promise<void> {
         if (!this.gitService.isLocalWorktreeSelected()) {
             return;
@@ -1155,6 +1171,9 @@ export class ReviewSession implements vscode.Disposable {
         if (detached) {
             await this.clearReviewUi();
             return;
+        }
+        if (await this.planShowsCurrentHead(plan)) {
+            return; // e.g. the transition this notice waited for already applied it
         }
         // Same review, new commit: refresh without re-recording the selection.
         await this.transitionToReview(active, { persistSelection: false });
