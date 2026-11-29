@@ -399,6 +399,7 @@ test('a successful review open requests selector recovery without a Git notice',
 test('an older failed dropdown request cannot erase a newer branch list', async t => {
     const ui = editor(t, repository(t));
     await ui.activate();
+    await ui.message({ type: 'requestState' });
     const git = built('git/gitService').GitService.prototype;
     const list = git.getBranches;
     let first = true;
@@ -540,22 +541,23 @@ test('a superseded automatic retry cannot replace a manual Retry', async t => {
     assert.deepEqual(ui.branches, ['feature', 'main']);
 });
 
-test('a healthy selector publication drops notices coalesced during recovery', async t => {
+test('steady status notices cause at most one follow-up after a healthy recovery read', async t => {
     const { ui, selector, control } = await startSelectorOutage(t);
-    const pending = gate();
+    const pauses = [gate(), gate()];
     control.read = async list => {
-        if (control.reads === 1) await pending.wait();
+        await pauses[control.reads - 1]?.wait();
         return list();
     };
     const reads = t.mock.method(selector, 'pushFullState');
     ui.notifyGit();
-    await pending.entered;
-    for (let index = 0; index < 8; index++) ui.notifyGit();
-    pending.release();
-    await reads.mock.calls[0].result;
-    await new Promise(resolve => setImmediate(resolve));
+    for (const pause of pauses) {
+        await pause.entered;
+        for (let index = 0; index < 8; index++) ui.notifyGit();
+        pause.release();
+    }
+    await reads.mock.calls[1].result;
     ui.notifyGit();
-    assert.equal(control.reads, 1);
+    assert.equal(control.reads, 2);
     assert.equal(ui.state.gitUnavailable, false);
 });
 
@@ -590,6 +592,137 @@ test('a dropdown focus during initial load still infers a base without replacing
     assert.equal(sidebar.input.value, 'fea');
 });
 
+for (const [message, method] of [['refreshBranches', 'getBranches'], ['refreshWorktrees', 'listWorktrees']]) {
+    test(`a successful ${message} read preserves the checkout recovery notice`, async t => {
+        const ui = editor(t, repository(t));
+        const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+        await ui.activate();
+        const selector = (await restoring).receiver.branchSelectorProvider;
+        const git = built('git/gitService').GitService.prototype;
+        const branch = git.getCurrentBranch;
+        let down = true;
+        t.mock.method(git, 'getCurrentBranch', async function () {
+            if (down) throw new Error('checkout unavailable');
+            return branch.call(this);
+        });
+        await ui.message({ type: 'requestState' });
+        assert.equal(ui.state.gitUnavailable, true);
+        down = false;
+        const reads = t.mock.method(selector, 'pushFullState');
+        const pending = gate();
+        const list = git[method];
+        let first = true;
+        t.mock.method(git, method, async function (...args) {
+            if (first) { first = false; await pending.wait(); }
+            return list.apply(this, args);
+        });
+        const dropdown = ui.message({ type: message });
+        await pending.entered;
+        ui.notifyGit();
+        pending.release();
+        await dropdown;
+        assert.equal(reads.mock.callCount(), 1);
+        await reads.mock.calls[0].result;
+        assert.equal(ui.state.gitUnavailable, false);
+        assert.equal(ui.state.currentBranch, 'feature');
+    });
+}
+
+test('a branch list read does not block fallback from a removed worktree', async t => {
+    const repo = repository(t);
+    const linked = path.join(repo.root, '.git', 'linked');
+    repo.git('worktree', 'add', '-b', 'linked', linked, 'feature');
+    await seedRegistry(t, repo).review();
+    const ui = editor(t, repo);
+    await ui.activate();
+    await ui.message({ type: 'selectWorktree', root: linked });
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.worktreeState.selectedRoot, linked);
+    const git = built('git/gitService').GitService.prototype;
+    const list = git.listWorktrees;
+    const pending = gate();
+    let first = true;
+    t.mock.method(git, 'listWorktrees', async function (...args) {
+        const result = await list.apply(this, args);
+        if (first) { first = false; await pending.wait(); }
+        return result;
+    });
+    repo.git('worktree', 'remove', '--force', linked);
+    const worktrees = ui.message({ type: 'refreshWorktrees' });
+    await pending.entered;
+    await ui.message({ type: 'refreshBranches' });
+    pending.release();
+    await worktrees;
+    assert.equal(ui.worktreeState.selectedRoot, repo.root);
+    assert.ok(!ui.worktreeState.worktrees.some(worktree => worktree.root === linked));
+});
+
+test('a checkout notice during successful recovery verifies the newer linked HEAD', async t => {
+    const repo = repository(t);
+    const linked = path.join(repo.root, '.git', 'linked');
+    repo.git('worktree', 'add', '-b', 'linked', linked, 'feature');
+    repo.git('branch', 'later', repo.feature);
+    await seedRegistry(t, repo).review();
+    const ui = editor(t, repo);
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const selector = (await restoring).receiver.branchSelectorProvider;
+    await ui.message({ type: 'selectWorktree', root: linked });
+    const git = built('git/gitService').GitService.prototype;
+    const current = git.getCurrentBranch;
+    let down = true;
+    const pending = gate();
+    let first = true;
+    t.mock.method(git, 'getCurrentBranch', async function (...args) {
+        if (down) throw new Error('checkout unavailable');
+        const branch = await current.apply(this, args);
+        if (first) { first = false; await pending.wait(); }
+        return branch;
+    });
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.state.gitUnavailable, true);
+    down = false;
+    const reads = t.mock.method(selector, 'pushFullState');
+    ui.notifyGit();
+    await pending.entered;
+    repo.git('-C', linked, 'switch', 'later');
+    ui.notifyGit();
+    pending.release();
+    await reads.mock.calls[0].result;
+    assert.equal(reads.mock.callCount(), 2);
+    await reads.mock.calls[1].result;
+    assert.equal(ui.state.currentBranch, 'later');
+    assert.equal(ui.state.gitUnavailable, false);
+    assert.equal(ui.worktreeState.worktrees.find(worktree => worktree.root === linked).branch, 'later');
+});
+
+test('review-state changes do not discard an in-flight branch list', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const selector = (await restoring).receiver.branchSelectorProvider;
+    await ui.message({ type: 'requestState' });
+    const git = built('git/gitService').GitService.prototype;
+    const list = git.getBranches;
+    const pending = gate();
+    t.mock.method(git, 'getBranches', async function (...args) {
+        const result = await list.apply(this, args);
+        await pending.wait();
+        return result;
+    });
+    repo.git('branch', 'created-meanwhile');
+    const dropdown = ui.message({ type: 'refreshBranches' });
+    await pending.entered;
+    selector.setMode('uncommitted');
+    selector.setTargetBranch('feature');
+    selector.setReviewState({ currentBranch: 'feature' });
+    pending.release();
+    await dropdown;
+    assert.ok(ui.branches.includes('created-meanwhile'));
+    assert.equal(ui.state.mode, 'uncommitted');
+});
+
 test('an unavailable upstream lookup is distinguishable from no upstream', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
@@ -621,7 +754,7 @@ test('a remote query failure keeps local branches and marks remotes unavailable'
     unavailable = true;
     const { RemoteBranchesUnavailableError } = built('git/gitService');
     await assert.rejects(git.getBranches(true), RemoteBranchesUnavailableError);
-    await ui.message({ type: 'refreshBranches' });
+    await ui.message({ type: 'requestState' });
     const sidebar = renderSelector();
     sidebar.render(ui.state);
     assert.equal(ui.state.gitUnavailable, false);
