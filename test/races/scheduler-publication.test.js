@@ -143,3 +143,28 @@ test('the selector still publishes branch and worktree lists if the current labe
     assert.notEqual(ui.worktreeState, priorWorktrees);
     assert.equal(ui.state.currentBranch, '');
 });
+
+test('status notices faster than one ref verification do not keep a branch Refresh from resolving', async t => {
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo).review();
+    await ui.activate();
+    const git = built('git/gitService').GitService.prototype;
+    const original = git.getCommitHash;
+    t.mock.method(git, 'getCommitHash', async function (...args) {
+        await sleep(100); // slow ref reads (network filesystem, loaded machine)
+        return original.apply(this, args);
+    });
+    const scan = git.getChangedFiles;
+    t.mock.method(git, 'getChangedFiles', async function (...args) { await sleep(100); return scan.apply(this, args); });
+    const timer = setInterval(() => ui.notifyGit(), 60);
+    let result = 'pending';
+    ui.command('refreshFiles').then(value => { result = value; });
+    try {
+        await sleep(1500);
+    } finally {
+        clearInterval(timer);
+    }
+    assert.equal(result, 'applied', 'resolves while status notices keep arriving');
+});

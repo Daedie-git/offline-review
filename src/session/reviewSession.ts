@@ -72,6 +72,9 @@ export interface ReviewSessionDependencies {
  * filesystem notices only enqueue refresh work; they never take ownership
  * from a request that is still valid.
  */
+/** Endpoint re-checks per preparation when notices keep arriving. */
+const MAX_REVERIFY_PASSES = 3;
+
 export class ReviewSession implements vscode.Disposable {
     private readonly gitService: GitService;
     private readonly reviewRegistry: ReviewRegistry;
@@ -210,8 +213,14 @@ export class ReviewSession implements vscode.Disposable {
                 verifiedNotice = guarded.value.notice;
                 let matches = true;
                 // A notice can arrive during verification itself. Recheck Git,
-                // not the file scan, until a check covers the latest notice.
-                while (verifiedNotice !== this.refsNotice && matches) {
+                // not the file scan, a bounded number of times: status notices
+                // can arrive faster than a check, and must not keep a request
+                // from ever resolving. If the last check matched, publish; a
+                // later move is still caught by the refs refresh that notice
+                // queued, which runs once this request resolves.
+                let passes = 0;
+                while (verifiedNotice !== this.refsNotice && matches && passes < MAX_REVERIFY_PASSES) {
+                    passes++;
                     verifiedNotice = this.refsNotice;
                     matches = await this.matchesCheckout(guarded.value.prepared.plan);
                     if (!ownsRoot()) return 'superseded';
@@ -225,7 +234,7 @@ export class ReviewSession implements vscode.Disposable {
                 this.storageService.ensureCommentsFileForReview(review.id);
             }
             if (!work.current) return 'superseded';
-            if (verifiedNotice !== this.refsNotice || !this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) return 'failed';
+            if (!this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) return 'failed';
             if (options.persistSelection === false) {
                 // Not recording a selection means no registry write to fail
                 // on a deleted review; check that it still exists instead.

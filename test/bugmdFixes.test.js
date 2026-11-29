@@ -174,3 +174,33 @@ test('WV-06: a dropped post does not count as recovery', async () => {
     }
     assert.equal(warnings.length, 1);
 });
+
+test('the selector infers and persists no default base while the current branch is unreadable', async () => {
+    installVscodeMock('/tmp/offline-review-label-unavailable');
+    const { BranchSelectorWebviewProvider } = built('views/branchSelectorWebviewProvider');
+    const persisted = [];
+    let handler;
+    const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
+        getBranches: async () => ['feature', 'origin/feature'],
+        getCurrentBranch: async () => { throw new Error('symbolic-ref failed'); },
+        listWorktrees: async () => [],
+        getSelectedWorktreeRoot: () => '/tmp/offline-review-label-unavailable',
+        getPrimaryBranch: async () => undefined,
+        getSoleLocalBranch: async () => 'feature',
+        getUpstreamBranch: async () => 'origin/feature',
+    }, {
+        getPreferredBaseBranch: () => undefined,
+        getActiveMode: () => 'branch',
+        getActiveReview: () => undefined,
+        setPreferredBaseBranch: base => persisted.push(base),
+    });
+    provider.resolveWebviewView({
+        webview: {
+            options: {}, cspSource: 'vscode-resource:', asWebviewUri: uri => uri,
+            onDidReceiveMessage: callback => { handler = callback; return { dispose() {} }; },
+            postMessage: async () => true,
+        },
+    }, {}, {});
+    await handler({ type: 'requestState' });
+    assert.deepEqual(persisted, []);
+});

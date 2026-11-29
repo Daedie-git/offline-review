@@ -18,6 +18,9 @@ interface ReviewViewState {
     mode?: ReviewMode;
 }
 
+/** The current branch could not be read (Git unavailable), as opposed to detached. */
+const LABEL_UNAVAILABLE = Symbol('label unavailable');
+
 export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider {
     /** Lists whose refresh failure has been reported since they last succeeded. */
     private readonly refreshFailuresReported = new Set<'branches' | 'worktrees'>();
@@ -127,7 +130,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         const generation = ++this.stateGeneration;
         const [branches, currentBranch, worktrees] = await Promise.all([
             this.gitService.getBranches(true),
-            this.gitService.getCurrentBranch().catch(() => undefined),
+            this.gitService.getCurrentBranch().catch(() => LABEL_UNAVAILABLE),
             this.gitService.listWorktrees(),
         ]);
         if (generation !== this.stateGeneration) {
@@ -135,12 +138,16 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
         this.branches = branches;
         this.worktrees = worktrees;
-        this.currentBranch = currentBranch ?? '';
+        const labelUnavailable = currentBranch === LABEL_UNAVAILABLE;
+        this.currentBranch = typeof currentBranch === 'string' ? currentBranch : '';
         const active = this.reviewRegistry.getActiveReview();
         // A saved review may still compare against a deleted base (its
         // fallback commit): keep describing it rather than relabel it.
         const showsDeletedBase = active?.mode === 'branch' && active.baseBranch === this.baseBranch;
-        if (!this.baseBranch || (!this.branches.includes(this.baseBranch) && !showsDeletedBase)) {
+        // Inferring a default base needs the current branch (to exclude it);
+        // without it, show the lists but infer and persist nothing.
+        if (!labelUnavailable
+            && (!this.baseBranch || (!this.branches.includes(this.baseBranch) && !showsDeletedBase))) {
             const base = await this.defaultBase(this.branches, this.currentBranch) ?? '';
             if (generation !== this.stateGeneration) {
                 return;
