@@ -292,3 +292,76 @@ test('an unreadable linked checkout during the follow-up check keeps the plan an
     await new Promise(resolve => setTimeout(resolve, 1200));
     assert.equal(ui.provider.getDiffPlan(), plan, 'the same plan object: open diffs still take comments');
 });
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function linkedReviewSetup(t) {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry } = seedRegistry(t, repo);
+    const starting = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const session = (await starting).receiver;
+    const linked = path.join(repo.root, '.git', 'linked');
+    repo.git('worktree', 'add', '-b', 'linked', linked, 'main');
+    await ui.message({ type: 'selectWorktree', root: linked });
+    await session.scheduler.enqueue('drain', async () => 'applied');
+    await ui.command('reviewUncommitted');
+    return { repo, ui, registry, session, linked };
+}
+
+test('the selected linked worktree is removed externally', async t => {
+    const { repo, ui, session, linked } = await linkedReviewSetup(t);
+    assert.equal(ui.provider.getDiffPlan()?.worktreeRoot, linked);
+    repo.git('worktree', 'remove', '--force', linked);
+    ui.notifyGit();                                   // the local repository reports a status change
+    await pause(2500);
+    assert.notEqual(session.gitService.getSelectedWorktreeRoot(), linked, 'falls back to Local');
+    assert.notEqual(ui.provider.getDiffPlan()?.worktreeRoot, linked);
+});
+
+test('a linked review deleted during a pending linked follow stays deleted', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const next = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();                                   // refs follow is pending (debounced)
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', next.id);
+    await pause(1500);
+    const count = repo.registry().reviews.filter(r => r.mode === 'uncommitted' && r.branch === 'next').length;
+    assert.equal(count, 0, 'the pending linked follow does not recreate it');
+});
+
+test('a failed saved-branch pick still lets the shown review follow a local checkout', async t => {
+    const repo = repository(t);
+    repo.trackMain();
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo, { base: 'origin/main' });
+    const branchReview = await review();
+    await ui.activate();
+    assert.equal(await ui.command('reviewUncommitted'), 'applied');
+    assert.equal(ui.provider.getDiffPlan()?.kind, 'worktree');
+    registry.reloadFromDisk?.();
+    const held = gate();
+    const scan = gitPrototype().getChangedFiles;
+    let branchReadsFail = true;
+    t.mock.method(gitPrototype(), 'getChangedFiles', async function (...args) {
+        if (branchReadsFail && args[0]?.kind === 'branch') {
+            await held.wait();
+            throw new Error('comparison read failed');
+        }
+        return scan.apply(this, args);
+    });
+    const pick = ui.command('activateReview', branchReview.id);
+    await held.entered;
+    repo.git('switch', 'main');
+    ui.notifyGit();
+    held.release();
+    assert.notEqual(await pick, 'applied');
+    branchReadsFail = false;
+    await pause(1200);
+    const shown = ui.provider.getDiffPlan();
+    assert.equal(shown?.kind, 'worktree');
+    assert.equal(shown?.branch, 'main', 'the uncommitted review followed the checkout');
+});

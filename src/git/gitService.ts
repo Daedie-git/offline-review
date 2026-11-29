@@ -513,7 +513,15 @@ export class GitService {
                 ? 'match'
                 : 'moved';
         } catch {
-            return 'unknown';
+            // A removed worktree is not a transient failure: confirm membership
+            // from the local repository. Only if that fails too is it unknown.
+            try {
+                const linked = (await this.listWorktrees())
+                    .some(worktree => sameRoot(worktree.root, worktreeRoot));
+                return linked ? 'unknown' : 'moved';
+            } catch {
+                return 'unknown';
+            }
         }
     }
 

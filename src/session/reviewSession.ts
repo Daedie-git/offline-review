@@ -95,6 +95,8 @@ export class ReviewSession implements vscode.Disposable {
     /** When the oldest not-yet-checked repository notice arrived. */
     private refsPendingSince: number | undefined;
     private refsCheckRunning = false;
+    /** Comparisons deleted while background follows were pending. */
+    private readonly deletedComparisons = new Set<string>();
     private refsCheckAgain = false;
     private comparisonReview: Review | undefined;
     private readonly appliedCommentsRevisions = new Map<string, number>();
@@ -121,6 +123,7 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Start an explicit request without giving callers control of its ownership. */
     private request(task: (work: Work) => Promise<RequestResult>, intent?: Intent): Promise<RequestResult> {
+        this.deletedComparisons.clear(); // an explicit request may reopen anything
         return this.scheduler.run(intent, async work => {
             const result = await task(work);
             if (intent && work.current && result === 'applied') this.scheduler.discard(CHECKOUT);
@@ -138,12 +141,16 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Exclude this identity only from checkout work already pending at deletion. */
     reviewDeleted(review: Review): void {
+        const identity = review.mode === 'branch'
+            ? comparisonIdentity(review.targetBranch, review.baseBranch)
+            : comparisonIdentity(review.branch);
         const checkout = this.scheduler.refreshIntent(CHECKOUT);
         if (checkout?.kind === 'checkout') {
-            checkout.excluded.add(review.mode === 'branch'
-                ? comparisonIdentity(review.targetBranch, review.baseBranch)
-                : comparisonIdentity(review.branch));
+            checkout.excluded.add(identity);
         }
+        // Background follows (save, linked-worktree status) must not recreate
+        // it either, until the user acts or the checkout changes again.
+        this.deletedComparisons.add(identity);
     }
 
     restore(): Promise<RefreshResult> {
@@ -802,6 +809,9 @@ export class ReviewSession implements vscode.Disposable {
         if (current.mode === 'uncommitted' && branch === current.branch) {
             return this.prepareAndApply(current, { showError: false, persistSelection: false }, work);
         }
+        if (this.deletedComparisons.has(comparisonIdentity(branch))) {
+            return 'superseded'; // deleted while this follow was pending
+        }
         const next = await this.getOrCreateUncommittedReview(branch, work);
         if (!work.current || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'superseded';
         return this.prepareAndApply(next, { showError: false, replacePersistedId: current.id }, work);
@@ -850,6 +860,7 @@ export class ReviewSession implements vscode.Disposable {
 
     handleCheckoutChanged({ branch }: GitCheckoutChange): void {
         if (this.scheduler.disposed || !this.gitService.isLocalWorktreeSelected()) return;
+        this.deletedComparisons.clear(); // a new checkout is a new premise
         const root = this.gitService.getSelectedWorktreeRoot();
         this.transitionCoordinator.markGitChanged();
         this.gitFileContentProvider.refreshAllWorkingTree(root);
@@ -860,8 +871,11 @@ export class ReviewSession implements vscode.Disposable {
             : pending?.kind === 'checkout' ? pending.inherited : undefined;
         const ownCheckout = ownerIntent?.kind === 'saved-worktree' && branch && ownerIntent.switchingTo === branch;
         if (request && ownerIntent?.kind === 'saved-branch') {
+            // A pinned branch comparison is not retargeted by a checkout, but
+            // if the pick does not commit, the review shown before it must
+            // still follow the checkout: queue the reconciliation behind it
+            // (a committed pick discards it).
             void this.handleHeadChanged();
-            return;
         }
         this.scheduler.invalidateRefresh({ requeue: ownerIntent?.kind !== 'mode' });
         if (request && ownerIntent?.kind === 'mode' && branch) {
