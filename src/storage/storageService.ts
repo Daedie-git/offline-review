@@ -201,6 +201,9 @@ export class StorageService {
      * deleting the directory cannot remove a held lock.
      */
     private withReviewLock<T>(reviewId: string, action: () => T): T {
+        // Another window may have deleted the review; never write comments
+        // for a review that is no longer registered.
+        this.reviewRegistry.reloadFromDisk();
         const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             throw new Error(`Offline Review ${reviewId} no longer exists`);

@@ -8,7 +8,7 @@ import { GitCheckoutChange, GitService } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
 import { ReviewTransitionCoordinator } from '../services/reviewTransitionCoordinator';
 import { StorageService } from '../storage/storageService';
-import { formatReviewLabel, Review } from '../types';
+import { DiffPlan, formatReviewLabel, PreparedDiffState, Review } from '../types';
 import { errorMessage } from '../util/guards';
 import { BranchSelectorWebviewProvider } from '../views/branchSelectorWebviewProvider';
 import { ChangedFilesProvider } from '../views/changedFilesProvider';
@@ -69,13 +69,16 @@ export class ReviewSession implements vscode.Disposable {
     private transitionRetryTimer: ReturnType<typeof setTimeout> | undefined;
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private worktreeSelectionGeneration = 0;
+    private settledGeneration = 0;
     private comparisonReview: Review | undefined;
     /**
-     * Reviews whose comments changed on disk and await a reload, with a
-     * version bumped on every notice, so a failed read can tell whether a
-     * newer change arrived while it ran.
+     * Reviews whose comments changed on disk and await a reload, each with
+     * the comments revision of its latest notice. Revisions only grow, so a
+     * reload satisfies exactly the notices up to the revision it read.
      */
     private readonly staleReviews = new Map<string, number>();
+    /** The comments revision each review's displayed comments were read at. */
+    private readonly appliedCommentsRevisions = new Map<string, number>();
     private staleReloadRunning = false;
     private staleReloadTimer: ReturnType<typeof setTimeout> | undefined;
     private refsCheckTimer: ReturnType<typeof setTimeout> | undefined;
@@ -104,6 +107,7 @@ export class ReviewSession implements vscode.Disposable {
     dispose(): void {
         this.disposed = true;
         this.staleReviews.clear();
+        this.appliedCommentsRevisions.clear();
         if (this.staleReloadTimer) {
             clearTimeout(this.staleReloadTimer);
         }
@@ -153,6 +157,34 @@ export class ReviewSession implements vscode.Disposable {
         reservedGeneration?: number
     ): Promise<boolean | 'pending'> {
         const generation = reservedGeneration ?? this.transitionCoordinator.beginTransition();
+        const result = await this.prepareAndApply(review, options, generation);
+        if (result !== 'pending') {
+            this.settle(generation);
+        }
+        return result;
+    }
+
+    /**
+     * The request that owns `generation` finished (applied or failed). While
+     * the current generation is unsettled, a user's request is still
+     * preparing, waiting on a retry or on a dialog, and background refreshes
+     * must not reserve a newer generation over it.
+     */
+    private settle(generation: number): void {
+        if (this.transitionCoordinator.isCurrent(generation)) {
+            this.settledGeneration = generation;
+        }
+    }
+
+    private isIdle(): boolean {
+        return this.settledGeneration === this.transitionCoordinator.currentGeneration;
+    }
+
+    private async prepareAndApply(
+        review: Review,
+        options: TransitionOptions,
+        generation: number
+    ): Promise<boolean | 'pending'> {
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return false;
         }
@@ -218,8 +250,8 @@ export class ReviewSession implements vscode.Disposable {
             }
             this.comparisonReview = this.reviewRegistry.getReviewById(review.id);
             // The apply passed the comments-revision check, so it includes
-            // every external change noticed before it.
-            this.staleReviews.delete(review.id);
+            // every external change noticed up to its snapshot.
+            this.noteCommentsApplied(review.id, guarded.snapshot.commentsRevision);
             this.commentController.setReviewableFiles(
                 prepared.files.map(file => file.filePath),
                 prepared.files
@@ -270,6 +302,7 @@ export class ReviewSession implements vscode.Disposable {
         this.reviewCommentsProvider.refresh();
         this.fileDecorationProvider.refresh();
         if (preserveComparison) {
+            this.settle(generation);
             return;
         }
         const currentBranch = await this.gitService.getCurrentBranch();
@@ -280,6 +313,7 @@ export class ReviewSession implements vscode.Disposable {
                 mode: this.reviewRegistry.getActiveMode(),
             });
         }
+        this.settle(generation);
     }
 
     private async getOrCreateUncommittedReview(branch: string): Promise<Review> {
@@ -323,6 +357,7 @@ export class ReviewSession implements vscode.Disposable {
                     'Offline Review: no current Git branch (detached HEAD?).'
                 );
             }
+            this.settle(generation);
             return 'failed';
         }
         try {
@@ -334,6 +369,7 @@ export class ReviewSession implements vscode.Disposable {
                 if (found && !options.quiet) {
                     vscode.window.showWarningMessage(found.warning);
                 }
+                this.settle(generation);
                 return 'failed';
             }
             const { review } = found;
@@ -362,6 +398,7 @@ export class ReviewSession implements vscode.Disposable {
                     `Could not open ${failureLabel}: ${errorMessage(error)}`
                 );
             }
+            this.settle(generation);
             return 'failed';
         }
     }
@@ -483,6 +520,8 @@ export class ReviewSession implements vscode.Disposable {
                 );
             }
         }
+        // Cancelled, or the checkout failed: this request is over.
+        this.settle(generation);
     }
 
     /** Explicit refresh: reload the active review's comments now. */
@@ -507,32 +546,36 @@ export class ReviewSession implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
-        this.staleReviews.set(reviewId, (this.staleReviews.get(reviewId) ?? 0) + 1);
+        this.staleReviews.set(reviewId, this.storageService.getReviewRevision(reviewId));
         void this.reloadStaleComments();
+    }
+
+    private noteCommentsApplied(reviewId: string, revision: number): void {
+        this.appliedCommentsRevisions.set(reviewId, revision);
+        const stale = this.staleReviews.get(reviewId);
+        if (stale !== undefined && stale <= revision) {
+            this.staleReviews.delete(reviewId);
+        }
     }
 
     private async reloadStaleComments(): Promise<void> {
         if (this.disposed || this.staleReloadRunning) {
             return;
         }
-        const appliedReviewId = this.changedFilesProvider.getDiffPlan()?.reviewId;
-        // Another window may have deleted the review; its comments must not
-        // stay editable here.
-        this.reviewRegistry.reloadFromDisk();
         const active = this.reviewRegistry.getActiveReview();
-        if (!active && appliedReviewId) {
-            this.staleReviews.clear();
-            await this.clearReviewUi();
-            return;
-        }
         for (const reviewId of [...this.staleReviews.keys()]) {
             // Opening an inactive review later reads its comments afresh.
             if (reviewId !== active?.id) {
                 this.staleReviews.delete(reviewId);
             }
         }
-        if (!active || !this.staleReviews.has(active.id)) {
+        const staleRevision = active ? this.staleReviews.get(active.id) : undefined;
+        if (!active || staleRevision === undefined) {
             this.reviewCommentsProvider.refresh();
+            return;
+        }
+        if ((this.appliedCommentsRevisions.get(active.id) ?? -1) >= staleRevision) {
+            this.staleReviews.delete(active.id); // already shown, e.g. by Refresh
             return;
         }
         const plan = this.changedFilesProvider.getDiffPlan();
@@ -542,46 +585,73 @@ export class ReviewSession implements vscode.Disposable {
             this.staleReviews.delete(active.id);
             return;
         }
-        const staleVersion = this.staleReviews.get(active.id);
-        const generation = this.transitionCoordinator.currentGeneration;
-        const inputs = this.transitionCoordinator.captureInputs(
-            active.id,
-            plan.kind === 'worktree' ? plan.worktreeRoot : undefined
-        );
         this.staleReloadRunning = true;
+        let reloaded: boolean;
         try {
-            const comments = await this.reviewAnchorResolver.prepare(plan, prepared.files);
-            if (!this.disposed
-                && this.transitionCoordinator.isCurrent(generation)
-                && this.transitionCoordinator.inputsAreCurrent(inputs)
-                && this.changedFilesProvider.getDiffPlan() === plan
-                && this.reviewRegistry.getActiveReview()?.id === active.id) {
-                if (plan.kind === 'worktree') {
-                    // Anchors were placed against the files on disk now; make
-                    // open working-tree documents show those same bytes.
-                    this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
-                }
-                this.reviewAnchorResolver.applyPreparedState(comments);
-                this.commentController.loadAllThreads(plan, comments);
-                if (this.staleReviews.get(active.id) === staleVersion) {
-                    this.staleReviews.delete(active.id);
-                } else {
-                    this.scheduleStaleReload(); // a newer change arrived meanwhile
-                }
-                this.refreshCommentUi();
-                return;
-            }
+            reloaded = plan.kind === 'branch'
+                ? await this.reloadCommentsInPlace(active, plan, prepared.files)
+                : await this.reloadByIdleTransition(active);
         } catch {
             // A failed read is not a race, and retrying it would loop. Drop
-            // only the change it attempted; a newer notice still reloads.
-            if (this.staleReviews.get(active.id) === staleVersion) {
+            // only what it attempted; a newer notice still reloads.
+            reloaded = true;
+            if (this.staleReviews.get(active.id) === staleRevision) {
                 this.staleReviews.delete(active.id);
-                return;
             }
         } finally {
             this.staleReloadRunning = false;
         }
-        this.scheduleStaleReload();
+        if (!reloaded || this.staleReviews.has(active.id)) {
+            this.scheduleStaleReload();
+        }
+    }
+
+    /**
+     * Branch documents are immutable Git objects, so only the comments need
+     * re-reading: no new generation, no new plan, nothing superseded.
+     * Returns false when something moved during the read.
+     */
+    private async reloadCommentsInPlace(
+        active: Review,
+        plan: DiffPlan,
+        files: PreparedDiffState['files']
+    ): Promise<boolean> {
+        const generation = this.transitionCoordinator.currentGeneration;
+        const inputs = this.transitionCoordinator.captureInputs(active.id);
+        const comments = await this.reviewAnchorResolver.prepare(plan, files);
+        if (this.disposed
+            || !this.transitionCoordinator.isCurrent(generation)
+            || !this.transitionCoordinator.inputsAreCurrent(inputs)
+            || this.changedFilesProvider.getDiffPlan() !== plan
+            || this.reviewRegistry.getActiveReview()?.id !== active.id) {
+            return false;
+        }
+        this.reviewAnchorResolver.applyPreparedState(comments);
+        this.commentController.loadAllThreads(plan, comments);
+        this.noteCommentsApplied(active.id, inputs.commentsRevision);
+        this.refreshCommentUi();
+        return true;
+    }
+
+    /**
+     * Working-tree documents can change under the reader, so an uncommitted
+     * review reloads through a full transition (fresh documents and anchors
+     * from one preparation), but only when no other request is unsettled.
+     */
+    private async reloadByIdleTransition(active: Review): Promise<boolean> {
+        if (!this.isIdle()) {
+            return false;
+        }
+        const generation = this.transitionCoordinator.beginTransition();
+        const result = await this.transitionToReview(active, {
+            ensureCommentsFile: false,
+            showError: false,
+        }, generation);
+        if (result === false && this.transitionCoordinator.isCurrent(generation)) {
+            // Failed outright (not superseded): handled like a failed read.
+            throw new Error('Reloading the review failed');
+        }
+        return result !== false;
     }
 
     private scheduleStaleReload(): void {

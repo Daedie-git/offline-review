@@ -370,11 +370,19 @@ export class ReviewRegistry {
     /**
      * Re-read the saved reviews another window may have changed. This
      * window's active review pointer is kept; if that review was deleted,
-     * getActiveReview() returns undefined from now on.
+     * getActiveReview() returns undefined from now on. An unreadable or
+     * malformed registry keeps the last valid one rather than looking like
+     * every review was deleted.
      */
     reloadFromDisk(): void {
-        const before = JSON.stringify(this.registry.reviews);
-        this.loadRegistry();
+        const previous = this.registry;
+        const before = JSON.stringify(previous.reviews);
+        try {
+            this.loadRegistry(true);
+        } catch {
+            this.registry = previous;
+            return;
+        }
         if (JSON.stringify(this.registry.reviews) !== before) {
             this._onDidChange.fire();
         }

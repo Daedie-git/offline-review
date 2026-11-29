@@ -1118,7 +1118,7 @@ test('the registry stays 0600 and comment rewrites skip a needless chmod', async
 function staleReloadSession(activeReview) {
     const { ReviewSession } = built('session/reviewSession');
     const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
-    const plan = { kind: 'git-branch', reviewId: activeReview.id };
+    const plan = { kind: 'branch', reviewId: activeReview.id };
     const state = {
         active: activeReview, plan, applied: [], loaded: [], prepares: 0,
         nextPrepare: undefined, revision: 0, deletedOnDisk: false, cleared: 0, contentRefreshes: [],
@@ -1134,7 +1134,7 @@ function staleReloadSession(activeReview) {
             reloadFromDisk() { if (state.deletedOnDisk) { state.active = undefined; } },
             deactivateReview() {},
         },
-        storageService: {},
+        storageService: { getReviewRevision: () => state.revision },
         transitionCoordinator,
         reviewAnchorResolver: {
             prepare: () => {
@@ -1201,7 +1201,7 @@ test('a stale reload that races a transition retries, and drops once another rev
 
     session.markCommentsStale('review-a');
     state.active = { id: 'review-b' };
-    state.plan = { kind: 'git-branch', reviewId: 'review-b' };
+    state.plan = { kind: 'branch', reviewId: 'review-b' };
     await ticks();
     assert.equal(state.applied.length, 1, 'once B is active, A\'s mark is dropped');
     session.dispose();
@@ -1275,26 +1275,59 @@ test('a stale reload whose read fails does not retry in a loop', async () => {
     session.dispose();
 });
 
-test('a stale reload for a review another window deleted retires its comment UI', async () => {
+test('a stale uncommitted review reloads by a full transition, only when nothing is pending', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
-    const { session, state } = staleReloadSession({ id: 'review-a' });
-    state.deletedOnDisk = true;
+    const { session, state, transitionCoordinator } = staleReloadSession({ id: 'review-a' });
+    state.plan = { kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload' };
+    const transitions = [];
+    session.prepareAndApply = async (review, _options, generation) => {
+        transitions.push(review.id);
+        session.noteCommentsApplied(review.id, state.revision);
+        return transitionCoordinator.isCurrent(generation);
+    };
+    transitionCoordinator.beginTransition(); // a user request is still unsettled
+    state.revision = 1;
     session.markCommentsStale('review-a');
     await ticks();
-    assert.equal(state.cleared, 1);
-    assert.equal(state.applied.length, 0);
+    assert.deepEqual(transitions, [], 'no generation is reserved over the pending request');
+    session.settle(transitionCoordinator.currentGeneration); // it finishes
+    await new Promise(resolve => setTimeout(resolve, 230));
+    assert.deepEqual(transitions, ['review-a']);
+    assert.equal(state.applied.length, 0, 'documents and anchors come from one fresh transition');
     session.dispose();
 });
 
-test('an in-place reload of an uncommitted review refreshes open working-tree documents', async () => {
+test('a stale notice already shown by a later apply does not reload again', async () => {
     installVscodeMock('/tmp/offline-review-stale-reload');
     const { session, state } = staleReloadSession({ id: 'review-a' });
-    state.plan = { kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload' };
+    state.revision = 3;
+    session.noteCommentsApplied('review-a', 3); // e.g. Refresh Files published it
     session.markCommentsStale('review-a');
     await ticks();
-    assert.equal(state.applied.length, 1);
-    assert.deepEqual(state.contentRefreshes, ['/tmp/offline-review-stale-reload']);
+    assert.equal(state.prepares, 0);
     session.dispose();
+});
+
+test('review comment writes refuse a review another window deleted', async () => {
+    const { workspace, manager, review, storage } = await reviewFixture('branch');
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const otherWindow = new ReviewRegistry(manager.gitService ?? { async getCommitHash() { return 'a'.repeat(40); } }, workspace);
+    otherWindow.deleteReview(review.id);
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    assert.throws(
+        () => storage.addThread(review.id, target, 'file.ts', 0, 0, 'late', 'tester', 'line'),
+        /no longer exists/
+    );
+    assert.equal(fs.existsSync(path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    )), false);
+});
+
+test('an unreadable registry keeps the last valid reviews', async () => {
+    const { workspace, manager, review } = await reviewFixture('branch');
+    fs.writeFileSync(path.join(workspace, '.vscode/offline-reviews/registry.json'), '{ broken');
+    manager.reloadFromDisk();
+    assert.equal(manager.getActiveReview()?.id, review.id);
 });
 
 test('a failed stale read keeps a newer notice that arrived while it ran', async () => {
@@ -1304,7 +1337,8 @@ test('a failed stale read keeps a newer notice that arrived while it ran', async
     state.nextPrepare = () => new Promise((_resolve, reject) => { fail = () => reject(new Error('EIO')); });
     session.markCommentsStale('review-a');
     await ticks();
-    session.markCommentsStale('review-a'); // a second external reply
+    state.revision++; // a second external reply bumps the comments revision
+    session.markCommentsStale('review-a');
     state.nextPrepare = undefined;
     fail();
     await new Promise(resolve => setTimeout(resolve, 230));
