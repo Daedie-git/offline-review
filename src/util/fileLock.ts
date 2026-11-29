@@ -301,20 +301,25 @@ export function describeFileLock(entry?: FileLockEntry): string {
     return `pid ${record?.pid ?? 'unknown'}, age ${age}, host ${record?.host || 'unknown'}`;
 }
 
+/** A live PID on this boot: possibly the owner, possibly a reused PID. */
+export function isLiveFileLock(entry: FileLockEntry): boolean {
+    return ownerState(entry.record) === 'live';
+}
+
 export function refuseLiveFileLock(entry: FileLockEntry): void {
-    if (ownerState(entry.record) === 'live') {
+    if (isLiveFileLock(entry)) {
         throw new Error(`Cannot reset a live local storage lock (${describeFileLock(entry)}).`);
     }
 }
 
 /** Manual reset requires cooperating writers (including other resets) to be quiescent. */
-export function resetFileLocks(entries: readonly FileLockEntry[]): void {
+export function resetFileLocks(entries: readonly FileLockEntry[], allowLive = false): void {
     const verify = (entry: FileLockEntry): void => {
         const current = inspectFileLock(entry.path);
         if (!current || !sameStat(entry.stat, current.stat) || !entry.bytes.equals(current.bytes)) {
             throw new Error(`Storage lock changed since confirmation: ${entry.path}`);
         }
-        refuseLiveFileLock(current);
+        if (!allowLive) refuseLiveFileLock(current);
     };
     entries.forEach(verify);
     for (const entry of entries) {

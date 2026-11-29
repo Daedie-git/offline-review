@@ -154,7 +154,7 @@ for (const probeFailure of ['EPERM', 'procfs']) {
     });
 }
 
-test('a live owner blocks acquisition and cannot be reset', linux, async t => {
+test('a live owner blocks acquisition and is not reset unless the PID is declared unrelated', linux, async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
     await seedRegistry(t, repo).review();
@@ -164,16 +164,34 @@ test('a live owner blocks acquisition and cannot be reset', linux, async t => {
     const owner = worker(t, { operation: 'lock', lock, gate: release });
     await owner.next('held');
     const contents = fs.readFileSync(lock);
-    let confirmed = false;
-    ui.vscode.window.showWarningMessage = async () => { confirmed = true; return 'Reset Storage Locks'; };
+    const asked = [];
+    ui.vscode.window.showWarningMessage = async message => { asked.push(message); return undefined; };
     await ui.command('resetStorageLock');
-    assert.equal(confirmed, false);
-    assert.match(ui.notices.at(-1), /Cannot reset a live local storage lock/);
+    assert.equal(asked.length, 1, 'only the live-PID warning is shown');
+    assert.match(asked[0], /still running/);
     const contender = await worker(t, { operation: 'lock', lock }).result();
     assert.equal(contender.ok, false);
     assert.deepEqual(fs.readFileSync(lock), contents);
     fs.writeFileSync(release, '');
     assert.equal((await owner.result()).ok, true);
+});
+
+test('Reset clears a lock whose recorded PID was reused by an unrelated live process', linux, async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo).review();
+    await ui.activate();
+    const lock = lockPath(repo);
+    const record = await leaveDeadLock(t, lock);
+    // An unrelated live process now has the owner's PID: here, this test process.
+    fs.writeFileSync(lock, `${JSON.stringify({ ...record, pid: process.pid })}\n`);
+    const asked = [];
+    ui.vscode.window.showWarningMessage = async (message, _options, ...choices) => { asked.push(message); return choices[0]; };
+    await ui.command('resetStorageLock');
+    assert.equal(asked.length, 2, 'the live-PID override and the quiescence confirmation');
+    assert.match(asked[0], /still running/);
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(built('util/fileLock').withFileLock(lock, () => 'acquired'), 'acquired');
 });
 
 test('a delayed second reclaimer revalidates the token and does not unlink a live new owner', linux, async t => {

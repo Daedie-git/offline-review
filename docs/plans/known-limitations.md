@@ -1,6 +1,6 @@
 # Plan: fix the known limitations
 
-Status: approved by the user; revised after plan review (rev 6). Steps 0-4 done. In progress
+Status: approved by the user; revised after plan review (rev 6b). Steps 0-5 done on branch `limitations`; not merged. In progress
 on branch `limitations`.
 
 The limitations listed after the quality cleanup share four root causes. The
@@ -120,7 +120,7 @@ the path is safe to remove. So:
   concurrent creates wait for it. This closes the delete-vs-write orphan.
 - **Compatibility.** Lock paths are unchanged. Old windows neither take the
   registry lock for comment writes nor understand the new record fields, so
-  **all windows must run the new version** (stated in the changelog; the
+  **all windows must run the new version** (stated in the README's Storage section; the
   extension shows a one-time notice if it sees an old-format record).
   Separate-process tests: takeover refusal across namespaces, same-boot dead
   owner reclaim, PID reuse, two reclaimers, delete/write and Clear All
@@ -144,8 +144,12 @@ the path is safe to remove. So:
   registry lock (ENOENT vs access/parse failure distinguished) and holds
   that lock through bucket publication; the existing pre-lock reread is
   not sufficient.
-- Measure two-window hold/wait time and extension-host event-loop delay
-  (acquisition waits synchronously).
+- Measured (1b57981, separate holder process, three samples): with a
+  holder keeping the lock 150 ms, a contending window waited 151 ms and
+  held it 7-29 ms; extension-host timer delay during the contended
+  acquisition was 159-181 ms, because acquisition waits synchronously
+  (Atomics.wait, up to the 1 s timeout). Uncontended comment writes take
+  the registry and review locks without waiting.
 
 **Accepted limit (found in review, not fixed):** on Linux, the
 workspace-comments lock path is relative to an open directory descriptor
@@ -274,11 +278,12 @@ Costs (agreed trade-offs; findings that contradict them are rejected):
   concurrency and Git calls.
 
 Accepted display-only limits (self-correcting, per the correctness levels):
-- If repository notices arrive faster than one checkout read takes (for
-  example every 12 ms against a 45 ms read), each overlapping notice
-  demands a verification read. The selector shows "Git unavailable" in a
-  healthy repository while the traffic lasts, then one more read
-  restores it. At realistic notice rates it costs no extra reads.
+- A notice that arrives during a full read demands one verification read,
+  so notices faster than one checkout read (for example every 12 ms
+  against a 45 ms read) chain verification reads back to back while the
+  traffic lasts. In a healthy repository the view keeps showing the last
+  value during these re-checks; "Git unavailable" is shown only while
+  recovering from a real failure.
 - A dropdown failure that lands just after a review opens can briefly show
   Retry; the review publication already queues the recovery read.
 

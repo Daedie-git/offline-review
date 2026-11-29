@@ -149,6 +149,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
     }
 
+    private recoveringFromFailure = false;
+
     private invalidateComponents(): void {
         for (const part of [this.checkout, this.localBranches, this.remoteBranches, this.worktrees]) part.ticket++;
         this.listReads.clear();
@@ -156,6 +158,18 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
 
     private get checkoutUnverified(): boolean {
         return (this.checkout.value?.notice ?? 0) < this.verificationNotice;
+    }
+
+    /**
+     * What the view shows. An unverified checkout counts as unavailable only
+     * while recovering from a failure, so a re-check in a healthy repository
+     * keeps showing the last value instead of flashing an outage.
+     */
+    private displayedUnavailable(): boolean {
+        const failed = [this.checkout, this.localBranches, this.worktrees].some(part => part.status === 'failed');
+        if (failed) this.recoveringFromFailure = true;
+        else if (!this.checkoutUnverified) this.recoveringFromFailure = false;
+        return failed || (this.checkoutUnverified && this.recoveringFromFailure);
     }
 
     private get gitUnavailable(): boolean {
@@ -353,7 +367,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             compare: this.compareBranch,
             mode: this.mode,
             currentBranch: this.checkout.status === 'failed' ? '' : this.reviewBranch ?? this.checkout.value?.branch ?? '',
-            gitUnavailable: this.gitUnavailable,
+            gitUnavailable: this.displayedUnavailable(),
             remotesUnavailable: this.remoteBranches.status === 'failed',
             selectedWorktreeRoot: this.gitService.getSelectedWorktreeRoot(),
         });

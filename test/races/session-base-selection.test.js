@@ -953,3 +953,22 @@ test('a remote query failure keeps local branches and marks remotes unavailable'
     assert.match(sidebar.status.textContent, /Remote branches unavailable/);
     assert.equal(sidebar.retry.hidden, false);
 });
+
+test('a notice during a healthy selector load never posts Git unavailable', async t => {
+    const ui = editor(t, repository(t));
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const selector = (await restoring).receiver.branchSelectorProvider;
+    const posted = [];
+    const post = selector.view.webview.postMessage.bind(selector.view.webview);
+    selector.view.webview.postMessage = async message => {
+        if (message.type === 'setState') posted.push(message.gitUnavailable);
+        return post(message);
+    };
+    const load = ui.message({ type: 'requestState' });
+    ui.notifyGit(); // an ordinary status refresh while the view loads
+    await load;
+    while (selector.fullRead) await selector.fullRead;
+    assert.ok(posted.length > 0);
+    assert.equal(posted.includes(true), false, 'a healthy re-check keeps showing the last value');
+});
