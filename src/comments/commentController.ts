@@ -475,10 +475,16 @@ export class ReviewCommentController {
         thread.contextValue = 'unresolved';
     }
 
-    isLiveThread(thread: vscode.CommentThread, reviewId: string | undefined): boolean {
+    addSuggestionReply(thread: vscode.CommentThread, reviewId: string | undefined, text: string): void {
         const data = (thread as ManagedCommentThread).__threadData;
-        return data !== undefined && data.reviewId === reviewId
-            && this.threads.get(threadKey(data.threadId, thread.uri)) === thread;
+        if (!data || data.reviewId !== reviewId) {
+            throw new Error('the comment thread is no longer displayed');
+        }
+        // A reload may replace the thread object or move it to a new plan URI.
+        const current = this.threads.get(threadKey(data.threadId, thread.uri))
+            ?? [...this.threads.values()].find(candidate => candidate.__threadData?.reviewId === data.reviewId
+                && candidate.__threadData.threadId === data.threadId);
+        this.persistReply(data, text, current);
     }
 
     addReply(thread: vscode.CommentThread, text: string): void {
@@ -486,28 +492,16 @@ export class ReviewCommentController {
         if (!managed.__threadData) {
             throw new Error(STALE_COMMENT);
         }
-        const comment = this.storageService.addReplyToThread(
-            managed.__threadData.reviewId,
-            managed.__threadData.threadId,
-            text,
-            this.authorIdentity.get()
-        );
-        if (!comment) {
-            throw new Error(STALE_COMMENT);
-        }
-        this.anchorResolver?.updateThread(
-            managed.__threadData.reviewId,
-            managed.__threadData.threadId,
-            saved => ({ ...saved, comments: [...saved.comments, comment] })
-        );
-        thread.comments = [
-            ...thread.comments,
-            this.toVscodeComment(
-                managed.__threadData.reviewId,
-                managed.__threadData.threadId,
-                comment
-            ),
-        ];
+        this.persistReply(managed.__threadData, text, thread);
+    }
+
+    private persistReply({ reviewId, threadId }: ThreadData, text: string, thread?: vscode.CommentThread): void {
+        // The mutation verifies the UUID still exists, including when there
+        // is no currently rendered thread for this saved comment.
+        const comment = this.storageService.addReplyToThread(reviewId, threadId, text, this.authorIdentity.get());
+        if (!comment) throw new Error(STALE_COMMENT);
+        this.anchorResolver?.updateThread(reviewId, threadId, saved => ({ ...saved, comments: [...saved.comments, comment] }));
+        if (thread) thread.comments = [...thread.comments, this.toVscodeComment(reviewId, threadId, comment)];
     }
 
     saveEditedComment(thread: vscode.CommentThread, comment: vscode.Comment, newBody: string): void {

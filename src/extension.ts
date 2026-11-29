@@ -166,11 +166,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     context.subscriptions.push(
         changedFilesTreeView.onDidChangeCheckboxState(event => {
             for (const [item, state] of event.items) {
-                if (item instanceof FileChangeItem && item.diffPlan === changedFilesProvider.getDiffPlan()) {
-                    changedFilesProvider.setFileReviewed(
-                        item.fileChange.filePath,
-                        state === vscode.TreeItemCheckboxState.Checked
-                    );
+                if (item instanceof FileChangeItem) {
+                    changedFilesProvider.setFileItemReviewed(item, state === vscode.TreeItemCheckboxState.Checked);
                 }
             }
         }),

@@ -176,6 +176,15 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
         return counts;
     }
 
+    setFileItemReviewed(item: FileChangeItem, checked: boolean): void {
+        const { filePath, oldFilePath, status } = item.fileChange;
+        if (!this.plan || !sameComparison(item.diffPlan, this.plan)
+            || !this.files.some(file => file.filePath === filePath && file.oldFilePath === oldFilePath && file.status === status)) {
+            return;
+        }
+        this.setFileReviewed(filePath, checked);
+    }
+
     setFileReviewed(filePath: string, checked: boolean): void {
         if (checked) {
             this.reviewedFiles.add(filePath);
@@ -486,6 +495,17 @@ export class MessageItem extends vscode.TreeItem {
         this.iconPath = new vscode.ThemeIcon('info');
         this.contextValue = 'message';
     }
+}
+
+function sameComparison(previous: DiffPlan, current: DiffPlan): boolean {
+    if (previous.reviewId !== current.reviewId || previous.worktreeRoot !== current.worktreeRoot) return false;
+    if (previous.kind === 'worktree' && current.kind === 'worktree') {
+        return previous.planId === current.planId && previous.branch === current.branch && previous.headCommit === current.headCommit;
+    }
+    return previous.kind === 'branch' && current.kind === 'branch'
+        && previous.baseBranch === current.baseBranch && previous.targetBranch === current.targetBranch
+        && previous.baseCommit === current.baseCommit && previous.mergeBaseCommit === current.mergeBaseCommit
+        && previous.targetCommit === current.targetCommit;
 }
 
 function isDiffPlan(value: Review | DiffPlan): value is DiffPlan {

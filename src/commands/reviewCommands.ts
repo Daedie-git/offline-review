@@ -253,8 +253,7 @@ export function registerReviewCommands({
                         return;
                     }
                     const filePath = commentFilePath(reply.thread.uri);
-                    const draft = reply.thread.comments.length === 0;
-                    const pendingReviewId = draft
+                    const pendingReviewId = reply.thread.comments.length === 0
                         ? commentController.captureNewThreadReviewId(reply.thread.uri, filePath)
                         : undefined;
                     const document = findOpenDocument(reply.thread.uri)
@@ -273,14 +272,12 @@ export function registerReviewCommands({
                         document.getText(normalized),
                         filePath
                     );
+                    const draft = reply.thread.comments.length === 0;
                     if (body === undefined) {
                         if (draft) {
                             reply.thread.dispose();
                         }
                         return;
-                    }
-                    if (!draft && !commentController.isLiveThread(reply.thread, changedFilesProvider.getDiffPlan()?.reviewId)) {
-                        throw new Error('the comment thread is no longer displayed');
                     }
                     if (draft) {
                         await commentController.createThread(
@@ -293,7 +290,7 @@ export function registerReviewCommands({
                             document
                         );
                     } else {
-                        commentController.addReply(reply.thread, body);
+                        commentController.addSuggestionReply(reply.thread, changedFilesProvider.getDiffPlan()?.reviewId, body);
                     }
                     session.refreshCommentUi();
                 } catch (error: unknown) {

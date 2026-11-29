@@ -326,6 +326,102 @@ test('Suggest Change does not write after the original thread has been disposed'
     assert.match(ui.notices.at(-1), /Failed to add suggestion: .*no longer displayed/);
 });
 
+for (const trigger of ['an in-place reload', 'Refresh Comments', 'a refresh that hides the thread']) {
+    test(`Suggest Change keeps the saved thread identity after ${trigger}`, async t => {
+        const { repo, ui, registry, before } = await savedPair(t);
+        const { StorageService } = built('storage/storageService');
+        const storage = new StorageService(registry);
+        const saved = storage.addThread(before.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt', side: 'modified' },
+            'feature.txt', 0, 0, 'original', 'Reviewer', 'feature.txt');
+        await ui.command('refreshComments');
+        const visible = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
+        const thread = visible();
+        assert.ok(thread);
+        await ui.openVirtualDocument(thread.uri);
+        const dialog = gate();
+        t.mock.method(built('views/suggestChangePanel').SuggestChangePanel, 'show', async () => {
+            await dialog.wait();
+            return 'late suggestion';
+        });
+        const suggesting = ui.command('suggestChange', { thread, text: '' });
+        await dialog.entered;
+
+        if (trigger === 'an in-place reload') {
+            storage.addReplyToThread(before.id, saved.id, 'foreign reply', 'Other reviewer');
+            const reloading = observe(t, 'session/reviewSession', 'ReviewSession', 'markCommentsStale')();
+            ui.notifyComments(registry.getCommentsFilePath(before));
+            assert.equal(await (await reloading).result, 'applied');
+        } else if (trigger === 'Refresh Comments') {
+            assert.equal(await ui.command('refreshComments'), 'applied');
+        } else {
+            repo.git('rm', 'feature.txt');
+            repo.git('commit', '-m', 'Remove the commented file');
+            assert.equal(await ui.command('refreshFiles'), 'applied');
+        }
+        assert.equal(thread.disposed, true);
+        const current = visible();
+        if (trigger === 'a refresh that hides the thread') assert.equal(current, undefined);
+        else assert.ok(current && current !== thread);
+        dialog.release();
+        await suggesting;
+        const expected = trigger === 'an in-place reload'
+            ? ['original', 'foreign reply', 'late suggestion'] : ['original', 'late suggestion'];
+        const [stored] = storage.loadCommentsForReview(before.id).threads;
+        assert.equal(stored.id, saved.id);
+        assert.deepEqual(stored.comments.map(comment => comment.body), expected);
+        if (current) assert.deepEqual(current.comments.map(comment => comment.body.value), expected);
+    });
+}
+
+for (const action of ['submit', 'cancel']) {
+    test(`Suggest Change ${action} handles a draft that was saved while the dialog was open`, async t => {
+        const { repo, ui, registry, before } = await savedPair(t);
+        const file = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'feature.txt');
+        const thread = {
+            uri: file.commentUri, range: new ui.vscode.Range(0, 0, 0, 0), comments: [],
+            disposed: false, dispose() { this.disposed = true; },
+        };
+        await ui.openVirtualDocument(thread.uri);
+        const dialog = gate();
+        t.mock.method(built('views/suggestChangePanel').SuggestChangePanel, 'show', async () => {
+            await dialog.wait();
+            return action === 'submit' ? 'late suggestion' : undefined;
+        });
+        const suggesting = ui.command('suggestChange', { thread, text: '' });
+        await dialog.entered;
+        await ui.command('replyComment', { thread, text: 'first comment' });
+        const { StorageService } = built('storage/storageService');
+        const storage = new StorageService(registry);
+        const original = storage.loadCommentsForReview(before.id).threads[0];
+        assert.ok(original);
+        dialog.release();
+        await suggesting;
+        const threads = storage.loadCommentsForReview(before.id).threads;
+        const expected = action === 'submit' ? ['first comment', 'late suggestion'] : ['first comment'];
+        assert.deepEqual(threads.map(thread => thread.id), [original.id]);
+        assert.deepEqual(threads[0].comments.map(comment => comment.body), expected);
+        assert.equal(thread.disposed, false);
+        assert.equal(repo.registry().activeReviewId, before.id);
+    });
+}
+
+for (const changed of [false, true]) {
+    test(`a delayed checkbox event ${changed ? 'is ignored after the endpoint moves' : 'survives an identical comparison refresh'}`, async t => {
+        const { repo, ui, before } = await savedPair(t);
+        const path = 'feature.txt';
+        const oldItem = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === path);
+        assert.ok(oldItem);
+        if (changed) repo.commit(path, 'a newer version\n');
+        assert.equal(await ui.command('refreshFiles'), 'applied');
+        const current = ui.provider.getDiffPlan();
+        assert.notEqual(current, oldItem.diffPlan);
+        assert.equal(current.reviewId, oldItem.diffPlan.reviewId);
+        assert.equal(current.targetCommit === oldItem.diffPlan.targetCommit, !changed);
+        ui.check(oldItem);
+        assert.deepEqual(repo.registry().reviews.find(review => review.id === before.id).reviewedFiles ?? [], changed ? [] : [path]);
+    });
+}
+
 test('a delayed checkbox event cannot mark a file in another comparison', async t => {
     const { repo, ui, next } = await savedPair(t);
     const oldItem = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'feature.txt');
