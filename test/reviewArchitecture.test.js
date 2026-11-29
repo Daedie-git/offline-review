@@ -2165,3 +2165,24 @@ test('rolling back a failed base restores the preference only if it is still tha
     windowA.restorePreferredBaseBranch('temp-base', 'main');
     assert.equal(new ReviewRegistry(gitStub, workspace).getPreferredBaseBranch(), 'main');
 });
+
+test('a HEAD refresh that a review switch overtook is discarded', async () => {
+    installVscodeMock('/tmp/offline-review-head-switch');
+    const uncommitted = { id: 'u', mode: 'uncommitted', branch: 'feature' };
+    let answerBranch;
+    const { session, calls, registry } = bugFixSession({
+        registry: { active: uncommitted },
+        gitService: {
+            isLocalWorktreeSelected: () => true,
+            getCurrentBranch: () => new Promise(resolve => { answerBranch = () => resolve('feature'); }),
+        },
+    });
+    const refreshing = session.handleHeadChanged();
+    await new Promise(resolve => setImmediate(resolve));
+    // The user switches to the branch review while Git answers.
+    session.transitionCoordinator.beginTransition();
+    registry.active = { id: 'b', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    answerBranch();
+    await refreshing;
+    assert.deepEqual(calls, []);
+});

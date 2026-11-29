@@ -1071,7 +1071,18 @@ export class ReviewSession implements vscode.Disposable {
         if (!active) {
             return;
         }
-        if (active.mode === 'uncommitted' && !await this.gitService.getCurrentBranch()) {
+        const generation = this.transitionCoordinator.currentGeneration;
+        const plan = this.changedFilesProvider.getDiffPlan();
+        const detached = active.mode === 'uncommitted'
+            && !await this.gitService.getCurrentBranch();
+        // A request that started while Git answered (say, a switch to
+        // another review) owns the view now; this callback is outdated.
+        if (!this.transitionCoordinator.isCurrent(generation)
+            || this.reviewRegistry.getActiveReview()?.id !== active.id
+            || this.changedFilesProvider.getDiffPlan() !== plan) {
+            return;
+        }
+        if (detached) {
             await this.clearReviewUi();
             return;
         }
