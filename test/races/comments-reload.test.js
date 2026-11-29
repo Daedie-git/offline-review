@@ -884,17 +884,24 @@ for (const problem of ['oversized', 'invalid UTF-8']) {
                 return handle;
             });
         } else {
-            fs.appendFileSync(file, Buffer.from([0xff]));
+            fs.writeFileSync(file, Buffer.concat([Buffer.from('number '), Buffer.from([0xff]), Buffer.from(' one\n')]));
         }
         const { registry } = seedRegistry(t, repo);
         const storage = new (built('storage/storageService').StorageService)(registry);
-        worktreeThread(storage, ui.provider.getDiffPlan(), name);
+        const anchor = problem === 'oversized' ? 'number one' : 'number � one';
+        worktreeThread(storage, ui.provider.getDiffPlan(), name, anchor);
         for (const command of ['refreshComments', 'refreshFiles']) {
             assert.equal(await ui.command(command), 'applied');
             const byPath = new Map(resolver.getAppliedState().projections.map(projection => [projection.thread.filePath, projection]));
             assert.equal(oversizedReads, 0, 'oversized file must not reach a data read');
-            assert.equal(byPath.get(name).anchorStatus, 'unavailable');
+            assert.equal(byPath.get(name).anchorStatus, problem === 'oversized' ? 'unavailable' : 'current');
             assert.equal(byPath.get('draft.txt').effectiveStartLine, 0);
+        }
+        if (problem !== 'oversized') {
+            const document = await ui.openVirtualDocument(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === name).rightUri);
+            assert.equal(document.getText(), `${anchor}\n`);
+            const opened = resolver.getAppliedState().projections.find(projection => projection.thread.filePath === name);
+            assert.equal(opened.effectiveStartLine, 0);
         }
     });
 }
@@ -1081,6 +1088,66 @@ test('a linked checkout outage ends verification and releases another review ref
     assert.equal(reads, 2);
     assert.equal(line(), 1);
 });
+
+for (const recoveryNotice of [true, false]) {
+    test(`an outage-interrupted comment reload completes ${recoveryNotice ? 'on a recovery notice' : 'without another notice'}`, async t => {
+        const { repo, root, ui, document, saved, session, resolver } = await openWorktreeComment(t, { linked: true });
+        const { registry } = seedRegistry(t, repo);
+        const storage = new (built('storage/storageService').StorageService)(registry);
+        const plan = ui.provider.getDiffPlan();
+        const refreshes = [];
+        ui.onVirtualContentChange(uri => {
+            if (uri.toString() === document.uri.toString()) refreshes.push(ui.refreshVirtualDocument(document));
+        });
+        const reading = gate();
+        let paused = false;
+        const prepare = resolver.prepare;
+        t.mock.method(resolver, 'prepare', async function (...args) {
+            const state = await prepare.apply(this, args);
+            if (!paused) { paused = true; await reading.wait(); }
+            return state;
+        });
+        const git = built('git/gitService').GitService.prototype;
+        const lookup = git.getCurrentBranchAt;
+        let unavailable = false;
+        t.mock.method(git, 'getCurrentBranchAt', function (worktreeRoot, ...args) {
+            if (unavailable && worktreeRoot === root) throw new Error('temporary Git outage');
+            return lookup.call(this, worktreeRoot, ...args);
+        });
+        fs.writeFileSync(path.join(root, 'draft.txt'), 'inserted\nnumber one\n');
+        storage.addReplyToThread(plan.reviewId, saved.id, 'foreign reply', 'Reviewer');
+        const enqueued = t.mock.method(session, 'markCommentsStale');
+        const reload = watchReload(t);
+        const initial = reload();
+        ui.notifyComments(registry.getCommentsFilePath(registry.getReviewById(plan.reviewId)));
+        await reading.entered;
+        const check = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview');
+        const duringOutage = check();
+        unavailable = true;
+        ui.notifyGit();
+        reading.release();
+        assert.equal(await (await initial).result, 'superseded');
+        assert.equal(refreshes.length, 0);
+        await (await duringOutage).result;
+        unavailable = false;
+        if (recoveryNotice) {
+            const recovered = check();
+            ui.notifyGit();
+            assert.equal(await (await recovered).result, 'applied');
+        } else {
+            assert.ok(enqueued.mock.calls.some(call => call.arguments[0] === plan.reviewId && call.arguments[1] >= 2000),
+                'silent recovery must have a delayed retry');
+            assert.equal(await (await reload()).result, 'applied');
+        }
+        await Promise.all(refreshes);
+        assert.equal(refreshes.length, 1);
+        assert.equal(document.getText(), 'inserted\nnumber one\n');
+        const [projection] = resolver.getAppliedState().projections;
+        assert.equal(projection.effectiveStartLine, 1);
+        assert.equal(projection.thread.comments.at(-1).body, 'foreign reply');
+        assert.equal(session.appliedCommentsRevisions.get(plan.reviewId), session.storageService.getReviewRevision(plan.reviewId));
+    });
+}
 
 test('a comment arriving after preparation is placed by the queued notice', async t => {
     const { repo, ui, saved, resolver } = await openWorktreeComment(t);

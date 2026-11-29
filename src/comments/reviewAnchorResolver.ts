@@ -402,7 +402,6 @@ export class ReviewAnchorResolver {
         signal?.throwIfAborted();
         const hash = bytes && createHash('sha256').update(bytes).digest('hex');
         let lines: readonly string[] | undefined;
-        let decodingFailed = false;
         return recipes.map(recipe => {
             const source = this.worktreeAnchors.get(recipe)!;
             const prior = previous.get(recipe.thread.id);
@@ -412,13 +411,8 @@ export class ReviewAnchorResolver {
                 this.worktreeAnchors.set(projection, { ...source, stamp, diskRead: owner });
                 return projection;
             }
-            if (bytes && !lines && !decodingFailed) {
-                try {
-                    lines = splitExactLines(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
-                } catch {
-                    decodingFailed = true;
-                }
-            }
+            // Match the content provider's UTF-8 decoding, including replacement characters.
+            if (bytes) lines ??= splitExactLines(bytes.toString('utf8'));
             return this.projectWorktree(source.anchor, stamp, lines, owner,
                 lines ? hash : old?.contentHash, !lines);
         });

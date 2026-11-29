@@ -124,6 +124,7 @@ export class ReviewSession implements vscode.Disposable {
     private comparisonReview: Review | undefined;
     private readonly choiceTargets = new WeakMap<Work, ReadonlyMap<string, string>>();
     private readonly appliedCommentsRevisions = new Map<string, number>();
+    private readonly interruptedCommentReloads = new Set<string>();
 
     constructor(dependencies: ReviewSessionDependencies) {
         this.gitService = dependencies.gitService;
@@ -143,6 +144,7 @@ export class ReviewSession implements vscode.Disposable {
     dispose(): void {
         this.scheduler.dispose();
         this.appliedCommentsRevisions.clear();
+        this.interruptedCommentReloads.clear();
     }
 
     /** Start an explicit request without giving callers control of its ownership. */
@@ -371,6 +373,7 @@ export class ReviewSession implements vscode.Disposable {
             // The apply passed the comments-revision check, so it includes
             // every external change noticed up to its snapshot.
             this.appliedCommentsRevisions.set(review.id, guarded.snapshot.commentsRevision);
+            this.interruptedCommentReloads.delete(review.id);
             this.commentController.setReviewableFiles(
                 prepared.files.map(file => file.filePath),
                 prepared.files
@@ -652,24 +655,42 @@ export class ReviewSession implements vscode.Disposable {
         });
     }
 
-    markCommentsStale(reviewId: string): Promise<RefreshResult> {
+    markCommentsStale(reviewId: string, delay = 0): Promise<RefreshResult> {
         const revision = this.storageService.getReviewRevision(reviewId);
         return this.scheduler.enqueue(`comments:${reviewId}`, work => this.reloadStaleComments(reviewId, revision, work), {
-            serialize: true,
+            delay, serialize: true,
         });
+    }
+
+    private retryInterruptedComments(reviewId: string): RequestResult {
+        this.interruptedCommentReloads.add(reviewId);
+        // Git can recover without sending another notice. Delay outside the scheduler slot.
+        void this.markCommentsStale(reviewId, REFS_CHECK_MAX_WAIT_MS);
+        return 'superseded';
     }
 
     private async reloadStaleComments(reviewId: string, revision: number, work: Work): Promise<RequestResult> {
         const active = this.reviewRegistry.getActiveReview();
         if (active?.id !== reviewId) {
+            this.interruptedCommentReloads.delete(reviewId);
             this.reviewCommentsProvider.refresh();
             return 'applied';
         }
         const prepared = this.changedFilesProvider.getPreparedState();
-        if ((this.appliedCommentsRevisions.get(reviewId) ?? -1) >= revision
+        const interrupted = this.interruptedCommentReloads.has(reviewId);
+        if (!interrupted && (this.appliedCommentsRevisions.get(reviewId) ?? -1) >= revision
             && (!prepared || !this.reviewAnchorResolver.hasPendingVerification?.(prepared.plan))) return 'applied';
         if (!prepared || prepared.plan.reviewId !== reviewId) return 'failed';
         const { plan, files } = prepared;
+        if (interrupted && plan.kind === 'worktree') {
+            const checkout = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
+            if (!this.ownsComparison(work, active, plan)) return 'superseded';
+            if (checkout === 'unknown') return this.retryInterruptedComments(reviewId);
+            if (checkout === 'moved') {
+                this.interruptedCommentReloads.delete(reviewId);
+                return 'superseded';
+            }
+        }
         while (this.ownsComparison(work, active, plan)) {
             const notice = this.refsNotice;
             const inputs = this.transitionCoordinator.captureInputs(reviewId, plan.kind === 'worktree' ? plan.worktreeRoot : undefined);
@@ -680,7 +701,8 @@ export class ReviewSession implements vscode.Disposable {
                     return this.prepareAndApply(active, { ensureCommentsFile: false, showError: false, persistSelection: false }, work);
                 }
                 const applied = await this.reloadCommentsInPlace(active, plan, files, inputs, work, false, notice);
-                if (applied === 'checkout-unverified') return 'superseded';
+                if (applied === 'checkout-unknown') return this.retryInterruptedComments(reviewId);
+                if (applied === 'checkout-moved') return 'superseded';
                 if (applied) return 'applied';
             }
             await work.delay(COMMENTS_RETRY_MS);
@@ -728,7 +750,7 @@ export class ReviewSession implements vscode.Disposable {
     private async reloadCommentsInPlace(
         active: Review, plan: DiffPlan, files: PreparedDiffState['files'], inputs: ReviewInputSnapshot, work: Work,
         verification = false, notice = this.refsNotice
-    ): Promise<boolean | 'checkout-unverified'> {
+    ): Promise<boolean | 'checkout-moved' | 'checkout-unknown'> {
         const comments = await this.reviewAnchorResolver.prepare(plan, files, undefined, work.signal);
         try {
             if (this.ownsComparison(work, active, plan) && plan.kind === 'worktree'
@@ -738,10 +760,10 @@ export class ReviewSession implements vscode.Disposable {
                 for (let attempt = 0; attempt < 2; attempt++) {
                     const verifyingNotice = this.refsNotice;
                     const checkout = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
-                    // A move or outage ends this check. The next repository notice
-                    // starts a fresh one; only a stale input revision retries on a timer.
-                    if (checkout !== 'match') return 'checkout-unverified';
-                    if (!work.current || verifyingNotice === this.refsNotice) break;
+                    if (!this.ownsComparison(work, active, plan)) return false;
+                    if (checkout === 'moved') return 'checkout-moved';
+                    if (checkout === 'unknown') return 'checkout-unknown';
+                    if (verifyingNotice === this.refsNotice) break;
                 }
             }
             if (!this.ownsComparison(work, active, plan) || !this.transitionCoordinator.inputsAreCurrent(inputs)) {
@@ -759,7 +781,10 @@ export class ReviewSession implements vscode.Disposable {
                 this.commentController.loadAllThreads(plan, this.reviewAnchorResolver.applyPreparedState(comments));
             }
             // Placement-only checks do not validate the list for a comment notice.
-            if (!verification) this.appliedCommentsRevisions.set(active.id, inputs.commentsRevision);
+            if (!verification) {
+                this.appliedCommentsRevisions.set(active.id, inputs.commentsRevision);
+                this.interruptedCommentReloads.delete(active.id);
+            }
             this.refreshCommentUi();
             return true;
         } finally {
@@ -876,6 +901,9 @@ export class ReviewSession implements vscode.Disposable {
             // Seeing the shown branch there ends exclusions made for another.
             if (state === 'match') {
                 this.expireExclusions(plan.worktreeRoot, plan.branch);
+                if (this.interruptedCommentReloads.has(active.id)) {
+                    return this.reloadStaleComments(active.id, this.storageService.getReviewRevision(active.id), work);
+                }
                 return this.verifyWorktreeProjections(active, plan, work, verificationNotice);
             }
             // Rebuild only on a confirmed move of a linked checkout.
@@ -1195,7 +1223,7 @@ export class ReviewSession implements vscode.Disposable {
         while (this.ownsComparison(work, active, plan)) {
             const inputs = this.transitionCoordinator.captureInputs(active.id, plan.worktreeRoot);
             const applied = await this.reloadCommentsInPlace(active, plan, prepared.files, inputs, work, true, notice);
-            if (applied === 'checkout-unverified') return 'superseded';
+            if (applied === 'checkout-moved' || applied === 'checkout-unknown') return 'superseded';
             if (applied) return 'applied';
             if (work.current) await work.delay(COMMENTS_RETRY_MS);
         }
