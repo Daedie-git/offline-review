@@ -7,6 +7,17 @@ The limitations listed after the quality cleanup share four root causes. The
 plan fixes the causes, in order, each behind the regression tests from step 0.
 Unrelated `bug.md` fixes land as their own commits, not inside the refactors.
 
+## Correctness levels (agreed after steps 1 to 5)
+
+- **Data** (storage locks, persisted choices and pointers, comment and
+  review writes, anything written to disk): never write or persist
+  anything wrong, at any interleaving. Strict.
+- **Display-only state** (selector labels and lists, availability,
+  transient placement): correct after the next notice or refresh, and
+  never a cause of wrong persisted data. A finding that only shows a
+  transient wrong display that self-corrects is recorded as a limit, not
+  fixed.
+
 ## Step 0 — race probes become tests
 
 The review sidecars' probe scripts (`.git/captures/slot7/*.cjs`,
