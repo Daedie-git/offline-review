@@ -264,6 +264,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             void session.handleWorktreeSelectionChanged();
         }),
         gitService.onDidOpenRepositoryLate(() => {
+            branchSelectorProvider.refreshIfUnavailable();
             void session.restoreLate();
         }),
         branchSelectorProvider.onDidSelectBranches(({ base }) => {

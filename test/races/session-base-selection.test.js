@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { runInNewContext } = require('node:vm');
 const { test } = require('node:test');
 const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
@@ -259,7 +260,8 @@ function renderSelector() {
     const messages = [];
     let receive;
     const node = () => ({
-        hidden: true, textContent: '', value: '', classList: { toggle() {}, contains() { return false; } },
+        hidden: true, textContent: '', value: '', dataset: {},
+        classList: { add() {}, toggle() {}, contains() { return false; } },
         replaceChildren(...children) { this.textContent = ''; this.append(...children); },
         append(...children) { this.textContent += children.map(child => child.textContent).join(''); },
     });
@@ -274,7 +276,10 @@ function renderSelector() {
             createTextNode: textContent => ({ textContent }), createElement: node,
         },
     });
-    return { messages, retry: nodes.get('retryGit'), status: nodes.get('status'), render: data => receive({ data }) };
+    return {
+        messages, retry: nodes.get('retryGit'), status: nodes.get('status'),
+        input: nodes.get('baseInput'), render: data => receive({ data }),
+    };
 }
 
 for (const manual of [true, false]) {
@@ -311,6 +316,160 @@ for (const manual of [true, false]) {
         assert.equal(sidebar.retry.hidden, true);
     });
 }
+
+test('Active branch resolves the advertised primary instead of persisting the offline guess', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const remote = path.join(repo.root, '.git', 'origin.git');
+    repo.git('init', '--bare', remote);
+    repo.git('remote', 'add', 'origin', remote);
+    repo.git('push', 'origin', 'feature:refs/heads/release');
+    repo.git(`--git-dir=${remote}`, 'symbolic-ref', 'HEAD', 'refs/heads/release');
+    repo.commit('next.txt');
+    await seedRegistry(t, repo).registry.createUncommittedReview('feature');
+    await ui.activate();
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.state.base, 'main');
+    assert.equal(await ui.command('reviewActiveBranch'), 'applied');
+    assert.equal(ui.provider.getDiffPlan().baseBranch, 'origin/release');
+    assert.equal(repo.registry().preferredBaseBranch, 'origin/release');
+    assert.deepEqual(ui.provider.getAllFilePaths(), ['next.txt']);
+});
+
+for (const interruptedBy of ['another notice', 'a newer mode']) {
+    test(`automatic selector recovery retries after ${interruptedBy} interrupts it`, async t => {
+        const ui = editor(t, repository(t));
+        const restored = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+        await ui.activate();
+        const selector = (await restored).receiver.branchSelectorProvider;
+        const git = built('git/gitService').GitService.prototype;
+        const list = git.getBranches;
+        let down = true;
+        let block = false;
+        const pending = gate();
+        t.mock.method(git, 'getBranches', async function (...args) {
+            const unavailable = down;
+            if (block) { block = false; await pending.wait(); }
+            if (unavailable) throw new Error('Git unavailable');
+            return list.apply(this, args);
+        });
+        await ui.message({ type: 'requestState' });
+        assert.equal(ui.state.gitUnavailable, true);
+        const retries = t.mock.method(selector, 'pushFullState');
+        if (interruptedBy === 'a newer mode') down = false;
+        block = true;
+        ui.notifyGit();
+        await pending.entered;
+        down = false;
+        if (interruptedBy === 'another notice') ui.notifyGit();
+        else selector.setMode('uncommitted');
+        pending.release();
+        await retries.mock.calls[0].result;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(retries.mock.callCount(), 2);
+        await retries.mock.calls[1].result;
+        assert.equal(ui.state.gitUnavailable, false);
+        assert.deepEqual(ui.branches, ['feature', 'main']);
+    });
+}
+
+test('a successful review open requests selector recovery without a Git notice', async t => {
+    const ui = editor(t, repository(t));
+    const restored = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const selector = (await restored).receiver.branchSelectorProvider;
+    const git = built('git/gitService').GitService.prototype;
+    const branch = git.getCurrentBranch;
+    let down = true;
+    t.mock.method(git, 'getCurrentBranch', async function () {
+        if (down) throw new Error('symbolic-ref failed');
+        return branch.call(this);
+    });
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.state.gitUnavailable, true);
+    const requests = t.mock.method(selector, 'pushFullState');
+    down = false;
+    assert.equal(await ui.command('reviewUncommitted'), 'applied');
+    assert.equal(requests.mock.callCount(), 1);
+    await requests.mock.calls[0].result;
+    assert.equal(ui.state.gitUnavailable, false);
+    assert.equal(ui.state.currentBranch, 'feature');
+});
+
+test('an older failed dropdown request cannot erase a newer branch list', async t => {
+    const ui = editor(t, repository(t));
+    await ui.activate();
+    const git = built('git/gitService').GitService.prototype;
+    const list = git.getBranches;
+    let first = true;
+    const pending = gate();
+    t.mock.method(git, 'getBranches', async function (...args) {
+        if (first) { first = false; await pending.wait(); throw new Error('stale outage'); }
+        return list.apply(this, args);
+    });
+    const before = ui.message({ type: 'refreshBranches' });
+    await pending.entered;
+    await ui.message({ type: 'refreshBranches' });
+    pending.release();
+    await before;
+    assert.deepEqual(ui.branches, ['feature', 'main']);
+    assert.equal(ui.state.gitUnavailable, false);
+    assert.ok(!ui.notices.some(message => message.includes('stale outage')));
+});
+
+test('a dropdown refresh does not replace the active base search', async t => {
+    const ui = editor(t, repository(t));
+    await ui.activate();
+    await ui.message({ type: 'requestState' });
+    const sidebar = renderSelector();
+    sidebar.render(ui.state);
+    const git = built('git/gitService').GitService.prototype;
+    const list = git.getBranches;
+    const pending = gate();
+    t.mock.method(git, 'getBranches', async function (...args) {
+        await pending.wait();
+        return list.apply(this, args);
+    });
+    sidebar.input.onfocus();
+    const refreshing = ui.message(sidebar.messages.at(-1));
+    await pending.entered;
+    sidebar.input.value = 'fea';
+    sidebar.input.oninput();
+    pending.release();
+    await refreshing;
+    sidebar.render(ui.state);
+    assert.equal(sidebar.input.value, 'fea');
+});
+
+test('late repository discovery refreshes the unavailable selector before restore finishes', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo, { late: true });
+    await seedRegistry(t, repo).review();
+    await ui.activate();
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.state.gitUnavailable, true);
+    const session = built('session/reviewSession').ReviewSession.prototype;
+    const restore = session.restoreLate;
+    const pending = gate();
+    const restoreCalls = t.mock.method(session, 'restoreLate', async function (...args) {
+        await pending.wait();
+        return restore.apply(this, args);
+    });
+    const selector = built('views/branchSelectorWebviewProvider').BranchSelectorWebviewProvider.prototype;
+    const refreshes = t.mock.method(selector, 'pushFullState');
+    ui.discoverGit();
+    await pending.entered;
+    try {
+        assert.equal(refreshes.mock.callCount(), 1);
+        await refreshes.mock.calls[0].result;
+        assert.equal(ui.state.gitUnavailable, false);
+        assert.deepEqual(ui.branches, ['feature', 'main']);
+    } finally {
+        pending.release();
+    }
+    await restoreCalls.mock.calls[0].result;
+    assert.equal(ui.provider.getDiffPlan().targetBranch, 'feature');
+});
 
 test('an unavailable upstream lookup is distinguishable from no upstream', async t => {
     const repo = repository(t);
