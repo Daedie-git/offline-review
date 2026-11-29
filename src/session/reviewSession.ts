@@ -680,7 +680,7 @@ export class ReviewSession implements vscode.Disposable {
                     return this.prepareAndApply(active, { ensureCommentsFile: false, showError: false, persistSelection: false }, work);
                 }
                 const applied = await this.reloadCommentsInPlace(active, plan, files, inputs, work, false, notice);
-                if (applied === 'checkout-changed') return 'superseded';
+                if (applied === 'checkout-unverified') return 'superseded';
                 if (applied) return 'applied';
             }
             await work.delay(COMMENTS_RETRY_MS);
@@ -728,7 +728,7 @@ export class ReviewSession implements vscode.Disposable {
     private async reloadCommentsInPlace(
         active: Review, plan: DiffPlan, files: PreparedDiffState['files'], inputs: ReviewInputSnapshot, work: Work,
         verification = false, notice = this.refsNotice
-    ): Promise<boolean | 'checkout-changed'> {
+    ): Promise<boolean | 'checkout-unverified'> {
         const comments = await this.reviewAnchorResolver.prepare(plan, files, undefined, work.signal);
         try {
             if (this.ownsComparison(work, active, plan) && plan.kind === 'worktree'
@@ -738,8 +738,9 @@ export class ReviewSession implements vscode.Disposable {
                 for (let attempt = 0; attempt < 2; attempt++) {
                     const verifyingNotice = this.refsNotice;
                     const checkout = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
-                    if (checkout === 'moved') return 'checkout-changed';
-                    if (checkout === 'unknown') return false;
+                    // A move or outage ends this check. The next repository notice
+                    // starts a fresh one; only a stale input revision retries on a timer.
+                    if (checkout !== 'match') return 'checkout-unverified';
                     if (!work.current || verifyingNotice === this.refsNotice) break;
                 }
             }
@@ -1194,7 +1195,7 @@ export class ReviewSession implements vscode.Disposable {
         while (this.ownsComparison(work, active, plan)) {
             const inputs = this.transitionCoordinator.captureInputs(active.id, plan.worktreeRoot);
             const applied = await this.reloadCommentsInPlace(active, plan, prepared.files, inputs, work, true, notice);
-            if (applied === 'checkout-changed') return 'superseded';
+            if (applied === 'checkout-unverified') return 'superseded';
             if (applied) return 'applied';
             if (work.current) await work.delay(COMMENTS_RETRY_MS);
         }

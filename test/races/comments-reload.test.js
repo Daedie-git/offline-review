@@ -1033,6 +1033,55 @@ test('linked placement publishes despite status notices during checkout revalida
     assert.equal(resolver.getAppliedState().projections[0].effectiveStartLine, 1);
 });
 
+test('a linked checkout outage ends verification and releases another review refresh', async t => {
+    const { repo, root, ui, session, resolver } = await openWorktreeComment(t, { linked: true });
+    const { registry } = seedRegistry(t, repo);
+    const inactive = await registry.createUncommittedReview('main', false);
+    await ui.command('refreshFiles'); // Verify the closed URI of the new plan.
+    fs.writeFileSync(path.join(root, 'draft.txt'), 'inserted\nnumber one\n');
+    const git = built('git/gitService').GitService.prototype;
+    const lookup = git.getCurrentBranchAt;
+    let unavailable = false;
+    t.mock.method(git, 'getCurrentBranchAt', function (worktreeRoot, ...args) {
+        if (unavailable && worktreeRoot === root) throw new Error('temporary Git outage');
+        return lookup.call(this, worktreeRoot, ...args);
+    });
+    const firstRead = gate();
+    let signalRetry;
+    const retry = new Promise(resolve => { signalRetry = resolve; });
+    let reads = 0;
+    mockAnchorReads(t, async read => {
+        if (++reads > 1) signalRetry('retried');
+        const bytes = await read();
+        if (reads === 1) {
+            unavailable = true;
+            ui.notifyGit();
+            await firstRead.wait();
+        }
+        return bytes;
+    });
+    const check = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview');
+    const first = check();
+    ui.notifyGit();
+    await firstRead.entered;
+    const checking = (await first).result;
+    const coalescedNotice = check();
+    const other = session.markCommentsStale(inactive.id);
+    firstRead.release();
+    assert.equal(await Promise.race([checking, retry]), 'superseded');
+    assert.equal(await other, 'applied');
+    await (await coalescedNotice).result;
+    const line = () => resolver.getAppliedState().projections[0].effectiveStartLine;
+    assert.equal(reads, 1, 'no additional anchor reads during the outage');
+    assert.equal(line(), 0, 'the unconfirmed placement must not publish');
+    unavailable = false;
+    const recovery = check();
+    ui.notifyGit();
+    assert.equal(await (await recovery).result, 'applied');
+    assert.equal(reads, 2);
+    assert.equal(line(), 1);
+});
+
 test('a comment arriving after preparation is placed by the queued notice', async t => {
     const { repo, ui, saved, resolver } = await openWorktreeComment(t);
     const { registry } = seedRegistry(t, repo);
