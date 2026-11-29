@@ -41,6 +41,8 @@ export interface ReviewModeOptions {
 }
 
 type ModeIntent = { kind: 'mode'; mode: ReviewMode; options: ReviewModeOptions };
+/** The checkout a deletion was made against: worktree, branch and HEAD. */
+type DeletionPremise = { root: string; branch: string; head: string };
 type CheckoutIntent = { kind: 'checkout'; inherited?: ModeIntent; excluded: Set<string> };
 type Intent = ModeIntent | CheckoutIntent | { kind: 'saved-branch' } | { kind: 'saved-worktree'; root: string; switchingTo?: string };
 type Work = Ownership<Intent>;
@@ -102,7 +104,7 @@ export class ReviewSession implements vscode.Disposable {
      * first follow saw. An exclusion lasts while that checkout is unchanged;
      * a new branch or HEAD, a selection change or an explicit request ends it.
      */
-    private readonly deletedComparisons = new Map<string, { root: string; head?: string }>();
+    private readonly deletedComparisons = new Map<string, DeletionPremise>();
     private refsCheckAgain = false;
     private comparisonReview: Review | undefined;
     private readonly appliedCommentsRevisions = new Map<string, number>();
@@ -146,7 +148,25 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     /** Exclude this identity only from checkout work already pending at deletion. */
-    reviewDeleted(review: Review): void {
+    /**
+     * Read before deleting: the checkout a pending background follow would
+     * act on, if it is the deleted review's branch. That is the premise an
+     * exclusion is tied to; any other checkout is not excluded.
+     */
+    async deletionPremise(review: Review): Promise<DeletionPremise | undefined> {
+        if (review.mode !== 'uncommitted'
+            || !(this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs'))) return undefined;
+        const root = this.gitService.getSelectedWorktreeRoot();
+        try {
+            const branch = await this.gitService.getCurrentBranch();
+            if (branch !== review.branch) return undefined;
+            return { root, branch, head: await this.gitService.getCommitHash('HEAD', root) };
+        } catch {
+            return undefined;
+        }
+    }
+
+    reviewDeleted(review: Review, premise?: DeletionPremise): void {
         const identity = review.mode === 'branch'
             ? comparisonIdentity(review.targetBranch, review.baseBranch)
             : comparisonIdentity(review.branch);
@@ -154,11 +174,10 @@ export class ReviewSession implements vscode.Disposable {
         if (checkout?.kind === 'checkout') {
             checkout.excluded.add(identity);
         }
-        // A background follow (save, linked-worktree status) already pending
-        // must not recreate it either. Only pending ones: a later checkout or
-        // an independently created review is a new premise.
-        if (this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs')) {
-            this.deletedComparisons.set(identity, { root: this.gitService.getSelectedWorktreeRoot() });
+        // A background follow already pending for this very checkout (the
+        // worktree is on the deleted review's branch) must not recreate it.
+        if (premise && review.mode === 'uncommitted' && premise.branch === review.branch) {
+            this.deletedComparisons.set(identity, premise);
         }
     }
 
@@ -723,6 +742,8 @@ export class ReviewSession implements vscode.Disposable {
             // status: verify it like a branch plan's endpoints.
             const state = await this.gitService.checkoutState(plan.worktreeRoot, plan.branch, plan.headCommit);
             if (!this.ownsComparison(work, active, plan)) return 'superseded';
+            // Seeing the shown branch there ends exclusions made for another.
+            if (state === 'match') this.expireExclusions(plan.worktreeRoot, plan.branch);
             // Rebuild only on a confirmed move: an unreadable checkout keeps
             // the plan (and open diffs) as they are until the next notice.
             if (state !== 'moved') return 'applied';
@@ -823,7 +844,11 @@ export class ReviewSession implements vscode.Disposable {
         if (current.mode === 'uncommitted' && branch === current.branch) {
             return this.prepareAndApply(current, { showError: false, persistSelection: false }, work);
         }
-        if (await this.excludedByDeletion(branch, selectedWorktreeRoot)) {
+        // The exclusion stops *recreating* a deleted review; a review another
+        // window created since is adopted.
+        this.reviewRegistry.reloadFromDisk();
+        if (!this.reviewRegistry.findReviewByBranch(branch, 'uncommitted')
+            && await this.excludedByDeletion(branch, selectedWorktreeRoot)) {
             return 'superseded'; // deleted against this same checkout
         }
         if (!work.current) return 'superseded';
@@ -849,12 +874,8 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Whether a deletion still excludes `branch`'s review for this checkout. */
     private async excludedByDeletion(branch: string, root: string): Promise<boolean> {
-        const identity = comparisonIdentity(branch);
-        for (const [key, entry] of this.deletedComparisons) {
-            // Any other branch checked out there is a new premise for the rest.
-            if (entry.root === root && key !== identity) this.deletedComparisons.delete(key);
-        }
-        const entry = this.deletedComparisons.get(identity);
+        this.expireExclusions(root, branch);
+        const entry = this.deletedComparisons.get(comparisonIdentity(branch));
         if (!entry || entry.root !== root) return false;
         let head: string;
         try {
@@ -862,10 +883,16 @@ export class ReviewSession implements vscode.Disposable {
         } catch {
             return true; // unknown: keep honouring the deletion
         }
-        entry.head ??= head;
         if (entry.head === head) return true;
-        this.deletedComparisons.delete(identity); // HEAD moved: a new premise
+        this.deletedComparisons.delete(comparisonIdentity(branch)); // HEAD moved: a new premise
         return false;
+    }
+
+    /** `root` was observed on `branch`: exclusions made against another branch there end. */
+    private expireExclusions(root: string, branch: string): void {
+        for (const [key, entry] of this.deletedComparisons) {
+            if (entry.root === root && entry.branch !== branch) this.deletedComparisons.delete(key);
+        }
     }
 
     handleWorktreeSelectionChanged(): Promise<RefreshResult> {

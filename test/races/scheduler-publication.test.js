@@ -433,3 +433,56 @@ test('reconciling a checkout after a failed pick keeps another window\'s newer s
     assert.equal(ui.provider.getDiffPlan()?.branch, 'main', 'this window still follows the checkout');
     assert.equal(repo.registry().activeReviewId, foreign.id, 'the other window\'s choice is kept');
 });
+
+test('a deletion during an unrelated pending status check does not block a later switch', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const old = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    ui.notifyGit(); // an unrelated status check is pending; the worktree is on 'linked'
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', old.id);
+    await pause(1500);
+    repo.git('-C', linked, 'switch', 'next'); // later, a deliberate switch
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next');
+});
+
+test('a round trip through the shown branch ends a deletion exclusion', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const next = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit(); // follow pending against 'next'
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', next.id);
+    await pause(1500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'linked', 'the deleted review is not recreated');
+    repo.git('-C', linked, 'switch', 'linked'); // back to the shown branch
+    ui.notifyGit();
+    await pause(2500);
+    repo.git('-C', linked, 'switch', 'next'); // and to next again, same commit
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next', 'the round trip was a new premise');
+});
+
+test('a deletion exclusion does not refuse a replacement created by another window', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const next = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', next.id);
+    await pause(1500);
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const replacement = await new ReviewRegistry({ async getCommitHash() { return 'a'.repeat(40); } }, repo.root)
+        .createUncommittedReview('next', false); // another window
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.reviewId, replacement.id);
+});

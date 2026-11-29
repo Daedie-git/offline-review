@@ -90,9 +90,11 @@ export function registerReviewCommands({
                         if (!reviewRegistry.getReviewById(review.id)) return 'failed';
                         work.targetReviewId = review.id;
                         const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
+                        const premise = wasActive ? undefined : await session.deletionPremise(review);
+                        if (!work.current) return 'superseded';
                         if (!mutate(() => reviewRegistry.deleteReview(review.id))) return 'failed';
                         if (wasActive) return session.clearReviewUi(work, true);
-                        session.reviewDeleted(review);
+                        session.reviewDeleted(review, premise);
                         reviewsProvider.refresh();
                         reviewCommentsProvider.refresh();
                         fileDecorationProvider.refresh();
