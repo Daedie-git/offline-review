@@ -12,7 +12,7 @@ import {
     UncommittedReview,
 } from '../types';
 import { GitService } from '../git/gitService';
-import { withFileLock } from '../util/fileLock';
+import { withFileLock, withFileLocks } from '../util/fileLock';
 import { isMissing, isRecord, isUuid } from '../util/guards';
 import { writeFileAtomic } from '../util/atomicWrite';
 
@@ -70,30 +70,35 @@ export class ReviewRegistry {
 
     private mutateRegistry<T>(mutation: () => T): T {
         fs.mkdirSync(this.storageDir, { recursive: true });
-        let changed = false;
+        let persisted = false;
+        let refreshed = false;
         const previousActive = this.activeReviewId;
-        const result = withFileLock(path.join(this.storageDir, '.registry.lock'), () => {
-            const previous = this.registry;
-            try {
+        try {
+            return withFileLock(path.join(this.storageDir, '.registry.lock'), () => {
+                const previous = this.registry;
                 this.loadRegistry(true);
                 const before = JSON.stringify(this.registry);
-                const value = mutation();
-                changed = before !== JSON.stringify(this.registry);
-                if (changed) {
-                    this.saveRegistry();
+                refreshed = JSON.stringify(previous.reviews) !== JSON.stringify(this.registry.reviews);
+                try {
+                    const value = mutation();
+                    if (before !== JSON.stringify(this.registry)) {
+                        this.saveRegistry();
+                        persisted = true;
+                    }
+                    return value;
+                } catch (error) {
+                    // Roll back only the attempted mutation, not the registry
+                    // contents just read from disk under the lock.
+                    this.registry = JSON.parse(before) as ReviewRegistryData;
+                    this.activeReviewId = previousActive;
+                    throw error;
                 }
-                return value;
-            } catch (error) {
-                this.registry = previous;
-                this.activeReviewId = previousActive;
-                throw error;
-            }
-        });
-        if (changed || previousActive !== this.activeReviewId) {
-            this.registryChangedThisSession = true;
-            this._onDidChange.fire();
+            });
+        } finally {
+            const localChange = persisted || previousActive !== this.activeReviewId;
+            if (localChange) this.registryChangedThisSession = true;
+            if (localChange || refreshed) this._onDidChange.fire();
         }
-        return result;
     }
 
     /** Read membership strictly while holding registry → review through publication. */
@@ -101,15 +106,19 @@ export class ReviewRegistry {
         return this.mutateRegistry(() => {
             const review = this.getReviewById(reviewId);
             if (!review) throw new Error(`Offline Review ${reviewId} no longer exists`);
-            return this.lockReviewBucket(review, () => action(review));
+            return this.lockReviewBuckets([review], () => action(review));
         });
     }
 
     /** The caller holds the registry lock. Keep the lock outside the directory being deleted. */
-    private lockReviewBucket<T>(review: Review, action: () => T): T {
-        this.getReviewDir(review); // Validate the UUID before building the lock path.
+    private lockReviewBuckets<T>(reviews: readonly Review[], action: () => T): T {
+        if (reviews.length === 0) return action();
         fs.mkdirSync(this.reviewsDir, { recursive: true });
-        return withFileLock(path.join(this.reviewsDir, `.${review.id.toLowerCase()}.lock`), action);
+        const paths = reviews.map(review => {
+            this.getReviewDir(review); // Validate the UUID before building the lock path.
+            return path.join(this.reviewsDir, `.${review.id.toLowerCase()}.lock`);
+        });
+        return withFileLocks([...new Set(paths)].sort(), action);
     }
 
     private saveRegistry(): void {
@@ -365,7 +374,7 @@ export class ReviewRegistry {
             if (!review) {
                 return;
             }
-            this.lockReviewBucket(review, () => fs.rmSync(this.getReviewDir(review), { recursive: true, force: true }));
+            this.lockReviewBuckets([review], () => fs.rmSync(this.getReviewDir(review), { recursive: true, force: true }));
             this.registry.reviews = this.registry.reviews.filter(candidate => candidate.id !== id);
             if (this.registry.activeReviewId === id) {
                 this.registry.activeReviewId = undefined;
@@ -383,13 +392,13 @@ export class ReviewRegistry {
     }
 
     clearAllReviews(confirmedIds?: ReadonlySet<string>): void {
-        this.invalidatePendingCreations();
         this.mutateRegistry(() => {
             const remove = (id: string): boolean => !confirmedIds || confirmedIds.has(id);
-            this.registry.reviews = this.registry.reviews.filter(review => {
-                if (!remove(review.id)) return true;
-                this.lockReviewBucket(review, () => fs.rmSync(this.getReviewDir(review), { recursive: true, force: true }));
-                return false;
+            const deleting = this.registry.reviews.filter(review => remove(review.id));
+            this.lockReviewBuckets(deleting, () => {
+                this.invalidatePendingCreations();
+                for (const review of deleting) fs.rmSync(this.getReviewDir(review), { recursive: true, force: true });
+                this.registry.reviews = this.registry.reviews.filter(review => !remove(review.id));
             });
             if (this.registry.activeReviewId && remove(this.registry.activeReviewId)) this.registry.activeReviewId = undefined;
             if (this.activeReviewId && remove(this.activeReviewId)) this.activeReviewId = undefined;

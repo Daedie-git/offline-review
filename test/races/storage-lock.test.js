@@ -6,15 +6,11 @@ const path = require('node:path');
 const { fork } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
-const { built, editor, gate, repository, seedRegistry, temporaryDirectory } = require('../helpers/raceFixtures');
+const { built, compiledRoot, editor, gate, repository, seedRegistry, temporaryDirectory } = require('../helpers/raceFixtures');
 
 const linux = { skip: process.platform !== 'linux' };
 
 function worker(t, input) {
-    built('util/fileLock');
-    const modulePath = Object.keys(require.cache).find(name => name.endsWith('/util/fileLock.js')
-        && name.includes('offline-review-race-build-'));
-    const compiledRoot = path.dirname(path.dirname(modulePath));
     const child = fork(require.resolve('../helpers/storageLockWorker'), [JSON.stringify({ ...input, compiledRoot })]);
     t.after(() => child.kill());
     const events = [];
@@ -45,6 +41,83 @@ async function leaveDeadLock(t, lock) {
 
 function lockPath(repo, name = '.registry.lock') {
     return path.join(path.dirname(repo.registryPath), name);
+}
+
+test('a worker starts without a POSIX file-lock path in the module cache', async t => {
+    const keys = Object.keys;
+    t.mock.method(Object, 'keys', object => {
+        const names = keys(object);
+        return object === require.cache ? names.filter(name => !name.endsWith('/util/fileLock.js')) : names;
+    });
+    const lock = path.join(temporaryDirectory(t), '.registry.lock');
+    assert.equal((await worker(t, { operation: 'lock', lock }).result()).ok, true);
+});
+
+test('an unreadable held lock waits for release without trying to reclaim', t => {
+    const lock = path.join(temporaryDirectory(t), '.registry.lock');
+    const { withFileLock } = built('util/fileLock');
+    fs.writeFileSync(lock, 'held by another account', { mode: 0o600 });
+    const open = fs.openSync;
+    let deniedReads = 0;
+    t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+        if (file === lock && flags !== 'wx' && deniedReads < 2) {
+            if (++deniedReads === 2) fs.unlinkSync(lock); // The owner releases while the contender is waiting.
+            throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        }
+        if (file === `${lock}.reclaim` && flags === 'wx') assert.fail('reclaiming an unreadable owner');
+        return open(file, flags, ...args);
+    });
+    assert.equal(withFileLock(lock, () => 'acquired'), 'acquired');
+    assert.equal(deniedReads, 2);
+    assert.equal(fs.existsSync(lock), false);
+});
+
+test('an unreadable lock that remains held times out with an unknown owner', t => {
+    const lock = path.join(temporaryDirectory(t), '.registry.lock');
+    const { withFileLock } = built('util/fileLock');
+    fs.writeFileSync(lock, 'held by another account', { mode: 0o600 });
+    const open = fs.openSync;
+    let attempts = 0;
+    const blocked = t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+        if (file === lock) {
+            if (flags !== 'wx') throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+            attempts++;
+        }
+        return open(file, flags, ...args);
+    });
+    assert.throws(() => withFileLock(lock, () => assert.fail('acquired a held lock')),
+        /busy in another process \(pid unknown, age unknown, host unknown\)/);
+    assert.ok(attempts > 1);
+    blocked.mock.restore();
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'held by another account');
+});
+
+for (const replaced of [false, true]) {
+    test(`a failed owner-record write ${replaced ? 'preserves a replacement entry' : 'cleans up its own entry'}`, t => {
+        const lock = path.join(temporaryDirectory(t), '.registry.lock');
+        const { withFileLock } = built('util/fileLock');
+        const write = fs.writeFileSync;
+        let inject = true;
+        t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+            if (typeof file === 'number' && inject) {
+                inject = false;
+                write(file, '{');
+                if (replaced) {
+                    fs.renameSync(lock, `${lock}.replaced`);
+                    write(lock, 'replacement');
+                }
+                throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+            }
+            return write(file, ...args);
+        });
+        assert.throws(() => withFileLock(lock, () => assert.fail('acquired without publishing a record')), /disk full/);
+        if (replaced) {
+            assert.equal(fs.readFileSync(lock, 'utf8'), 'replacement');
+        } else {
+            assert.equal(fs.existsSync(lock), false);
+            assert.equal(withFileLock(lock, () => 'acquired'), 'acquired');
+        }
+    });
 }
 
 for (const field of ['bootId', 'pidNamespace']) {
@@ -268,6 +341,67 @@ test('Clear All holds the registry through bucket deletion and excludes unconfir
     assert.equal(repo.registry().activeReviewId, created.value);
     assert.equal(fs.existsSync(dir), false);
 });
+
+test('Clear All leaves every bucket untouched when a later review lock is held', async t => {
+    const repo = repository(t);
+    const { registry, review } = seedRegistry(t, repo);
+    const firstCreated = await review();
+    repo.git('branch', 'other');
+    const secondCreated = await registry.createBranchReview('main', 'other', false);
+    const data = repo.registry();
+    const [first, blocked] = data.reviews.sort((a, b) => a.id.localeCompare(b.id));
+    fs.writeFileSync(repo.registryPath, JSON.stringify(data));
+    const { StorageService } = built('storage/storageService');
+    const storage = new StorageService(registry);
+    const files = [firstCreated, secondCreated].map(saved => {
+        storage.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt' },
+            'feature.txt', 0, 0, 'keep this comment', 'Reviewer');
+        return registry.getCommentsFilePath(saved);
+    });
+    const ui = editor(t, repo);
+    await ui.activate();
+    const snapshot = [repo.registryPath, ...files].map(file => fs.readFileSync(file));
+    const bucketLock = saved => path.join(path.dirname(registry.getReviewDir(saved)), `.${saved.id}.lock`);
+    fs.writeFileSync(bucketLock(blocked), 'held');
+    ui.vscode.window.showWarningMessage = async () => 'Clear all';
+    assert.equal(await ui.command('clearAllReviews'), 'failed');
+    assert.match(ui.notices.at(-1), /busy in another process/);
+    assert.equal(fs.existsSync(bucketLock(first)), false);
+    assert.equal(fs.readFileSync(bucketLock(blocked), 'utf8'), 'held');
+    assert.deepEqual([repo.registryPath, ...files].map(file => fs.readFileSync(file)), snapshot);
+});
+
+for (const change of ['creation', 'deletion']) {
+    test(`a comment write publishes foreign membership ${change} after releasing the registry lock`, async t => {
+        const repo = repository(t);
+        const { registry, review } = seedRegistry(t, repo);
+        const saved = await review();
+        const foreign = seedRegistry(t, repo).registry;
+        const events = [];
+        registry.onDidChange(() => events.push({
+            ids: registry.listReviews().map(item => item.id).sort(),
+            lockHeld: fs.existsSync(lockPath(repo)),
+        }));
+        const { StorageService } = built('storage/storageService');
+        const storage = new StorageService(registry);
+        const write = () => storage.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt' },
+            'feature.txt', 0, 0, 'a comment', 'Reviewer');
+        let ids;
+        if (change === 'creation') {
+            repo.git('branch', 'other');
+            const other = await foreign.createBranchReview('main', 'other', false);
+            ids = [saved.id, other.id].sort();
+            write();
+        } else {
+            foreign.deleteReview(saved.id);
+            ids = [];
+            assert.throws(write, /no longer exists/);
+            assert.equal(fs.existsSync(registry.getCommentsFilePath(saved)), false);
+        }
+        assert.deepEqual(registry.listReviews().map(item => item.id).sort(), ids);
+        assert.deepEqual(events, [{ ids, lockHeld: false }]);
+    });
+}
 
 for (const failure of ['unreadable', 'malformed']) {
     test(`comment publication rejects a ${failure} registry even with cached membership`, async t => {

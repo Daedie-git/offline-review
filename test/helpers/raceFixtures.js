@@ -246,4 +246,4 @@ function observe(t, module, className, method) {
     return () => next.promise;
 }
 
-module.exports = { built, temporaryDirectory, gate, repository, editor, seedRegistry, observe };
+module.exports = { built, compiledRoot, temporaryDirectory, gate, repository, editor, seedRegistry, observe };

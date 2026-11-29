@@ -74,14 +74,22 @@ export function withFileLock<T>(
     action: () => T,
     verifyDirectory: () => void = () => {}
 ): T {
-    const acquired = acquire(lockPath, verifyDirectory);
+    return withFileLocks([lockPath], action, verifyDirectory);
+}
+
+/** Acquire in caller-supplied order; do not run the action until every lock is held. */
+export function withFileLocks<T>(
+    paths: readonly string[], action: () => T, verifyDirectory: () => void = () => {}
+): T {
+    const held: Array<[string, AcquiredLock]> = [];
     try {
+        for (const filePath of paths) held.push([filePath, acquire(filePath, verifyDirectory)]);
         verifyDirectory();
         const result = action();
         verifyDirectory();
         return result;
     } finally {
-        release(lockPath, acquired);
+        for (const [filePath, acquired] of held.reverse()) release(filePath, acquired);
     }
 }
 
@@ -98,7 +106,19 @@ function createEntry(filePath: string, verifyDirectory: () => void): AcquiredLoc
         verifyDirectory();
         return { descriptor, token };
     } catch (error: unknown) {
-        release(filePath, { descriptor, token });
+        try {
+            // A failed or partial record write has no trustworthy token.
+            // Check the inode before closing the descriptor so it cannot be reused.
+            const opened = fs.fstatSync(descriptor, { bigint: true });
+            const entry = fs.lstatSync(filePath, { bigint: true });
+            if (entry.isFile() && opened.ino !== 0n && opened.ino === entry.ino && opened.dev === entry.dev) {
+                fs.unlinkSync(filePath);
+            }
+        } catch {
+            // Preserve the original error; an unprovable entry needs reset.
+        } finally {
+            try { fs.closeSync(descriptor); } catch { /* Preserve the original error. */ }
+        }
         throw error;
     }
 }
@@ -131,7 +151,7 @@ function acquire(lockPath: string, verifyDirectory: () => void): AcquiredLock {
             if (tryReclaim(lockPath, marker, verifyDirectory)) continue;
         }
         if (Date.now() - started >= TIMEOUT_MS) {
-            const blocking = inspectFileLock(marker) ?? inspectFileLock(lockPath);
+            const blocking = inspectHeldLock(inspectEntry(marker) ? marker : lockPath);
             throw new Error(`Offline Review storage is busy in another process (${describeFileLock(blocking)}). `
                 + 'Retry, or use Offline Review: Reset Storage Lock after stopping all writers.');
         }
@@ -139,8 +159,19 @@ function acquire(lockPath: string, verifyDirectory: () => void): AcquiredLock {
     }
 }
 
+function inspectHeldLock(filePath: string): FileLockEntry | undefined {
+    try {
+        return inspectFileLock(filePath);
+    } catch (error: unknown) {
+        // Another account may have made a visible 0600 entry. Exclusive
+        // creation still determines availability; no owner can be proven.
+        if (hasErrorCode(error, 'EACCES') || hasErrorCode(error, 'EPERM')) return undefined;
+        throw error;
+    }
+}
+
 function tryReclaim(lockPath: string, marker: string, verifyDirectory: () => void): boolean {
-    const observed = inspectFileLock(lockPath)?.record;
+    const observed = inspectHeldLock(lockPath)?.record;
     if (!observed || ownerState(observed) !== 'dead') return false;
     let reclaim: AcquiredLock;
     try {
@@ -151,7 +182,7 @@ function tryReclaim(lockPath: string, marker: string, verifyDirectory: () => voi
     }
     try {
         verifyDirectory();
-        const current = inspectFileLock(lockPath)?.record;
+        const current = inspectHeldLock(lockPath)?.record;
         if (!current || current.token !== observed.token || ownerState(current) !== 'dead') return false;
         verifyDirectory();
         fs.unlinkSync(lockPath);
