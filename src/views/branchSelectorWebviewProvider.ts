@@ -19,7 +19,8 @@ interface ReviewViewState {
 }
 
 export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider {
-    private refreshFailureReported = false;
+    /** Lists whose refresh failure has been reported since they last succeeded. */
+    private readonly refreshFailuresReported = new Set<'branches' | 'worktrees'>();
     public static readonly viewType = 'localPrReview.branchSelector';
 
     private view: vscode.WebviewView | undefined;
@@ -132,7 +133,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             }
         }
         await Promise.all([
-            this.view?.webview.postMessage({ type: 'branches', branches: this.branches }),
+            this.view?.webview.postMessage({ type: 'branches', branches: this.branches })
+                .then(posted => { this.refreshFailuresReported.delete('branches'); return posted; }),
             this.postWorktrees(false),
         ]);
         if (generation === this.stateGeneration) {
@@ -141,9 +143,9 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     }
 
     /** A failed list refresh keeps the last list and says so (once per failure streak). */
-    private reportRefreshFailure(what: string, error: unknown): void {
-        if (!this.refreshFailureReported) {
-            this.refreshFailureReported = true;
+    private reportRefreshFailure(what: 'branches' | 'worktrees', error: unknown): void {
+        if (!this.refreshFailuresReported.has(what)) {
+            this.refreshFailuresReported.add(what);
             vscode.window.showWarningMessage(
                 `Offline Review: could not refresh ${what}: ${errorMessage(error)}`
             );
@@ -152,7 +154,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
 
     private async postBranches(): Promise<void> {
         this.branches = await this.gitService.getBranches(true);
-        this.refreshFailureReported = false;
+        this.refreshFailuresReported.delete('branches');
         await this.view?.webview.postMessage({ type: 'branches', branches: this.branches });
     }
 
@@ -181,6 +183,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             worktrees: this.worktrees,
             selectedRoot,
         });
+        this.refreshFailuresReported.delete('worktrees');
     }
 
     private async defaultBase(branches: string[], current: string): Promise<string | undefined> {

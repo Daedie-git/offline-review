@@ -100,3 +100,41 @@ test('WV-06: a failed branch refresh in the selector is reported once, not throw
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /could not refresh branches: git unavailable/);
 });
+
+test('WV-06: branch and worktree failures are reported per list, once per outage', async () => {
+    installVscodeMock('/tmp/offline-review-wv06-lists');
+    const { BranchSelectorWebviewProvider } = built('views/branchSelectorWebviewProvider');
+    const warnings = [];
+    const originalWarning = vscode.window.showWarningMessage;
+    vscode.window.showWarningMessage = async message => { warnings.push(message); };
+    let worktreesUp = false;
+    let handler;
+    const local = { root: '/tmp/offline-review-wv06-lists', isLocal: true, branch: 'main' };
+    const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
+        getBranches: async () => ['main'],
+        listWorktrees: async () => {
+            if (!worktreesUp) { throw new Error('git unavailable'); }
+            return [local];
+        },
+        getSelectedWorktreeRoot: () => local.root,
+    }, { getPreferredBaseBranch: () => undefined, getActiveMode: () => 'branch', getActiveReview: () => undefined });
+    provider.resolveWebviewView({
+        webview: {
+            options: {}, cspSource: 'vscode-resource:', asWebviewUri: uri => uri,
+            onDidReceiveMessage: callback => { handler = callback; return { dispose() {} }; },
+            postMessage: async () => true,
+        },
+    }, {}, {});
+    try {
+        await handler({ type: 'refreshWorktrees' }); // outage 1: warn
+        await handler({ type: 'refreshBranches' }); // a branch success does not reset worktrees
+        await handler({ type: 'refreshWorktrees' }); // still outage 1: no new warning
+        worktreesUp = true;
+        await handler({ type: 'refreshWorktrees' }); // recovered
+        worktreesUp = false;
+        await handler({ type: 'refreshWorktrees' }); // outage 2: warn again
+    } finally {
+        vscode.window.showWarningMessage = originalWarning;
+    }
+    assert.equal(warnings.length, 2);
+});
