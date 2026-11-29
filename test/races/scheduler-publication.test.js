@@ -714,3 +714,24 @@ test('an explicit open on another branch ends an old deletion exclusion', async 
     await pause(2500);
     assert.equal(ui.provider.getDiffPlan()?.branch, 'next');
 });
+
+test('a premise read that finds another branch ends the exclusion despite notices during it', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const old = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    ui.notifyGit(); // a follow is pending; the worktree stays on 'linked'
+    const branchRead = gitPrototype().getCurrentBranch;
+    let firstRead = true;
+    t.mock.method(gitPrototype(), 'getCurrentBranch', async function (...args) {
+        if (firstRead) { firstRead = false; ui.notifyGit(); } // status-only notice during the read
+        return branchRead.apply(this, args);
+    });
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', old.id);
+    t.mock.restoreAll();
+    repo.git('-C', linked, 'switch', 'next'); // strictly after Delete returned
+    ui.notifyGit();
+    await pause(3000);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next');
+});

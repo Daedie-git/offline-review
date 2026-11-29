@@ -208,11 +208,13 @@ export class ReviewSession implements vscode.Disposable {
         } catch {
             return; // unresolved: the follow pending at deletion pins it
         }
-        if (!unchanged()) return;
         if (branch !== review.branch) {
-            this.deletedComparisons.delete(identity); // another branch: nothing to exclude
+            // Another branch observed there ends the exclusion, as anywhere
+            // else; notices during the read do not change that.
+            if (this.deletedComparisons.get(identity) === entry) this.deletedComparisons.delete(identity);
             return;
         }
+        if (!unchanged()) return;
         let head: string;
         try {
             head = await this.gitService.getCommitHash('HEAD', entry.root);
