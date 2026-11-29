@@ -1803,6 +1803,7 @@ function bugFixSession(overrides = {}) {
         isFirstUse() { return this.firstUse; },
         deactivateReview() { calls.push('deactivate'); this.active = undefined; },
         setPreferredBaseBranch(branch) { calls.push(['preferredBase', branch]); },
+        restorePreferredBaseBranch(expected, replacement) { calls.push(['restoreBase', expected, replacement]); },
         ...overrides.registry,
     };
     const session = new ReviewSession({
@@ -2147,4 +2148,20 @@ test('a late repository open during a dialog restores once the dialog is cancell
     session.settleTransition(generation); // cancelled
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(restored, 1);
+});
+
+test('rolling back a failed base restores the preference only if it is still that base', async () => {
+    const workspace = temporaryDirectory('offline-review-preference-owner-');
+    installVscodeMock(workspace);
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const gitStub = { async getCommitHash() { return 'a'.repeat(40); } };
+    const windowA = new ReviewRegistry(gitStub, workspace);
+    windowA.setPreferredBaseBranch('temp-base');
+    const windowB = new ReviewRegistry(gitStub, workspace);
+    windowB.setPreferredBaseBranch('origin/main'); // B's newer, successful choice
+    windowA.restorePreferredBaseBranch('temp-base', 'main');
+    assert.equal(new ReviewRegistry(gitStub, workspace).getPreferredBaseBranch(), 'origin/main');
+    windowA.setPreferredBaseBranch('temp-base');
+    windowA.restorePreferredBaseBranch('temp-base', 'main');
+    assert.equal(new ReviewRegistry(gitStub, workspace).getPreferredBaseBranch(), 'main');
 });

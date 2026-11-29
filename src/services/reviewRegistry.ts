@@ -267,6 +267,19 @@ export class ReviewRegistry {
         this.mutateRegistry(() => { this.registry.preferredBaseBranch = branch; });
     }
 
+    /**
+     * Put the preferred base back to `replacement`, but only if it still is
+     * `expected` (checked under the registry lock): another window may have
+     * chosen a newer base meanwhile.
+     */
+    restorePreferredBaseBranch(expected: string, replacement: string): void {
+        this.mutateRegistry(() => {
+            if (this.registry.preferredBaseBranch === expected) {
+                this.registry.preferredBaseBranch = replacement;
+            }
+        });
+    }
+
     getActiveMode(): ReviewMode {
         return this.getActiveReview()?.mode ?? this.registry.activeMode;
     }

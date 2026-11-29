@@ -492,6 +492,16 @@ export class GitService {
         }
     }
 
+    /** Whether `worktreeRoot` still has `branch` checked out at `headCommit`. */
+    async isCheckoutAt(worktreeRoot: string, branch: string, headCommit: string): Promise<boolean> {
+        try {
+            return await this.getCurrentBranchAt(worktreeRoot, true) === branch
+                && await this.resolveCommit('HEAD', worktreeRoot) === headCommit;
+        } catch {
+            return false;
+        }
+    }
+
     async getCurrentBranch(): Promise<string | undefined> {
         const root = this.selectedWorktreeRoot;
         return this.getCurrentBranchAt(root);

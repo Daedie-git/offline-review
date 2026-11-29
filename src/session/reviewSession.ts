@@ -279,6 +279,11 @@ export class ReviewSession implements vscode.Disposable {
                 || !this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) {
                 return false;
             }
+            if (options.persistSelection === false) {
+                // Not recording a selection means no registry write to fail
+                // on a deleted review; check that it still exists instead.
+                this.reviewRegistry.reloadFromDisk();
+            }
             const owned = options.persistSelection === false
                 ? this.reviewRegistry.getReviewById(review.id) !== undefined
                 : this.reviewRegistry.setActiveReview(review.id);
@@ -293,11 +298,16 @@ export class ReviewSession implements vscode.Disposable {
                 ? Object.freeze({ ...prepared, reviewedFiles: Object.freeze([...latestProgress]) })
                 : prepared);
             if (prepared.plan.kind === 'branch') {
-                this.reviewRegistry.updateBranchReviewFallbackCommits(
-                    prepared.plan.reviewId,
-                    prepared.plan.baseCommit,
-                    prepared.plan.targetCommit
-                );
+                try {
+                    this.reviewRegistry.updateBranchReviewFallbackCommits(
+                        prepared.plan.reviewId,
+                        prepared.plan.baseCommit,
+                        prepared.plan.targetCommit
+                    );
+                } catch {
+                    // A cache for deleted branches; failing to save it must
+                    // not leave consumers on different plans mid-apply.
+                }
             }
             this.comparisonReview = this.reviewRegistry.getReviewById(review.id);
             // The apply passed the comments-revision check, so it includes
@@ -700,8 +710,9 @@ export class ReviewSession implements vscode.Disposable {
             fresh = await this.changedFilesProvider.prepareRefresh(active);
         } catch {
             // The file list cannot be checked right now (say, a locked Git
-            // index); still show the comment change for the known files.
-            return true;
+            // index). Show the comment change for the known files, but only
+            // while the checkout still is the one the plan shows.
+            return this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
         }
         // JSON keeps paths containing separators distinct.
         const key = (list: PreparedDiffState['files']): string => JSON.stringify(list
@@ -832,7 +843,11 @@ export class ReviewSession implements vscode.Disposable {
         const shown = this.changedFilesProvider.getDiffPlan();
         if (shown?.kind === 'branch') {
             this.branchSelectorProvider.setSourceBranch(shown.baseBranch);
-            this.reviewRegistry.setPreferredBaseBranch(shown.baseBranch);
+            try {
+                this.reviewRegistry.restorePreferredBaseBranch(base, shown.baseBranch);
+            } catch {
+                // The selector is restored; the original failure is reported below.
+            }
         }
         if (failure !== undefined) {
             vscode.window.showErrorMessage(
@@ -1060,7 +1075,8 @@ export class ReviewSession implements vscode.Disposable {
             await this.clearReviewUi();
             return;
         }
-        await this.transitionToReview(active);
+        // Same review, new commit: refresh without re-recording the selection.
+        await this.transitionToReview(active, { persistSelection: false });
     }
 }
 

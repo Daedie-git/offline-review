@@ -1127,7 +1127,7 @@ function staleReloadSession(activeReview) {
         getReviewRevision: () => state.revision,
     });
     const session = new ReviewSession({
-        gitService: { getCurrentBranch: async () => 'feature' },
+        gitService: { getCurrentBranch: async () => 'feature', isCheckoutAt: async () => state.checkoutMatches ?? true },
         reviewRegistry: {
             getActiveReview: () => state.active,
             getActiveMode: () => 'branch',
@@ -1411,5 +1411,21 @@ test('a stale worktree reload that finds a newer switch completed does not reapp
     finishScan();
     await ticks();
     assert.deepEqual(transitions, []);
+    session.dispose();
+});
+
+test('a failed file-list check on a checkout that moved does not reload in place', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a' });
+    state.plan = {
+        kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload',
+        branch: 'feature', headCommit: 'a'.repeat(40),
+    };
+    state.checkoutMatches = false; // the linked checkout is now detached / elsewhere
+    session.changedFilesProvider.prepareRefresh = async () => { throw new Error('detached HEAD'); };
+    session.prepareAndApply = async () => false;
+    session.markCommentsStale('review-a');
+    await ticks();
+    assert.equal(state.applied.length, 0, 'comments are not resolved against another checkout');
     session.dispose();
 });

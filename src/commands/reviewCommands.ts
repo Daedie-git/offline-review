@@ -52,6 +52,18 @@ export function registerReviewCommands({
     fileDecorationProvider,
     gitFileContentProvider,
 }: ReviewCommandDependencies): vscode.Disposable[] {
+    /** Run a registry change for a reserved generation; settle it if it throws. */
+    const settleOnFailure = (generation: number, change: () => void): boolean => {
+        try {
+            change();
+            return true;
+        } catch (error: unknown) {
+            session.settleTransition(generation);
+            vscode.window.showErrorMessage(`Offline Review: ${errorMessage(error)}`);
+            return false;
+        }
+    };
+
     return registerAll(register => {
         register('localPrReview.createReview', async () => {
             if (branchSelectorProvider.getMode() === 'uncommitted') {
@@ -104,7 +116,9 @@ export function registerReviewCommands({
                 const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
                 if (wasActive) {
                     const generation = transitionCoordinator.beginTransition();
-                    reviewRegistry.deleteReview(review.id);
+                    if (!settleOnFailure(generation, () => reviewRegistry.deleteReview(review.id))) {
+                        return;
+                    }
                     await session.clearReviewUi(generation, true);
                 } else {
                     reviewRegistry.deleteReview(review.id);
@@ -135,7 +149,9 @@ export function registerReviewCommands({
                 return;
             }
             const generation = transitionCoordinator.beginTransition();
-            reviewRegistry.deleteReview(active.id);
+            if (!settleOnFailure(generation, () => reviewRegistry.deleteReview(active.id))) {
+                return;
+            }
             await session.clearReviewUi(generation, true);
             vscode.window.showInformationMessage('Active review cleared.');
         });
@@ -154,7 +170,9 @@ export function registerReviewCommands({
                 return;
             }
             const generation = transitionCoordinator.beginTransition();
-            reviewRegistry.clearAllReviews();
+            if (!settleOnFailure(generation, () => reviewRegistry.clearAllReviews())) {
+                return;
+            }
             await session.clearReviewUi(generation, true);
             vscode.window.showInformationMessage('All reviews and comments cleared.');
         });
