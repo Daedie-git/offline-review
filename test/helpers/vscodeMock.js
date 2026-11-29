@@ -174,6 +174,9 @@ const vscode = {
         workspaceFolders: [],
         textDocuments: [],
         openTextDocument: defaultOpenTextDocument,
+        onDidOpenTextDocument: () => new Disposable(),
+        onDidChangeTextDocument: () => new Disposable(),
+        onDidCloseTextDocument: () => new Disposable(),
         asRelativePath(uri) {
             return uri.fsPath;
         },

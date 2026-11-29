@@ -95,9 +95,7 @@ for (const scenario of ['new file', 'linked checkout', 'distinct paths', 'mode s
 }
 
 for (const duringReply of [false, true]) {
-    test(`a first local reply includes a foreign reply ${duringReply ? 'after delayed watcher events' : 'immediately'}`, {
-        todo: !duringReply && 'limitation: the first local reply hides a foreign reply until reloaded',
-    }, async t => {
+    test(`a first local reply includes a foreign reply ${duringReply ? 'after delayed watcher events' : 'immediately'}`, async t => {
         const repo = repository(t);
         const ui = editor(t, repo);
         const { registry, review } = seedRegistry(t, repo);
@@ -106,12 +104,15 @@ for (const duringReply of [false, true]) {
         const foreign = new StorageService(registry);
         const thread = foreign.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt', side: 'modified' },
             'feature.txt', 0, 0, 'initial', 'Reviewer', 'feature.txt');
+        const sibling = foreign.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt' },
+            'feature.txt', 0, 0, 'sibling', 'Reviewer', 'feature.txt');
         await ui.activate();
-        const visibleThread = () => ui.vscode.__createdCommentThreads.filter(item => !item.disposed).at(-1);
-        const bodies = () => visibleThread().comments.map(comment => comment.body.value);
-        assert.deepEqual(bodies(), ['initial']);
+        const visibleThread = id => ui.vscode.__createdCommentThreads.find(item => !item.disposed && item.__threadData.threadId === id);
+        const bodies = id => visibleThread(id).comments.map(comment => comment.body.value);
+        assert.deepEqual(bodies(thread.id), ['initial']);
         foreign.addReplyToThread(saved.id, thread.id, 'foreign', 'Other reviewer');
-        await ui.command('replyComment', { thread: visibleThread(), text: 'local' });
+        foreign.addReplyToThread(saved.id, sibling.id, 'foreign sibling reply', 'Other reviewer');
+        await ui.command('replyComment', { thread: visibleThread(thread.id), text: 'local' });
         assert.deepEqual(foreign.loadComments().threads[0].comments.map(comment => comment.body), ['initial', 'foreign', 'local']);
         if (duringReply) {
             // The editor can batch the two filesystem events until after the local write.
@@ -124,13 +125,34 @@ for (const duringReply of [false, true]) {
             t.mock.timers.tick(400);
             await (await reloading).result;
         }
-        assert.deepEqual(bodies(), ['initial', 'foreign', 'local']);
+        assert.deepEqual(bodies(thread.id), ['initial', 'foreign', 'local']);
+        assert.deepEqual(bodies(sibling.id), ['sibling', 'foreign sibling reply']);
     });
 }
 
-test('a virtual worktree document opened during projection uses the displayed bytes for anchors', {
-    todo: 'limitation: anchors can be prepared from bytes other than the displayed document',
-}, async t => {
+test('a local reply projects a newly merged foreign thread without a watcher event', { timeout: 1800 }, async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo);
+    const saved = await review();
+    const { StorageService } = built('storage/storageService');
+    const foreign = new StorageService(registry);
+    const seed = body => foreign.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt' },
+        'feature.txt', 0, 0, body, 'Reviewer', 'feature.txt');
+    const initial = seed('initial');
+    await ui.activate();
+    const ready = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshCommentUi');
+    const second = seed('new foreign thread');
+    const visible = id => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed && thread.__threadData.threadId === id);
+    assert.equal(visible(second.id), undefined);
+    const mutated = ready();
+    await ui.command('replyComment', { thread: visible(initial.id), text: 'local' });
+    await mutated;
+    if (!visible(second.id)) await ready();
+    assert.equal(visible(second.id).comments[0].body.value, 'new foreign thread');
+});
+
+test('a virtual worktree document opened during projection uses the displayed bytes for anchors', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
     repo.write('draft.txt', 'number one\n');
@@ -160,6 +182,118 @@ test('a virtual worktree document opened during projection uses the displayed by
     await reload.result;
     const [projection] = reload.receiver.reviewAnchorResolver.getAppliedState().projections;
     assert.equal(projection.effectiveStartLine, 1);
+    assert.equal(ui.vscode.__createdCommentThreads.find(thread => !thread.disposed).range.start.line, 1);
+});
+
+test('a document version supersedes a delayed projection and updates threads, badges and the tool', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.write('draft.txt', 'number one\n');
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const { registry } = seedRegistry(t, repo);
+    const { StorageService } = built('storage/storageService');
+    const item = () => ui.provider.getAllFileItems().find(candidate => candidate.fileChange.filePath === 'draft.txt');
+    const previousUri = item().rightUri;
+    worktreeThread(new StorageService(registry), ui.provider.getDiffPlan(), 'draft.txt');
+    await ui.command('refreshFiles');
+    const document = await ui.openVirtualDocument(item().rightUri);
+    const previousDocument = await ui.openVirtualDocument(previousUri);
+    ui.editVirtualDocument(previousDocument, 'other plan, same file\n');
+    assert.equal(item().commentCount, 1);
+    const ready = gate();
+    const resolver = built('comments/reviewAnchorResolver').ReviewAnchorResolver.prototype;
+    const original = resolver.prepare;
+    let first = true;
+    t.mock.method(resolver, 'prepare', async function (...args) {
+        const state = await original.apply(this, args);
+        if (first) { first = false; await ready.wait(); }
+        return state;
+    });
+    const reloading = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
+    await ready.entered;
+    const displayed = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
+    ui.editVirtualDocument(document, 'no anchor\n');
+    assert.equal(displayed(), undefined);
+    assert.equal(item().commentCount, 0);
+    const payload = async () => JSON.parse((await ui.reviewTool({})).content[0].value).threads[0];
+    assert.equal((await payload()).anchorStatus, 'notFound');
+    ui.editVirtualDocument(document, 'inserted\nnumber one\n');
+    ready.release();
+    await (await reloading).result;
+    assert.equal(displayed().range.start.line, 1);
+    assert.equal(item().commentCount, 1);
+    assert.equal(ui.decorations.provideFileDecoration(ui.vscode.Uri.file(path.join(repo.root, 'draft.txt'))).badge, '1');
+    assert.equal((await payload()).effectiveStartLine, 1);
+});
+
+test('closing a virtual document follows disk, but reopening discards a delayed disk read', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.write('draft.txt', 'number one\n');
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const { registry } = seedRegistry(t, repo);
+    const { StorageService } = built('storage/storageService');
+    worktreeThread(new StorageService(registry), ui.provider.getDiffPlan(), 'draft.txt');
+    await ui.command('refreshFiles');
+    const uri = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').rightUri;
+    const line = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed)?.range.start.line;
+    const document = await ui.openVirtualDocument(uri);
+    ui.editVirtualDocument(document, 'inserted\nnumber one\n');
+    assert.equal(line(), 1);
+    const nextClose = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument');
+    const close = nextClose();
+    ui.closeVirtualDocument(document);
+    await (await close).result;
+    assert.equal(line(), 0);
+
+    const reopened = await ui.openVirtualDocument(uri);
+    const delayed = gate();
+    const git = built('git/gitService').GitService.prototype;
+    const original = git.getFileContentResult;
+    let first = true;
+    t.mock.method(git, 'getFileContentResult', async function (...args) {
+        const result = await original.apply(this, args);
+        if (first) { first = false; await delayed.wait(); }
+        return result;
+    });
+    const closing = nextClose();
+    ui.closeVirtualDocument(reopened);
+    await delayed.entered;
+    const latest = await ui.openVirtualDocument(uri);
+    ui.editVirtualDocument(latest, 'new\ntext\nnumber one\n');
+    delayed.release();
+    await (await closing).result;
+    assert.equal(line(), 2);
+});
+
+test('thread expansion survives an in-place reload and a replacement plan URI', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.write('draft.txt', 'number one\n');
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const { registry } = seedRegistry(t, repo);
+    const { StorageService } = built('storage/storageService');
+    const storage = new StorageService(registry);
+    const saved = worktreeThread(storage, ui.provider.getDiffPlan(), 'draft.txt');
+    await ui.command('refreshFiles');
+    const displayed = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
+    const { Collapsed } = ui.vscode.CommentThreadCollapsibleState;
+    displayed().collapsibleState = Collapsed;
+    const uri = displayed().uri.toString();
+    storage.addReplyToThread(saved.target.reviewId, saved.id, 'foreign', 'Reviewer');
+    const reloading = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
+    await (await reloading).result;
+    assert.equal(displayed().uri.toString(), uri);
+    assert.equal(displayed().comments.length, 2);
+    assert.equal(displayed().collapsibleState, Collapsed);
+    await ui.command('refreshFiles');
+    assert.notEqual(displayed().uri.toString(), uri);
+    assert.equal(displayed().collapsibleState, Collapsed);
 });
 
 test('a failed Clear unlocks watcher reload after the registry recovers', async t => {

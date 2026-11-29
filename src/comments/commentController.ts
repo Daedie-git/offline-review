@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { AuthorIdentity } from '../authorIdentity';
-import { StorageService } from '../storage/storageService';
+import { OnCommentsCommit, StorageService } from '../storage/storageService';
 import {
     DiffPlan,
     PreparedReviewCommentState,
@@ -22,6 +22,7 @@ interface ThreadData {
 
 interface ManagedCommentThread extends vscode.CommentThread {
     __threadData?: ThreadData;
+    __savedThread?: ReviewThread;
 }
 
 interface CommentWithParent extends vscode.Comment {
@@ -47,6 +48,7 @@ const STALE_COMMENT = 'The comment is stale or no longer available';
 export class ReviewCommentController {
     private readonly controller: vscode.CommentController;
     private readonly threads = new Map<string, ManagedCommentThread>();
+    private readonly collapseStates = new Map<string, vscode.CommentThreadCollapsibleState>();
     private readonly commentIdentities = new WeakMap<vscode.Comment, CommentIdentity>();
     private readonly reviewableFiles = new Set<string>();
     private readonly originalSideFiles = new Set<string>();
@@ -182,24 +184,32 @@ export class ReviewCommentController {
      * Replace all loaded threads using the exact target document in a prepared
      * plan. No branch equality or checked-out-branch inference is performed.
      */
-    loadAllThreads(
-        plan?: DiffPlan,
-        preparedState?: PreparedReviewCommentState
-    ): void {
-        this.clearAllThreads();
-        this.activePlan = plan;
-        if (!plan) {
-            return;
+    loadAllThreads(plan?: DiffPlan, preparedState?: PreparedReviewCommentState): void {
+        if (!plan || this.activePlan?.reviewId !== plan.reviewId) {
+            this.clearAllThreads();
+        } else {
+            this.rememberCollapseStates();
+            this.disposeRenderedThreads();
         }
+        this.activePlan = plan;
+        if (plan) this.reconcileProjections(plan, preparedState);
+    }
 
+    /** Update the current view without recreating threads on each text-document change. */
+    reconcileProjections(plan: DiffPlan, preparedState?: PreparedReviewCommentState): void {
         const state = preparedState ?? this.anchorResolver?.getAppliedState(plan);
         if (!state
             || state.plan.reviewId !== plan.reviewId
             || (this.anchorResolver
                 && this.anchorResolver.getAppliedState(plan) !== state)) {
+            this.clearAllThreads();
             return;
         }
+        this.rememberCollapseStates();
+        const retained = new Set<string>();
+        const savedIds = new Set<string>();
         for (const projection of state.projections) {
+            savedIds.add(projection.thread.id);
             if (!isEffectiveReviewProjection(projection)
                 || projection.effectiveStartLine === undefined
                 || projection.effectiveEndLine === undefined
@@ -207,12 +217,18 @@ export class ReviewCommentController {
                 continue;
             }
             const targetUri = vscode.Uri.parse(projection.currentPlanUri);
-            this.createVscodeThread(
-                plan.reviewId,
-                targetUri,
-                projection,
-                threadKey(projection.thread.id, targetUri)
-            );
+            const key = threadKey(projection.thread.id, targetUri);
+            retained.add(key);
+            this.createVscodeThread(plan.reviewId, targetUri, projection, key);
+        }
+        for (const [key, thread] of this.threads) {
+            if (!retained.has(key)) {
+                thread.dispose();
+                this.threads.delete(key);
+            }
+        }
+        for (const id of this.collapseStates.keys()) {
+            if (!savedIds.has(id)) this.collapseStates.delete(id);
         }
     }
 
@@ -250,35 +266,21 @@ export class ReviewCommentController {
             throw new Error('The selected review comment range is no longer valid');
         }
         const sourceAnchor = anchorFromDocument(document, range.start.line, range.end.line);
-        const savedThread = this.storageService.addThread(
-            plan.reviewId,
-            target,
-            filePath,
-            range.start.line,
-            range.end.line,
-            text,
-            this.authorIdentity.get(),
-            sourceAnchor
-        );
-        const projection = projectionForNewThread(plan, savedThread, uri, side);
-        this.anchorResolver?.addCurrentProjection(plan, projection);
-        const key = threadKey(savedThread.id, uri);
-        if (existingThread) {
-            this.populateThread(
-                existingThread as ManagedCommentThread,
-                plan.reviewId,
-                savedThread,
-                key
+        this.persistMutation(plan.reviewId, onCommit => {
+            const savedThread = this.storageService.addThread(
+                plan.reviewId, target, filePath, range.start.line, range.end.line,
+                text, this.authorIdentity.get(), sourceAnchor, onCommit
             );
-            existingThread.range = new vscode.Range(
-                range.start.line,
-                0,
-                range.end.line,
-                0
-            );
-        } else {
-            this.createVscodeThread(plan.reviewId, uri, projection, key);
-        }
+            const projection = projectionForNewThread(plan, savedThread, uri, side);
+            const key = threadKey(savedThread.id, uri);
+            if (existingThread) {
+                this.populateThread(existingThread as ManagedCommentThread, plan.reviewId, savedThread, key);
+                existingThread.range = new vscode.Range(range.start.line, 0, range.end.line, 0);
+            } else if (!this.anchorResolver) {
+                this.createVscodeThread(plan.reviewId, uri, projection, key);
+            }
+            return projection;
+        }, { created: projection => projection });
     }
 
     private requireCurrentCommentTarget(uri: vscode.Uri, filePath: string): DiffPlan {
@@ -306,8 +308,9 @@ export class ReviewCommentController {
     ): void {
         this.removeOtherUris(savedThread.id, key);
         thread.comments = this.toVscodeComments(reviewId, savedThread);
+        thread.__savedThread = savedThread;
         thread.canReply = true;
-        thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+        thread.collapsibleState = this.collapseStates.get(savedThread.id) ?? vscode.CommentThreadCollapsibleState.Expanded;
         this.applyThreadState(thread, savedThread);
         thread.__threadData = {
             reviewId,
@@ -332,7 +335,10 @@ export class ReviewCommentController {
         }
         const existing = this.threads.get(key);
         if (existing) {
-            existing.comments = this.toVscodeComments(reviewId, savedThread);
+            if (existing.__savedThread !== savedThread) {
+                existing.comments = this.toVscodeComments(reviewId, savedThread);
+                existing.__savedThread = savedThread;
+            }
             existing.range = new vscode.Range(startLine, 0, endLine, 0);
             this.applyThreadState(existing, savedThread);
             existing.__threadData = {
@@ -344,20 +350,9 @@ export class ReviewCommentController {
             return existing;
         }
 
-        this.removeOtherUris(savedThread.id, key);
         const range = new vscode.Range(startLine, 0, endLine, 0);
         const thread = this.controller.createCommentThread(uri, range, []) as ManagedCommentThread;
-        thread.comments = this.toVscodeComments(reviewId, savedThread);
-        thread.canReply = true;
-        thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
-        this.applyThreadState(thread, savedThread);
-        thread.__threadData = {
-            reviewId,
-            threadId: savedThread.id,
-            filePath: savedThread.filePath,
-            targetUri: uri.toString(),
-        };
-        this.threads.set(key, thread);
+        this.populateThread(thread, reviewId, savedThread, key);
         return thread;
     }
 
@@ -438,41 +433,20 @@ export class ReviewCommentController {
     }
 
     resolveThread(thread: vscode.CommentThread): void {
-        const managed = thread as ManagedCommentThread;
-        if (!managed.__threadData
-            || !this.storageService.resolveThread(
-                managed.__threadData.reviewId,
-                managed.__threadData.threadId
-            )) {
-            throw new Error(STALE_COMMENT);
-        }
-        this.anchorResolver?.updateThread(
-            managed.__threadData.reviewId,
-            managed.__threadData.threadId,
-            saved => ({ ...saved, state: 'resolved' })
-        );
-        thread.state = vscode.CommentThreadState.Resolved;
-        thread.label = 'Resolved';
-        thread.contextValue = 'resolved';
+        this.setThreadResolution(thread, true);
     }
 
     unresolveThread(thread: vscode.CommentThread): void {
-        const managed = thread as ManagedCommentThread;
-        if (!managed.__threadData
-            || !this.storageService.unresolveThread(
-                managed.__threadData.reviewId,
-                managed.__threadData.threadId
-            )) {
+        this.setThreadResolution(thread, false);
+    }
+
+    private setThreadResolution(thread: vscode.CommentThread, resolved: boolean): void {
+        const data = (thread as ManagedCommentThread).__threadData;
+        if (!data || !this.persistMutation(data.reviewId, onCommit => resolved
+            ? this.storageService.resolveThread(data.reviewId, data.threadId, onCommit)
+            : this.storageService.unresolveThread(data.reviewId, data.threadId, onCommit), { thread })) {
             throw new Error(STALE_COMMENT);
         }
-        this.anchorResolver?.updateThread(
-            managed.__threadData.reviewId,
-            managed.__threadData.threadId,
-            saved => ({ ...saved, state: 'unresolved' })
-        );
-        thread.state = vscode.CommentThreadState.Unresolved;
-        thread.label = undefined;
-        thread.contextValue = 'unresolved';
     }
 
     addSuggestionReply(thread: vscode.CommentThread, reviewId: string | undefined, text: string): void {
@@ -480,11 +454,7 @@ export class ReviewCommentController {
         if (!data || data.reviewId !== reviewId) {
             throw new Error('the comment thread is no longer displayed');
         }
-        // A reload may replace the thread object or move it to a new plan URI.
-        const current = this.threads.get(threadKey(data.threadId, thread.uri))
-            ?? [...this.threads.values()].find(candidate => candidate.__threadData?.reviewId === data.reviewId
-                && candidate.__threadData.threadId === data.threadId);
-        this.persistReply(data, text, current);
+        this.persistReply(data, text);
     }
 
     addReply(thread: vscode.CommentThread, text: string): void {
@@ -496,12 +466,35 @@ export class ReviewCommentController {
     }
 
     private persistReply({ reviewId, threadId }: ThreadData, text: string, thread?: vscode.CommentThread): void {
-        // The mutation verifies the UUID still exists, including when there
-        // is no currently rendered thread for this saved comment.
-        const comment = this.storageService.addReplyToThread(reviewId, threadId, text, this.authorIdentity.get());
+        const comment = this.persistMutation(reviewId, onCommit =>
+            this.storageService.addReplyToThread(reviewId, threadId, text, this.authorIdentity.get(), onCommit), { thread });
         if (!comment) throw new Error(STALE_COMMENT);
-        this.anchorResolver?.updateThread(reviewId, threadId, saved => ({ ...saved, comments: [...saved.comments, comment] }));
-        if (thread) thread.comments = [...thread.comments, this.toVscodeComment(reviewId, threadId, comment)];
+    }
+
+    private persistMutation<T>(
+        reviewId: string, write: (onCommit: OnCommentsCommit) => T,
+        { created, thread }: { created?: (value: T) => ReviewThreadProjection; thread?: vscode.CommentThread } = {}
+    ): T {
+        let commit: (() => void) | undefined;
+        const result = write((comments, revision) => {
+            commit = () => {
+                if (this.storageService.getReviewRevision(reviewId) !== revision) return;
+                const plan = this.activePlan;
+                if (plan?.reviewId === reviewId && this.anchorResolver) {
+                    const state = this.anchorResolver.applyCommittedComments(plan, comments, revision, created?.(result));
+                    if (state) this.reconcileProjections(plan, state);
+                } else if (thread) {
+                    // An older command can still own its saved review by UUID.
+                    // Refresh its thread without touching the comparison now shown.
+                    const id = (thread as ManagedCommentThread).__threadData?.threadId;
+                    const saved = comments.threads.find(candidate => candidate.id === id);
+                    thread.comments = saved ? this.toVscodeComments(reviewId, saved) : [];
+                    if (saved) this.applyThreadState(thread, saved);
+                }
+            };
+        });
+        commit?.();
+        return result;
     }
 
     saveEditedComment(thread: vscode.CommentThread, comment: vscode.Comment, newBody: string): void {
@@ -512,24 +505,10 @@ export class ReviewCommentController {
             throw new Error('Could not match the edited comment to stored review data');
         }
 
-        if (!this.storageService.editComment(
-            identity.reviewId,
-            identity.threadId,
-            identity.commentId,
-            newBody
-        )) {
+        if (!this.persistMutation(identity.reviewId, onCommit => this.storageService.editComment(
+            identity.reviewId, identity.threadId, identity.commentId, newBody, onCommit
+        ), { thread })) {
             throw new Error('Could not save the edited comment');
-        }
-        const refreshed = this.storageService
-            .loadCommentsForReview(identity.reviewId)?.threads
-            .find(candidate => candidate.id === identity.threadId);
-        if (refreshed) {
-            this.anchorResolver?.updateThread(
-                identity.reviewId,
-                identity.threadId,
-                () => refreshed
-            );
-            thread.comments = this.toVscodeComments(identity.reviewId, refreshed);
         }
     }
 
@@ -556,54 +535,10 @@ export class ReviewCommentController {
             throw new Error(STALE_COMMENT);
         }
 
-        const storedThread = this.storageService
-            .loadCommentsForReview(identity.reviewId)?.threads
-            .find(candidate => candidate.id === identity.threadId);
-        if (!storedThread
-            || !storedThread.comments.some(candidate => candidate.id === identity.commentId)) {
+        if (!this.persistMutation(identity.reviewId, onCommit => this.storageService.deleteComment(
+            identity.reviewId, identity.threadId, identity.commentId, onCommit
+        ), { thread })) {
             throw new Error(STALE_COMMENT);
-        }
-
-        const removingLast = storedThread.comments.length === 1;
-        if (!this.storageService.deleteComment(
-            identity.reviewId,
-            identity.threadId,
-            identity.commentId
-        )) {
-            throw new Error(STALE_COMMENT);
-        }
-        if (removingLast) {
-            this.anchorResolver?.updateThread(
-                identity.reviewId,
-                identity.threadId,
-                () => undefined
-            );
-            this.disposeThread(managed);
-            return;
-        }
-
-        const refreshed = this.storageService
-            .loadCommentsForReview(identity.reviewId)?.threads
-            .find(candidate => candidate.id === identity.threadId);
-        if (refreshed) {
-            this.anchorResolver?.updateThread(
-                identity.reviewId,
-                identity.threadId,
-                () => refreshed
-            );
-        }
-        thread.comments = refreshed
-            ? this.toVscodeComments(identity.reviewId, refreshed)
-            : thread.comments.filter(candidate => candidate !== comment);
-    }
-
-    private disposeThread(thread: ManagedCommentThread): void {
-        const threadId = thread.__threadData?.threadId;
-        for (const [key, candidate] of [...this.threads.entries()]) {
-            if (candidate === thread || (threadId && candidate.__threadData?.threadId === threadId)) {
-                candidate.dispose();
-                this.threads.delete(key);
-            }
         }
     }
 
@@ -643,11 +578,20 @@ export class ReviewCommentController {
         return undefined;
     }
 
-    private clearAllThreads(): void {
+    private rememberCollapseStates(): void {
         for (const thread of this.threads.values()) {
-            thread.dispose();
+            if (thread.__threadData) this.collapseStates.set(thread.__threadData.threadId, thread.collapsibleState);
         }
+    }
+
+    private disposeRenderedThreads(): void {
+        for (const thread of this.threads.values()) thread.dispose();
         this.threads.clear();
+    }
+
+    private clearAllThreads(): void {
+        this.disposeRenderedThreads();
+        this.collapseStates.clear();
     }
 
     dispose(): void {

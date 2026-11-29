@@ -219,6 +219,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
     context.subscriptions.push(
         session,
+        reviewAnchorResolver,
+        reviewAnchorResolver.onDidChangeProjection(() => {
+            const plan = changedFilesProvider.getDiffPlan();
+            if (!plan) return;
+            commentController.reconcileProjections(plan);
+            session.refreshCommentUi();
+        }),
+        vscode.workspace.onDidOpenTextDocument(document => reviewAnchorResolver.reconcileDocument(document)),
+        vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
+            if (contentChanges.length) reviewAnchorResolver.reconcileDocument(document);
+        }),
+        vscode.workspace.onDidCloseTextDocument(document => reviewAnchorResolver.reconcileDocument(document, true)),
         // Before restore, so Git activity during the restore is not missed: a
         // checkout re-opens the mode for the new branch (superseding the
         // restore), and fetch / HEAD checks wait until the restore settles.

@@ -104,6 +104,8 @@ test('review creation reuses exact open documents, falls back once, and shares c
     const lines = ['first', 'second'];
     const textDocument = {
         uri,
+        version: 1,
+        getText: () => lines.join('\n'),
         lineCount: lines.length,
         lineAt(line) {
             return {

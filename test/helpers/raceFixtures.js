@@ -89,9 +89,13 @@ function editor(t, repo, { late = false } = {}) {
     const head = new vscode.EventEmitter();
     const discovery = new vscode.EventEmitter();
     const opens = new vscode.EventEmitter();
+    const edits = new vscode.EventEmitter();
+    const closes = new vscode.EventEmitter();
     const saves = new vscode.EventEmitter();
     const watchers = [];
     const commands = new Map();
+    const tools = new Map();
+    let decorations;
     const notices = [];
     let checkbox;
     let provider;
@@ -132,7 +136,8 @@ function editor(t, repo, { late = false } = {}) {
         vscode.window[`show${kind}Message`] = message => { notices.push(message); };
     }
     vscode.window.visibleTextEditors = [];
-    vscode.window.registerFileDecorationProvider = disposable;
+    vscode.window.registerFileDecorationProvider = provider => { decorations = provider; return disposable(); };
+    vscode.lm = { registerTool: (name, tool) => { tools.set(name, tool); return disposable(); } };
     vscode.window.onDidChangeActiveTextEditor = disposable;
     let changedFilesTree;
     vscode.window.createTreeView = (name, options) => {
@@ -151,6 +156,8 @@ function editor(t, repo, { late = false } = {}) {
     vscode.workspace.registerTextDocumentContentProvider = (_, value) => { content = value; return disposable(); };
     vscode.workspace.onDidSaveTextDocument = saves.event;
     vscode.workspace.onDidOpenTextDocument = opens.event;
+    vscode.workspace.onDidChangeTextDocument = edits.event;
+    vscode.workspace.onDidCloseTextDocument = closes.event;
     vscode.workspace.createFileSystemWatcher = () => {
         const event = new vscode.EventEmitter();
         watchers.push(event);
@@ -176,6 +183,8 @@ function editor(t, repo, { late = false } = {}) {
     }
     return {
         vscode, notices, connectSelector, dispose,
+        get decorations() { return decorations; },
+        reviewTool: input => tools.get('localPrReview_getComments').invoke({ input }),
         get provider() { return provider; },
         get treeMessage() { return changedFilesTree?.message; },
         get state() { return state; },
@@ -206,20 +215,32 @@ function editor(t, repo, { late = false } = {}) {
             discovery.fire(gitRepository);
         },
         async openVirtualDocument(uri) {
-            const text = await content.provideTextDocumentContent(uri);
-            const lines = text.split('\n');
-            const document = {
-                uri, version: 1, lineCount: lines.length, getText: () => text,
-                lineAt: index => ({ text: lines[index] }),
-            };
+            const document = { uri, version: 0 };
+            setDocumentText(document, await content.provideTextDocumentContent(uri));
             vscode.workspace.textDocuments.push(document);
             opens.fire(document);
             return document;
+        },
+        editVirtualDocument(document, text) {
+            setDocumentText(document, text);
+            edits.fire({ document, contentChanges: [{ text }] });
+        },
+        closeVirtualDocument(document) {
+            vscode.workspace.textDocuments = vscode.workspace.textDocuments.filter(candidate => candidate !== document);
+            closes.fire(document);
         },
         save(file) { saves.fire({ uri: vscode.Uri.file(file) }); },
         notifyComments(file) { watchers[0].fire(vscode.Uri.file(file)); },
         check(item) { checkbox({ items: [[item, vscode.TreeItemCheckboxState.Checked]] }); },
     };
+}
+
+function setDocumentText(document, text) {
+    const lines = text.split('\n');
+    document.version++;
+    document.lineCount = lines.length;
+    document.getText = () => text;
+    document.lineAt = index => ({ text: lines[index] });
 }
 
 function seedRegistry(t, repo, { base = 'main', active = true, seen = false } = {}) {

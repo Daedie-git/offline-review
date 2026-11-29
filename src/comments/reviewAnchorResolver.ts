@@ -1,7 +1,9 @@
-import { getDiffDocumentUri, GitFileContentResult, GitService } from '../git/gitService';
-import { resolveExactLineSequence, splitExactLines } from '../lineSequenceResolver';
+import * as vscode from 'vscode';
+import { getDiffDocumentUri, GitFileContentResult, GitService, parseDiffDocumentUri } from '../git/gitService';
+import { resolveExactLines, resolveExactLineSequence, splitExactLines } from '../lineSequenceResolver';
 import { StorageService } from '../storage/storageService';
 import {
+    CommentsFile,
     DiffDocument,
     DiffPlan,
     FileChange,
@@ -16,8 +18,36 @@ interface Candidate {
     readonly uri: string;
 }
 
+interface WorktreeAnchor {
+    readonly base: ReviewThreadProjection;
+    readonly sourceAnchor?: string;
+}
+
+interface DocumentStamp {
+    readonly revision: number;
+    readonly version?: number;
+}
+
+interface WorktreeRead {
+    readonly stamp?: DocumentStamp;
+    readonly lines?: readonly string[];
+}
+
+interface ProjectedWorktreeAnchor {
+    readonly anchor: WorktreeAnchor;
+    readonly stamp?: DocumentStamp;
+    readonly waitingForDisk?: boolean;
+}
+
 export class ReviewAnchorResolver {
     private appliedState: PreparedReviewCommentState | undefined;
+    private appliedFiles: readonly FileChange[] = [];
+    private readonly preparedFiles = new WeakMap<PreparedReviewCommentState, readonly FileChange[]>();
+    private readonly worktreeAnchors = new WeakMap<ReviewThreadProjection, ProjectedWorktreeAnchor>();
+    private readonly documentRevisions = new Map<string, number>();
+    private readonly closedDocuments = new WeakSet<vscode.TextDocument>();
+    private readonly projectionChanged = new vscode.EventEmitter<void>();
+    readonly onDidChangeProjection = this.projectionChanged.event;
 
     constructor(
         private readonly gitService: GitService,
@@ -26,9 +56,9 @@ export class ReviewAnchorResolver {
 
     async prepare(
         plan: DiffPlan,
-        files: readonly FileChange[]
+        files: readonly FileChange[],
+        threads: readonly ReviewThread[] = this.storageService.loadCommentsForReview(plan.reviewId)?.threads ?? []
     ): Promise<PreparedReviewCommentState> {
-        const comments = this.storageService.loadCommentsForReview(plan.reviewId);
         const candidates = new Map<string, Candidate>();
         for (const file of files) {
             const side = file.status === 'deleted' ? 'original' : 'modified';
@@ -59,17 +89,33 @@ export class ReviewAnchorResolver {
             return pending;
         };
 
-        const projections = await Promise.all((comments?.threads ?? []).map(thread =>
-            this.resolveThread(plan, thread, candidates, read)
+        const worktreeReads = new Map<string, Promise<WorktreeRead>>();
+        const worktreeRead = (candidate: Candidate, filePath: string) => {
+            let pending = worktreeReads.get(candidate.uri);
+            if (!pending) {
+                const { stamp, document } = this.documentInput(candidate.uri);
+                // An open document supplies its current text synchronously at publication;
+                // do not keep a copy of its text or lines in async preparation.
+                pending = document
+                    ? Promise.resolve({})
+                    : read(candidate.document, filePath).then(result => ({
+                        stamp, lines: result.status === 'available' ? splitExactLines(result.content) : undefined,
+                    }));
+                worktreeReads.set(candidate.uri, pending);
+            }
+            return pending;
+        };
+        const projections = await Promise.all(threads.map(thread =>
+            this.resolveThread(plan, thread, candidates, read, worktreeRead)
         ));
-        return Object.freeze({
-            plan,
-            projections: Object.freeze(projections),
-        });
+        const state = freezeState(plan, projections);
+        this.preparedFiles.set(state, files);
+        return state;
     }
 
-    applyPreparedState(state: PreparedReviewCommentState): void {
-        this.appliedState = state;
+    applyPreparedState(state: PreparedReviewCommentState): PreparedReviewCommentState {
+        this.appliedFiles = this.preparedFiles.get(state) ?? [];
+        return this.publish(state);
     }
 
     getAppliedState(plan?: DiffPlan): PreparedReviewCommentState | undefined {
@@ -82,61 +128,155 @@ export class ReviewAnchorResolver {
         return this.appliedState;
     }
 
-    addCurrentProjection(plan: DiffPlan, projection: ReviewThreadProjection): void {
-        const state = this.getAppliedState(plan);
-        if (!state) {
-            return;
+    /** Reconcile only the exact virtual target. A closed document no longer owns its projection. */
+    reconcileDocument(document: vscode.TextDocument, closed = false): void {
+        if (parseDiffDocumentUri(document.uri)?.document.kind !== 'worktree') return;
+        const uri = document.uri.toString();
+        if (closed) this.closedDocuments.add(document);
+        this.documentRevisions.set(uri, (this.documentRevisions.get(uri) ?? 0) + 1);
+        const state = this.appliedState;
+        if (state?.projections.some(projection => projection.currentPlanUri === uri && this.worktreeAnchors.has(projection))) {
+            this.publish(state, closed ? undefined : document);
+            this.projectionChanged.fire();
         }
-        this.appliedState = Object.freeze({
-            plan: state.plan,
-            projections: Object.freeze([
-                ...state.projections.filter(candidate =>
-                    candidate.thread.id !== projection.thread.id
-                ),
-                projection,
-            ]),
-        });
     }
 
-    updateThread(
-        reviewId: string,
-        threadId: string,
-        update: (thread: ReviewThread) => ReviewThread | undefined
-    ): void {
-        const state = this.appliedState;
-        if (!state || state.plan.reviewId !== reviewId) {
-            return;
+    /** Update every thread from the exact snapshot written under the review lock. */
+    applyCommittedComments(
+        plan: DiffPlan, comments: CommentsFile, revision: number, created?: ReviewThreadProjection
+    ): PreparedReviewCommentState | undefined {
+        const state = this.getAppliedState(plan);
+        if (!state || this.storageService.getReviewRevision(plan.reviewId) !== revision) return undefined;
+        const known = new Map(state.projections.map(projection => [projection.thread.id, projection]));
+        if (created) {
+            let projection = created;
+            if (created.thread.target.kind === 'worktree' && created.currentPlanUri) {
+                const { document, stamp } = this.documentInput(created.currentPlanUri);
+                const anchor = { base: unavailableProjection(created), sourceAnchor: created.thread.sourceAnchor };
+                if (document) projection = this.projectWorktree(anchor, stamp, splitExactLines(document.getText()));
+                else this.worktreeAnchors.set(created, { anchor, stamp });
+            }
+            known.set(created.thread.id, projection);
         }
-        let changed = false;
         const projections: ReviewThreadProjection[] = [];
-        for (const projection of state.projections) {
-            if (projection.thread.id !== threadId) {
+        const missing: ReviewThread[] = [];
+        for (const thread of comments.threads) {
+            const old = known.get(thread.id);
+            if (old && sameAuthoredAnchor(old.thread, thread)) {
+                const projection = { ...old, thread };
+                const source = this.worktreeAnchors.get(old);
+                if (source) this.worktreeAnchors.set(projection, {
+                    ...source, anchor: { ...source.anchor, base: { ...source.anchor.base, thread } },
+                });
                 projections.push(projection);
-                continue;
-            }
-            changed = true;
-            const thread = update(projection.thread);
-            if (thread) {
-                projections.push(Object.freeze({ ...projection, thread }));
+            } else {
+                missing.push(thread);
             }
         }
-        if (changed) {
-            this.appliedState = Object.freeze({
-                plan: state.plan,
-                projections: Object.freeze(projections),
-            });
+        const applied = this.publish(freezeState(state.plan, projections));
+        if (missing.length) {
+            void this.prepare(state.plan, this.appliedFiles, missing).then(prepared => {
+                const current = this.appliedState;
+                if (current?.plan !== state.plan || this.storageService.getReviewRevision(plan.reviewId) !== revision) return;
+                const added = new Set(current.projections.map(projection => projection.thread.id));
+                this.publish(freezeState(state.plan, [...current.projections,
+                    ...prepared.projections.filter(projection => !added.has(projection.thread.id))]));
+                this.projectionChanged.fire();
+            }).catch(() => { /* A subsequent refresh can retry the missing projections. */ });
         }
+        return applied;
     }
 
     clear(): void {
         this.appliedState = undefined;
+        this.appliedFiles = [];
+    }
+
+    dispose(): void {
+        this.clear();
+        this.documentRevisions.clear();
+        this.projectionChanged.dispose();
+    }
+
+    private documentInput(uri: string, observed?: vscode.TextDocument): { stamp: DocumentStamp; document?: vscode.TextDocument } {
+        const document = observed?.uri.toString() === uri ? observed : vscode.workspace.textDocuments.find(candidate =>
+            !this.closedDocuments.has(candidate) && candidate.uri.toString() === uri);
+        return { stamp: { revision: this.documentRevisions.get(uri) ?? 0, version: document ? document.version ?? 0 : undefined }, document };
+    }
+
+    private projectWorktree(
+        anchor: WorktreeAnchor, stamp?: DocumentStamp, lines?: readonly string[], waitingForDisk = false
+    ): ReviewThreadProjection {
+        const { base, sourceAnchor } = anchor;
+        const { startLine, endLine } = base.thread;
+        let projection = { ...base };
+        if (lines) {
+            if (sourceAnchor !== undefined) {
+                projection = applyResolution(base, resolveExactLines(lines, sourceAnchor, startLine, endLine));
+            } else if (rangeExistsInLines(lines, startLine, endLine)) {
+                projection = { ...base, anchorStatus: 'legacyCurrent', effectiveStartLine: startLine, effectiveEndLine: endLine };
+            }
+        }
+        this.worktreeAnchors.set(projection, { anchor, stamp, waitingForDisk });
+        return projection;
+    }
+
+    /** Publication is synchronous for open documents; stale disk results never get displayed. */
+    private publish(state: PreparedReviewCommentState, observed?: vscode.TextDocument): PreparedReviewCommentState {
+        const inputs = new Map<string, ReturnType<ReviewAnchorResolver['documentInput']> & { lines?: readonly string[] }>();
+        const stale = new Map<string, string>();
+        const projections = state.projections.map(projection => {
+            const source = this.worktreeAnchors.get(projection);
+            const uri = projection.currentPlanUri;
+            if (!source || !uri) return projection;
+            let input = inputs.get(uri);
+            if (!input) {
+                input = this.documentInput(uri, observed);
+                inputs.set(uri, input);
+            }
+            if (sameStamp(source.stamp, input.stamp)) return projection;
+            if (input.document) input.lines ??= splitExactLines(input.document.getText());
+            if (!input.document) stale.set(uri, projection.thread.filePath);
+            return this.projectWorktree(source.anchor, input.stamp, input.lines, !input.document);
+        });
+        const applied = projections.some((projection, index) => projection !== state.projections[index])
+            ? freezeState(state.plan, projections) : state;
+        this.appliedState = applied;
+        if (applied.plan.kind === 'worktree') {
+            for (const [uri, filePath] of stale) void this.refreshClosedDocument(applied.plan, uri, filePath);
+        }
+        return applied;
+    }
+
+    private async refreshClosedDocument(plan: Extract<DiffPlan, { kind: 'worktree' }>, uri: string, filePath: string): Promise<void> {
+        const { stamp } = this.documentInput(uri);
+        try {
+            const result = await this.gitService.getFileContentResult(plan.right, filePath);
+            const current = this.appliedState;
+            if (current?.plan !== plan || !sameStamp(stamp, this.documentInput(uri).stamp)) return;
+            const lines = result.status === 'available' ? splitExactLines(result.content) : undefined;
+            let changed = false;
+            const projections = current.projections.map(projection => {
+                const source = this.worktreeAnchors.get(projection);
+                if (projection.currentPlanUri !== uri || !source?.waitingForDisk || !sameStamp(source.stamp, stamp)) return projection;
+                changed = true;
+                return this.projectWorktree(source.anchor, stamp, lines);
+            });
+            if (changed) {
+                this.appliedState = freezeState(plan, projections);
+                this.projectionChanged.fire();
+            }
+        } catch {
+            // Leave the anchor unavailable if this disk read fails.
+        }
     }
 
     private async resolveThread(
         plan: DiffPlan,
         thread: ReviewThread,
         candidates: ReadonlyMap<string, Candidate>,
-        read: (document: DiffDocument, filePath: string) => Promise<GitFileContentResult>
+        read: (document: DiffDocument, filePath: string) => Promise<GitFileContentResult>,
+        readWorktree: (candidate: Candidate, filePath: string) => Promise<WorktreeRead>
     ): Promise<ReviewThreadProjection> {
         const side = threadSide(thread);
         const historicalGitUri = thread.target.kind === 'git'
@@ -168,18 +308,8 @@ export class ReviewAnchorResolver {
             if (plan.kind !== 'worktree' || thread.target.headCommit !== plan.headCommit) {
                 return { ...base, anchorStatus: 'unavailable', currentPlanUri: candidate.uri };
             }
-            const current = await read(candidate.document, thread.target.filePath);
-            if (current.status === 'unavailable'
-                || !rangeExists(current.content, thread.startLine, thread.endLine)) {
-                return { ...base, anchorStatus: 'unavailable', currentPlanUri: candidate.uri };
-            }
-            return {
-                ...base,
-                anchorStatus: 'legacyCurrent',
-                effectiveStartLine: thread.startLine,
-                effectiveEndLine: thread.endLine,
-                currentPlanUri: candidate.uri,
-            };
+            const { stamp, lines } = await readWorktree(candidate, thread.filePath);
+            return this.projectWorktree({ base: { ...base, anchorStatus: 'unavailable', currentPlanUri: candidate.uri } }, stamp, lines);
         }
 
         let sourceAnchor = thread.sourceAnchor;
@@ -205,25 +335,40 @@ export class ReviewAnchorResolver {
             }
         }
 
-        const current = await read(candidate.document, thread.target.filePath);
-        if (current.status === 'unavailable') {
-            return { ...base, anchorStatus: 'unavailable', currentPlanUri: candidate.uri };
+        const target: ReviewThreadProjection = { ...base, anchorStatus: 'unavailable', currentPlanUri: candidate.uri };
+        if (candidate.document.kind === 'worktree') {
+            const { stamp, lines } = await readWorktree(candidate, thread.filePath);
+            return this.projectWorktree({ base: target, sourceAnchor }, stamp, lines);
         }
-        const resolution = resolveExactLineSequence(
-            current.content,
-            sourceAnchor,
-            thread.startLine,
-            thread.endLine
-        );
-        return {
-            ...base,
-            anchorStatus: resolution.status,
-            effectiveStartLine: resolution.effectiveStartLine,
-            effectiveEndLine: resolution.effectiveEndLine,
-            matches: resolution.matches,
-            currentPlanUri: candidate.uri,
-        };
+        const current = await read(candidate.document, thread.target.filePath);
+        return current.status === 'unavailable' ? target : applyResolution(target,
+            resolveExactLineSequence(current.content, sourceAnchor, thread.startLine, thread.endLine));
     }
+}
+
+function freezeState(plan: DiffPlan, projections: ReviewThreadProjection[]): PreparedReviewCommentState {
+    return Object.freeze({ plan, projections: Object.freeze(projections) });
+}
+
+function sameAuthoredAnchor(a: ReviewThread, b: ReviewThread): boolean {
+    // Writers merge by UUID, but the file can also be edited outside the extension.
+    return a.filePath === b.filePath && a.startLine === b.startLine && a.endLine === b.endLine
+        && a.sourceAnchor === b.sourceAnchor && JSON.stringify(a.target) === JSON.stringify(b.target);
+}
+
+function sameStamp(a: DocumentStamp | undefined, b: DocumentStamp): boolean {
+    return a?.revision === b.revision && a.version === b.version;
+}
+
+function unavailableProjection(projection: ReviewThreadProjection): ReviewThreadProjection {
+    return { ...projection, anchorStatus: 'unavailable', matches: [], effectiveStartLine: undefined, effectiveEndLine: undefined };
+}
+
+function applyResolution(
+    projection: ReviewThreadProjection, resolution: ReturnType<typeof resolveExactLines>
+): ReviewThreadProjection {
+    return { ...projection, anchorStatus: resolution.status, matches: resolution.matches,
+        effectiveStartLine: resolution.effectiveStartLine, effectiveEndLine: resolution.effectiveEndLine };
 }
 
 export function isEffectiveReviewProjection(
@@ -263,10 +408,6 @@ function anchorAtRange(
         return undefined;
     }
     return lines.slice(startLine, endLine + 1).join('\n');
-}
-
-function rangeExists(content: string, startLine: number, endLine: number): boolean {
-    return rangeExistsInLines(splitExactLines(content), startLine, endLine);
 }
 
 function rangeExistsInLines(

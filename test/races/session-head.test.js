@@ -96,9 +96,7 @@ test('a commit during a pending Active branch click updates the new branch revie
 });
 
 for (const samePath of [false, true]) {
-    test(`a reset pair during a cancelled dialog ${samePath ? 'reanchors comments on the same changed path' : 'removes discarded tracked edits'}`, {
-        todo: samePath && 'limitation: a reset pair retains stale anchors when the changed path and status match',
-    }, async t => {
+    test(`a reset pair during a cancelled dialog ${samePath ? 'reanchors comments on the same changed path' : 'removes discarded tracked edits'}`, async t => {
         const repo = repository(t);
         const ui = editor(t, repo);
         const { registry } = seedRegistry(t, repo);

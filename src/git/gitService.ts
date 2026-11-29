@@ -826,6 +826,20 @@ export class GitService {
                     seen.add(filePath);
                 }
             }
+            // Bound the number of open files while hashing large changesets.
+            for (let index = 0; index < files.length; index += 16) {
+                await Promise.all(files.slice(index, index + 16).map(async file => {
+                    if (file.status !== 'deleted') {
+                        file.contentHash = await this.readWorkingTreePath(plan.worktreeRoot, file.filePath,
+                            async realFile => {
+                                const hash = crypto.createHash('sha256').update('file\0');
+                                for await (const bytes of fs.createReadStream(realFile)) hash.update(bytes);
+                                return hash.digest('hex');
+                            }, async symlink => crypto.createHash('sha256').update('symlink\0')
+                                .update(await fs.promises.readlink(symlink, 'buffer')).digest('hex'));
+                    }
+                }));
+            }
         }
         return files;
     }
@@ -978,15 +992,22 @@ export class GitService {
         worktreeRoot: string,
         filePath: string
     ): Promise<GitFileContentResult> {
+        if (!await this.isLinkedWorktreeRoot(worktreeRoot).catch(() => false)) return { status: 'unavailable' };
+        const content = await this.readWorkingTreePath(worktreeRoot, filePath,
+            realFile => fs.promises.readFile(realFile, 'utf8'),
+            symlink => fs.promises.readlink(symlink, 'utf8'));
+        return content === undefined ? { status: 'unavailable' } : { status: 'available', content };
+    }
+
+    /** The caller has verified the worktree root. Do not follow out-of-tree links. */
+    private async readWorkingTreePath<T>(
+        worktreeRoot: string, filePath: string, readFile: (file: string) => Promise<T>, readLink: (file: string) => Promise<T>
+    ): Promise<T | undefined> {
         try {
-            if (!await this.isLinkedWorktreeRoot(worktreeRoot)) {
-                return { status: 'unavailable' };
-            }
+            if (!isSafeRelativeGitPath(filePath)) return undefined;
             const root = normalizeRoot(worktreeRoot);
             const absolutePath = path.resolve(root, filePath);
-            if (!isPathInside(root, absolutePath)) {
-                return { status: 'unavailable' };
-            }
+            if (!isPathInside(root, absolutePath)) return undefined;
 
             // Resolve the parent to prevent an untracked symlinked directory
             // from turning a forged virtual URI into an arbitrary file read.
@@ -994,30 +1015,15 @@ export class GitService {
                 fs.promises.realpath(root),
                 fs.promises.realpath(path.dirname(absolutePath)),
             ]);
-            if (!isPathInside(realRoot, realParent, true)) {
-                return { status: 'unavailable' };
-            }
+            if (!isPathInside(realRoot, realParent, true)) return undefined;
 
             const stat = await fs.promises.lstat(absolutePath);
-            if (stat.isSymbolicLink()) {
-                return {
-                    status: 'available',
-                    content: await fs.promises.readlink(absolutePath, 'utf8'),
-                };
-            }
-            if (!stat.isFile()) {
-                return { status: 'unavailable' };
-            }
+            if (stat.isSymbolicLink()) return await readLink(absolutePath);
+            if (!stat.isFile()) return undefined;
             const realFile = await fs.promises.realpath(absolutePath);
-            if (!isPathInside(realRoot, realFile)) {
-                return { status: 'unavailable' };
-            }
-            return {
-                status: 'available',
-                content: await fs.promises.readFile(realFile, 'utf8'),
-            };
+            return isPathInside(realRoot, realFile) ? await readFile(realFile) : undefined;
         } catch {
-            return { status: 'unavailable' };
+            return undefined;
         }
     }
 

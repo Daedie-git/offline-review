@@ -334,7 +334,7 @@ export class ReviewSession implements vscode.Disposable {
                 return 'failed';
             }
             publishing = true;
-            this.reviewAnchorResolver.applyPreparedState(preparedComments);
+            const appliedComments = this.reviewAnchorResolver.applyPreparedState(preparedComments);
             // Progress may have been checked while this was preparing; the
             // registry holds the latest, so apply that rather than a snapshot.
             const latestProgress = this.reviewRegistry.getReviewById(review.id)?.reviewedFiles;
@@ -363,7 +363,7 @@ export class ReviewSession implements vscode.Disposable {
                     .filter(file => file.status === 'deleted')
                     .map(file => file.filePath)
             );
-            this.commentController.loadAllThreads(prepared.plan, preparedComments);
+            this.commentController.loadAllThreads(prepared.plan, appliedComments);
             this.branchSelectorProvider.setReviewState({
                 review,
                 currentBranch: currentBranch ?? '',
@@ -692,7 +692,7 @@ export class ReviewSession implements vscode.Disposable {
         // JSON keeps paths containing separators distinct; the plain sort
         // compares code units, so distinct Unicode spellings stay distinct.
         const key = (list: PreparedDiffState['files']): string => list
-            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath]))
+            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath, file.contentHash ?? null]))
             .sort()
             .join('\n');
         return fresh.plan.kind === 'worktree'
@@ -716,13 +716,10 @@ export class ReviewSession implements vscode.Disposable {
             return false;
         }
         if (plan.kind === 'worktree') {
-            // Show open working-tree documents with the bytes on disk now, which
-            // the anchors were just resolved against. (A file changing between
-            // the two reads can still mismatch, as with any transition.)
+            // Document changes reproject their anchors when VS Code delivers the new text.
             this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
         }
-        this.reviewAnchorResolver.applyPreparedState(comments);
-        this.commentController.loadAllThreads(plan, comments);
+        this.commentController.loadAllThreads(plan, this.reviewAnchorResolver.applyPreparedState(comments));
         this.appliedCommentsRevisions.set(active.id, inputs.commentsRevision);
         this.refreshCommentUi();
         return true;

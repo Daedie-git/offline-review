@@ -19,6 +19,9 @@ import { removeTemporaries, writeFileAtomic } from '../util/atomicWrite';
 /** Temporaries of writers that hold the review lock carry this tag. */
 const LOCKED_WRITER_TAG = 'locked';
 
+/** Capture the snapshot and revision during a locked write; render after it returns. */
+export type OnCommentsCommit = (comments: CommentsFile, revision: number) => void;
+
 export class StorageService {
     private readonly ownWrites = new OwnWriteTracker();
     private readonly reviewRevisions = new Map<string, number>();
@@ -122,7 +125,7 @@ export class StorageService {
     }
 
     /** Callers hold the review lock. */
-    private writeComments(reviewId: string, comments: CommentsFile): void {
+    private writeComments(reviewId: string, comments: CommentsFile, onCommit?: OnCommentsCommit): void {
         const review = this.reviewRegistry.getReviewById(reviewId);
         if (!review) {
             throw new Error(`Offline Review ${reviewId} no longer exists`);
@@ -133,17 +136,15 @@ export class StorageService {
         // Empty comments remove only this review's UUID-owned file/directory.
         if (comments.threads.length === 0) {
             this.removeCommentsFile(filePath);
-            this.markReviewChanged(reviewId);
-            return;
+        } else {
+            fs.mkdirSync(path.dirname(filePath), { recursive: true });
+            const serialized = JSON.stringify(comments, null, 2);
+            writeFileAtomic(filePath, serialized, { temporaryTag: LOCKED_WRITER_TAG });
+            this.ownWrites.recordWrite(filePath, serialized);
+            this.removeLeftoverTemporaries(filePath);
         }
-
-        const reviewDir = path.dirname(filePath);
-        fs.mkdirSync(reviewDir, { recursive: true });
-        const serialized = JSON.stringify(comments, null, 2);
-        writeFileAtomic(filePath, serialized, { temporaryTag: LOCKED_WRITER_TAG });
-        this.ownWrites.recordWrite(filePath, serialized);
-        this.removeLeftoverTemporaries(filePath);
         this.markReviewChanged(reviewId);
+        onCommit?.(comments, this.getReviewRevision(reviewId));
     }
 
     ensureCommentsFileForReview(reviewId: string): void {
@@ -243,7 +244,8 @@ export class StorageService {
         endLine: number,
         body: string,
         author: string,
-        sourceAnchor?: string
+        sourceAnchor?: string,
+        onCommit?: OnCommentsCommit
     ): ReviewThread {
         return this.withReviewLock(reviewId, review => {
             validateThreadTarget(review, target, filePath);
@@ -266,7 +268,7 @@ export class StorageService {
             };
 
             comments.threads.push(thread);
-            this.writeComments(reviewId, comments);
+            this.writeComments(reviewId, comments, onCommit);
             return thread;
         });
     }
@@ -275,7 +277,8 @@ export class StorageService {
         reviewId: string,
         threadId: string,
         body: string,
-        author: string
+        author: string,
+        onCommit?: OnCommentsCommit
     ): ReviewComment | undefined {
         if (!this.reviewRegistry.getReviewById(reviewId)) {
             return undefined;
@@ -296,23 +299,24 @@ export class StorageService {
             };
 
             thread.comments.push(comment);
-            this.writeComments(reviewId, comments);
+            this.writeComments(reviewId, comments, onCommit);
             return comment;
         });
     }
 
-    resolveThread(reviewId: string, threadId: string): boolean {
-        return this.setThreadState(reviewId, threadId, 'resolved');
+    resolveThread(reviewId: string, threadId: string, onCommit?: OnCommentsCommit): boolean {
+        return this.setThreadState(reviewId, threadId, 'resolved', onCommit);
     }
 
-    unresolveThread(reviewId: string, threadId: string): boolean {
-        return this.setThreadState(reviewId, threadId, 'unresolved');
+    unresolveThread(reviewId: string, threadId: string, onCommit?: OnCommentsCommit): boolean {
+        return this.setThreadState(reviewId, threadId, 'unresolved', onCommit);
     }
 
     private setThreadState(
         reviewId: string,
         threadId: string,
-        state: ReviewThread['state']
+        state: ReviewThread['state'],
+        onCommit?: OnCommentsCommit
     ): boolean {
         if (!this.reviewRegistry.getReviewById(reviewId)) {
             return false;
@@ -325,12 +329,12 @@ export class StorageService {
                 return false;
             }
             thread.state = state;
-            this.writeComments(reviewId, comments);
+            this.writeComments(reviewId, comments, onCommit);
             return true;
         });
     }
 
-    deleteComment(reviewId: string, threadId: string, commentId: string): boolean {
+    deleteComment(reviewId: string, threadId: string, commentId: string, onCommit?: OnCommentsCommit): boolean {
         return this.withReviewLock(reviewId, () => {
             const comments = this.loadCommentsForMutation(reviewId);
             if (!comments || !this.reviewRegistry.getReviewById(reviewId)) {
@@ -346,12 +350,12 @@ export class StorageService {
             if (thread.comments.length === 0) {
                 comments.threads = comments.threads.filter(candidate => candidate.id !== threadId);
             }
-            this.writeComments(reviewId, comments);
+            this.writeComments(reviewId, comments, onCommit);
             return true;
         });
     }
 
-    editComment(reviewId: string, threadId: string, commentId: string, newBody: string): boolean {
+    editComment(reviewId: string, threadId: string, commentId: string, newBody: string, onCommit?: OnCommentsCommit): boolean {
         return this.withReviewLock(reviewId, () => {
             const comments = this.loadCommentsForMutation(reviewId);
             if (!comments || !this.reviewRegistry.getReviewById(reviewId)) {
@@ -365,7 +369,7 @@ export class StorageService {
             }
             comment.body = newBody;
             comment.timestamp = new Date().toISOString();
-            this.writeComments(reviewId, comments);
+            this.writeComments(reviewId, comments, onCommit);
             return true;
         });
     }

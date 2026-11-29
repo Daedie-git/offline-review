@@ -27,7 +27,12 @@ export function resolveExactLineSequence(
     authoredStartLine: number,
     authoredEndLine: number
 ): ExactLineSequenceResolution {
-    const lines = splitExactLines(content);
+    return resolveExactLines(splitExactLines(content), sourceAnchor, authoredStartLine, authoredEndLine);
+}
+
+export function resolveExactLines(
+    lines: readonly string[], sourceAnchor: string, authoredStartLine: number, authoredEndLine: number
+): ExactLineSequenceResolution {
     const anchorLines = splitExactLines(sourceAnchor);
     const matches: ExactLineMatch[] = [];
 
