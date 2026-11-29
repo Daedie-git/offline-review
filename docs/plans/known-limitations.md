@@ -273,6 +273,15 @@ Costs (agreed trade-offs; findings that contradict them are rejected):
 - Measured by tests with gated reads, counting full-read starts, peak
   concurrency and Git calls.
 
+Accepted display-only limits (self-correcting, per the correctness levels):
+- If repository notices arrive faster than one checkout read takes (for
+  example every 12 ms against a 45 ms read), each overlapping notice
+  demands a verification read. The selector shows "Git unavailable" in a
+  healthy repository while the traffic lasts, then one more read
+  restores it. At realistic notice rates it costs no extra reads.
+- A dropdown failure that lands just after a review opens can briefly show
+  Retry; the review publication already queues the recovery read.
+
 Case table (all four rounds; each becomes a test):
 | # | Case | Rule |
 |---|---|---|
