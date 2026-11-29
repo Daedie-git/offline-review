@@ -1,6 +1,6 @@
 # Plan: fix the known limitations
 
-Status: approved by the user; revised after plan review (rev 5). Steps 0-3 done. In progress
+Status: approved by the user; revised after plan review (rev 6). Steps 0-4 done. In progress
 on branch `limitations`.
 
 The limitations listed after the quality cleanup share four root causes. The
@@ -206,6 +206,57 @@ the retry delay, is honoured.
 GitService distinguishes "Git unavailable" from detached HEAD and empty
 branch lists (some methods currently map failures to `undefined`/`[]`). The
 selector shows "Git unavailable" with Retry.
+
+**Rev 6 amendment (after four review rounds on selector coordination).**
+Earlier designs decided which *kind of read* may publish availability;
+each move of that ownership stranded a case. Contract:
+1. State is per component: checkout, local branches, remote branches,
+   worktrees. Each has its own read sequence, last good value and failed
+   flag.
+2. Any read (dropdown, worktree picker, full state) publishes only the
+   components it fetched, and only where its ticket is still the newest
+   for that component. A full read is a batch of component reads; review
+   state changes do not cancel component reads.
+3. "Git unavailable" (and "Remote branches unavailable", and Retry) is
+   derived from the failed flags after every publication. No read owns it.
+4. A failed component keeps its last good value; nothing is inferred from
+   a failed list (the displayed base is not recomputed from it).
+5. Notices are level-triggered. A notice counter is stamped at each read's
+   start. A notice with nothing in flight and any component failed starts
+   a full read; when a read finishes, a full read is started if any
+   component is failed and a notice arrived since that read began. At most
+   one full read in flight and one pending (coalesced).
+6. Recovery transition: a full read that clears the last failure and saw a
+   notice during it re-checks once, so a checkout change during recovery
+   is not published as healthy.
+
+Costs (agreed trade-offs; findings that contradict them are rejected):
+- Healthy, steady status traffic: zero selector reads from recovery, plus
+  at most one re-check at the recovery transition.
+- Persistent outage: one coalesced full read per notice burst (one in
+  flight, one pending), no timer; manual Retry always reads.
+
+Case table (all four rounds; each becomes a test):
+| # | Case | Rule |
+|---|---|---|
+| 1 | Review opens after recovery, no notice: still unavailable | 5 (setReviewState with failures starts a full read) |
+| 2 | Retry superseded by a state update never reruns | 2, 5 |
+| 3 | Notice during a running retry dropped | 5 |
+| 4 | Older dropdown read erases newer list | 2 |
+| 5 | Late repository discovery leaves unavailable | 5 (discovery counts as a notice) |
+| 6 | Old dropdown failure after a successful review open | 2, 3 |
+| 7 | Obsolete auto retry supersedes manual Retry (3 reads) | 2, 5 |
+| 8 | Status traffic after recovery keeps reading | costs, 6 |
+| 9 | Dropdown focus during initial load blanks default base | 2, 4 |
+| 10 | List-only success drops the checkout recovery notice | 3, 5 |
+| 11 | Branch read cancels a worktree read (removed worktree stays) | 2 |
+| 12 | Checkout change during successful recovery published as healthy | 6 |
+| 13 | State change cancels an in-flight branch list | 2 |
+| 14 | Dropdown discovers an outage, no Retry shown | 3 |
+| 15 | Notice during the first failing full read ignored | 5 (stamp at start, not on published state) |
+| 16 | Notice during a failing follow-up discarded | 5 |
+| 17 | Older full read contradicts a newer successful list read | 2 |
+| 18 | Failed branch list blanks a known preferred base | 4 |
 
 ## Verification
 
