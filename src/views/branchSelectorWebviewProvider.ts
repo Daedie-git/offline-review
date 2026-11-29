@@ -236,7 +236,9 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
 
     refresh(): void {
         this.applyReview(this.reviewRegistry.getActiveReview());
-        void this.pushFullState();
+        // Best-effort: a selector that cannot list branches right now (Git
+        // unavailable) keeps its last state; the next refresh retries.
+        this.pushFullState().catch(() => undefined);
     }
 
     private applyReview(review: Review | undefined): void {

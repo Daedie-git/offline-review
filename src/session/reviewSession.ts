@@ -765,10 +765,12 @@ export class ReviewSession implements vscode.Disposable {
             return trustCheckoutOnScanFailure
                 && this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
         }
-        // JSON keeps paths containing separators distinct.
-        const key = (list: PreparedDiffState['files']): string => JSON.stringify(list
-            .map(file => [file.status, file.oldFilePath ?? null, file.filePath])
-            .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+        // JSON keeps paths containing separators distinct; the plain sort
+        // compares code units, so distinct Unicode spellings stay distinct.
+        const key = (list: PreparedDiffState['files']): string => list
+            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath]))
+            .sort()
+            .join('\n');
         return fresh.plan.kind === 'worktree'
             && fresh.plan.worktreeRoot === plan.worktreeRoot
             && fresh.plan.branch === plan.branch
@@ -1126,6 +1128,11 @@ export class ReviewSession implements vscode.Disposable {
     private async planShowsCurrentHead(active: Review, plan: DiffPlan | undefined): Promise<boolean> {
         try {
             if (plan?.kind === 'worktree') {
+                // Cheap check first: a moved HEAD needs a rebuild anyway, and
+                // the rebuild scans the files once.
+                if (!await this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit)) {
+                    return false;
+                }
                 const prepared = this.changedFilesProvider.getPreparedState();
                 return prepared?.plan === plan
                     && await this.worktreeComparisonUnchanged(active, plan, prepared.files, {

@@ -1472,3 +1472,23 @@ test('clearing the review UI forgets a pointer whose review no longer resolves',
     assert.equal(manager.getActiveReview(), undefined, 'the old pointer is not revived');
     assert.ok(manager.getReviewById(review.id));
 });
+
+test('the same changed files in another order, with distinct Unicode spellings, count as unchanged', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a' });
+    state.plan = {
+        kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload',
+        branch: 'feature', headCommit: 'a'.repeat(40),
+    };
+    const composed = { status: 'untracked', filePath: 'é.ts' };
+    const decomposed = { status: 'untracked', filePath: 'é.ts' };
+    session.changedFilesProvider.getPreparedState = () => ({ plan: state.plan, files: [composed, decomposed] });
+    state.freshFiles = [decomposed, composed]; // staging one reordered them
+    const transitions = [];
+    session.prepareAndApply = async review => { transitions.push(review.id); return true; };
+    session.markCommentsStale('review-a');
+    await ticks();
+    assert.deepEqual(transitions, [], 'no rebuild, so open diffs stay usable');
+    assert.equal(state.applied.length, 1);
+    session.dispose();
+});
