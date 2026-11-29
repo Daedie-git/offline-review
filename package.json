@@ -506,19 +506,21 @@
     "build": "npm run clean && npm run compile",
     "watch": "tsc -watch -p ./",
     "typecheck": "tsc -p ./ --noEmit",
-    "lint": "eslint \"src/**/*.ts\"",
+    "lint": "eslint src test media eslint.config.js",
     "test": "node --test test/*.test.js",
     "check": "npm run typecheck && npm run lint && npm run build && npm test",
     "vscode:prepublish": "npm run check",
     "package:vsix": "vsce package"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.95.0",
     "@typescript-eslint/eslint-plugin": "^8.65.0",
     "@typescript-eslint/parser": "^8.65.0",
     "@vscode/vsce": "^3.7.1",
     "eslint": "^9.39.5",
+    "globals": "^16.5.0",
     "typescript": "^5.3.0"
   }
 }

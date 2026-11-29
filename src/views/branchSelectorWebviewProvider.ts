@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { GitService } from '../git/gitService';
 import { LocalPrManager } from '../services/localPrManager';
 import { GitWorktreeInfo, LocalPr, ReviewMode } from '../types';
+import { getNonce } from './webviewNonce';
 
 interface BranchSelection {
     base: string;
@@ -47,8 +48,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         _token: vscode.CancellationToken
     ): void {
         this.view = webviewView;
-        webviewView.webview.options = { enableScripts: true };
-        webviewView.webview.html = this.getHtml();
+        webviewView.webview.options = {
+            enableScripts: true,
+            localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media')],
+        };
+        webviewView.webview.html = this.getHtml(webviewView.webview);
         webviewView.webview.onDidReceiveMessage(async (message: unknown) => {
             if (!isWebviewMessage(message)) {
                 return;
@@ -95,7 +99,6 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     break;
             }
         });
-        void this.extensionUri;
     }
 
     private async pushFullState(): Promise<void> {
@@ -253,41 +256,18 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         this._onDidSelectBranches.dispose();
     }
 
-    private getHtml(): string {
+    private getHtml(webview: vscode.Webview): string {
+        const nonce = getNonce();
+        const media = (file: string): vscode.Uri =>
+            webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'media', file));
         return /* html */ `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy"
+    content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); padding: 8px; }
-    .mode-label, .field-label { font-size: 11px; color: var(--vscode-descriptionForeground); text-transform: uppercase; letter-spacing: .04em; }
-    .mode-label { margin-bottom: 6px; }
-    .worktree-field { margin-bottom: 12px; }
-    .worktree-select { width: 100%; margin-top: 4px; padding: 5px 7px; background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border, transparent); font: inherit; }
-    .mode-btns { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
-    .mode-btn { width: 100%; padding: 8px 10px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 2px; background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); cursor: pointer; font-size: 12px; text-align: left; }
-    .mode-btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
-    .mode-btn.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-    .mode-btn .sub { display: block; margin-top: 2px; font-size: 11px; opacity: .8; }
-    .field { margin-bottom: 8px; position: relative; }
-    .field-label { margin-bottom: 4px; }
-    .branch-input-wrapper { position: relative; }
-    .branch-input { width: 100%; padding: 6px 28px 6px 8px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; outline: none; font: inherit; }
-    .branch-input:focus { border-color: var(--vscode-focusBorder); }
-    .dropdown-arrow { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: var(--vscode-descriptionForeground); pointer-events: none; font-size: 10px; }
-    .dropdown { display: none; position: absolute; left: 0; right: 0; top: 100%; z-index: 10; max-height: 180px; overflow-y: auto; background: var(--vscode-dropdown-background); border: 1px solid var(--vscode-dropdown-border, var(--vscode-widget-border)); margin-top: 2px; }
-    .dropdown.visible { display: block; }
-    .dropdown-item { padding: 5px 8px; cursor: pointer; font-size: 12px; }
-    .dropdown-item:hover, .dropdown-item.active { background: var(--vscode-list-hoverBackground); }
-    .dropdown-item.selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
-    .remote-tag { margin-left: 6px; font-size: 10px; opacity: .7; }
-    .status { margin-top: 10px; font-size: 11px; color: var(--vscode-descriptionForeground); line-height: 1.4; }
-    .status strong { color: var(--vscode-foreground); font-weight: 600; }
-    .base-field.disabled { opacity: .45; pointer-events: none; }
-    .no-results { padding: 6px 8px; color: var(--vscode-descriptionForeground); font-style: italic; font-size: 12px; }
-</style>
+<link rel="stylesheet" href="${media('branchSelector.css')}">
 </head>
 <body>
     <div class="worktree-field">
@@ -307,74 +287,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         </div>
     </div>
     <div class="status" id="status"></div>
-<script>
-    const vscode = acquireVsCodeApi();
-    let allBranches = [], allWorktrees = [], selectedWorktreeRoot = '', activeIndex = -1, currentValue = '', mode = 'branch', currentBranch = '', compareBranch = '';
-    const worktreeSelect = document.getElementById('worktreeSelect');
-    const baseInput = document.getElementById('baseInput');
-    const baseDropdown = document.getElementById('baseDropdown');
-    const baseField = document.getElementById('baseField');
-    const status = document.getElementById('status');
-    const btnUncommitted = document.getElementById('btnUncommitted');
-    const btnActive = document.getElementById('btnActive');
-    const activeSub = document.getElementById('activeSub');
-    vscode.postMessage({ type: 'requestState' });
-    worktreeSelect.onfocus = () => vscode.postMessage({ type: 'refreshWorktrees' });
-    worktreeSelect.onchange = () => {
-        const root = worktreeSelect.value;
-        if (root && root !== selectedWorktreeRoot) vscode.postMessage({ type: 'selectWorktree', root });
-    };
-    btnUncommitted.onclick = () => vscode.postMessage({ type: 'reviewUncommitted' });
-    btnActive.onclick = () => vscode.postMessage({ type: 'reviewActiveBranch' });
-    const escapeHtml = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    const filtered = query => { const q = query.toLowerCase(); return allBranches.filter(branch => !q || branch.toLowerCase().includes(q)).slice(0, 50); };
-    function render() {
-        const items = filtered(baseInput.value);
-        baseDropdown.innerHTML = items.length ? items.map((branch, index) => '<div class="dropdown-item' + (branch === currentValue ? ' selected' : '') + '" data-index="' + index + '" data-branch="' + escapeHtml(branch) + '">' + escapeHtml(branch) + (branch.includes('/') ? '<span class="remote-tag">remote</span>' : '') + '</div>').join('') : '<div class="no-results">No matching branches</div>';
-        baseDropdown.classList.add('visible');
-    }
-    function hide() { baseDropdown.classList.remove('visible'); activeIndex = -1; }
-    function select(branch) { currentValue = branch; baseInput.value = branch; hide(); baseInput.blur(); vscode.postMessage({ type: 'selectBase', branch }); updateStatus(); }
-    baseInput.onfocus = () => { activeIndex = -1; vscode.postMessage({ type: 'refreshBranches' }); render(); };
-    baseInput.oninput = render;
-    baseInput.onblur = () => setTimeout(hide, 150);
-    baseInput.onkeydown = event => {
-        const items = [...baseDropdown.querySelectorAll('.dropdown-item[data-branch]')];
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); activeIndex = Math.max(0, Math.min(items.length - 1, activeIndex + (event.key === 'ArrowDown' ? 1 : -1))); items.forEach((item, index) => item.classList.toggle('active', index === activeIndex)); }
-        else if (event.key === 'Enter' && items[activeIndex]) { event.preventDefault(); select(items[activeIndex].dataset.branch); }
-        else if (event.key === 'Escape') { baseInput.value = currentValue; hide(); baseInput.blur(); }
-    };
-    baseDropdown.onmousedown = event => event.preventDefault();
-    baseDropdown.onclick = event => { const item = event.target.closest('.dropdown-item[data-branch]'); if (item) select(item.dataset.branch); };
-    function renderWorktrees() {
-        worktreeSelect.replaceChildren(...allWorktrees.map(worktree => {
-            const option = document.createElement('option');
-            option.value = worktree.root;
-            const state = worktree.detached
-                ? 'detached @ ' + String(worktree.headCommit || '').slice(0, 8)
-                : (worktree.branch || 'unknown branch');
-            option.textContent = (worktree.isLocal ? 'Local — ' : '') + state + ' — ' + worktree.root;
-            return option;
-        }));
-        worktreeSelect.value = selectedWorktreeRoot;
-        worktreeSelect.disabled = allWorktrees.length === 0;
-    }
-    function updateStatus() {
-        btnUncommitted.classList.toggle('active', mode === 'uncommitted');
-        btnActive.classList.toggle('active', mode === 'branch');
-        baseField.classList.toggle('disabled', mode === 'uncommitted');
-        activeSub.textContent = baseInput.value ? 'vs ' + baseInput.value : 'vs base';
-        if (mode === 'uncommitted') status.innerHTML = 'Active: <strong>uncommitted</strong> on <strong>' + escapeHtml(compareBranch || currentBranch || '?') + '</strong>. Comments stay with this review.';
-        else if ((compareBranch || currentBranch) && baseInput.value === (compareBranch || currentBranch)) status.innerHTML = '<strong>Primary branch self-review</strong>: intentionally empty. Use Uncommitted for working-tree changes.';
-        else status.innerHTML = 'Active: <strong>' + escapeHtml(compareBranch || currentBranch || '?') + '</strong> vs <strong>' + escapeHtml(baseInput.value || '?') + '</strong>. Saved branch reviews work from any checkout.';
-    }
-    window.addEventListener('message', event => {
-        const msg = event.data;
-        if (msg.type === 'branches') { allBranches = msg.branches || []; if (baseDropdown.classList.contains('visible')) render(); }
-        if (msg.type === 'worktrees') { allWorktrees = msg.worktrees || []; selectedWorktreeRoot = msg.selectedRoot || ''; renderWorktrees(); }
-        if (msg.type === 'setState') { if (msg.base !== undefined) { currentValue = msg.base || ''; baseInput.value = currentValue; } if (msg.mode) mode = msg.mode; if (msg.currentBranch !== undefined) currentBranch = msg.currentBranch; if (msg.compare !== undefined) compareBranch = msg.compare || ''; if (msg.selectedWorktreeRoot !== undefined) { selectedWorktreeRoot = msg.selectedWorktreeRoot || ''; renderWorktrees(); } updateStatus(); }
-    });
-</script>
+    <script nonce="${nonce}" src="${media('branchSelector.js')}"></script>
 </body>
 </html>`;
     }

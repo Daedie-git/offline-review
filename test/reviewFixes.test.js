@@ -238,3 +238,29 @@ test('subfolder workspaces exclude storage from tracked, untracked, branch, and 
         'packages/app/.vscode/offline-reviews-user/user.json', 'packages/app/user.ts',
     ]);
 });
+
+test('branch selector webview loads only nonce-tagged media scripts under a strict CSP', () => {
+    installVscodeMock(projectRoot);
+    const { BranchSelectorWebviewProvider } = built('views/branchSelectorWebviewProvider');
+    const webview = {
+        cspSource: 'vscode-resource:',
+        asWebviewUri: uri => ({ toString: () => `vscode-resource:${uri.fsPath}` }),
+    };
+    const html = BranchSelectorWebviewProvider.prototype.getHtml.call(
+        { extensionUri: vscode.Uri.file(projectRoot) },
+        webview
+    );
+    const csp = /Content-Security-Policy"\s+content="([^"]+)"/.exec(html)?.[1];
+    assert.ok(csp, 'CSP meta tag is present');
+    const nonce = /script-src 'nonce-([^']+)'/.exec(csp)?.[1];
+    assert.ok(nonce, 'script-src is nonce-restricted');
+    assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
+    const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    assert.equal(scripts.length, 1);
+    assert.match(scripts[0][1], new RegExp(`nonce="${nonce.replace(/[+/=]/g, '\\$&')}"`));
+    assert.match(scripts[0][1], /src="vscode-resource:.*media[\\/]branchSelector\.js"/);
+    assert.equal(scripts[0][2].trim(), '', 'no inline script body');
+    for (const file of ['branchSelector.js', 'branchSelector.css']) {
+        assert.ok(fs.existsSync(path.join(projectRoot, 'media', file)), `${file} ships`);
+    }
+});

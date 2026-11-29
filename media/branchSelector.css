@@ -1,0 +1,27 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); color: var(--vscode-foreground); padding: 8px; }
+.mode-label, .field-label { font-size: 11px; color: var(--vscode-descriptionForeground); text-transform: uppercase; letter-spacing: .04em; }
+.mode-label { margin-bottom: 6px; }
+.worktree-field { margin-bottom: 12px; }
+.worktree-select { width: 100%; margin-top: 4px; padding: 5px 7px; background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border, transparent); font: inherit; }
+.mode-btns { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.mode-btn { width: 100%; padding: 8px 10px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 2px; background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); cursor: pointer; font-size: 12px; text-align: left; }
+.mode-btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
+.mode-btn.active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.mode-btn .sub { display: block; margin-top: 2px; font-size: 11px; opacity: .8; }
+.field { margin-bottom: 8px; position: relative; }
+.field-label { margin-bottom: 4px; }
+.branch-input-wrapper { position: relative; }
+.branch-input { width: 100%; padding: 6px 28px 6px 8px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; outline: none; font: inherit; }
+.branch-input:focus { border-color: var(--vscode-focusBorder); }
+.dropdown-arrow { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); color: var(--vscode-descriptionForeground); pointer-events: none; font-size: 10px; }
+.dropdown { display: none; position: absolute; left: 0; right: 0; top: 100%; z-index: 10; max-height: 180px; overflow-y: auto; background: var(--vscode-dropdown-background); border: 1px solid var(--vscode-dropdown-border, var(--vscode-widget-border)); margin-top: 2px; }
+.dropdown.visible { display: block; }
+.dropdown-item { padding: 5px 8px; cursor: pointer; font-size: 12px; }
+.dropdown-item:hover, .dropdown-item.active { background: var(--vscode-list-hoverBackground); }
+.dropdown-item.selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+.remote-tag { margin-left: 6px; font-size: 10px; opacity: .7; }
+.status { margin-top: 10px; font-size: 11px; color: var(--vscode-descriptionForeground); line-height: 1.4; }
+.status strong { color: var(--vscode-foreground); font-weight: 600; }
+.base-field.disabled { opacity: .45; pointer-events: none; }
+.no-results { padding: 6px 8px; color: var(--vscode-descriptionForeground); font-style: italic; font-size: 12px; }
