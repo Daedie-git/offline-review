@@ -41,29 +41,30 @@ export class WorkspaceCommentRefresher {
     }
 }
 
-/** Debounces workspace-comment file events across own-write suppression. */
+/** Debounces external workspace-comment file events; ignores this process's own writes. */
 export class WorkspaceCommentsWatcherCoordinator {
     private timer: ReturnType<typeof setTimeout> | undefined;
 
     constructor(
         private readonly storage: WorkspaceCommentStorage,
         private readonly refresh: () => void,
-        private readonly debounceMs: number = 400,
-        private readonly suppressionPaddingMs: number = 50
+        private readonly debounceMs: number = 400
     ) {}
 
     notify(fsPath: string): void {
-        const classification = this.storage.classifyWatch(fsPath);
-        if (classification === 'exactOwnWrite') {
+        if (this.storage.isOwnWrite(fsPath)) {
             return;
         }
-        const delay = classification === 'suppressed'
-            ? Math.max(
-                this.suppressionPaddingMs,
-                this.storage.msUntilWatchAllowed() + this.suppressionPaddingMs
-            )
-            : this.debounceMs;
-        this.schedule(fsPath, delay);
+        if (this.timer) {
+            clearTimeout(this.timer);
+        }
+        this.timer = setTimeout(() => {
+            this.timer = undefined;
+            // An own write since the event already reflects the newest state.
+            if (!this.storage.isOwnWrite(fsPath)) {
+                this.refresh();
+            }
+        }, this.debounceMs);
     }
 
     dispose(): void {
@@ -71,30 +72,6 @@ export class WorkspaceCommentsWatcherCoordinator {
             clearTimeout(this.timer);
             this.timer = undefined;
         }
-    }
-
-    private schedule(fsPath: string, delay: number): void {
-        if (this.timer) {
-            clearTimeout(this.timer);
-        }
-        this.timer = setTimeout(() => {
-            this.timer = undefined;
-            const classification = this.storage.classifyWatch(fsPath);
-            if (classification === 'external') {
-                this.refresh();
-                return;
-            }
-            if (classification === 'suppressed') {
-                const remaining = this.storage.msUntilWatchAllowed();
-                this.schedule(
-                    fsPath,
-                    Math.max(
-                        this.suppressionPaddingMs,
-                        remaining + this.suppressionPaddingMs
-                    )
-                );
-            }
-        }, delay);
     }
 }
 

@@ -14,6 +14,7 @@ import {
     WorkspaceThreadReport,
 } from './types';
 import { errorMessage, isAlreadyExists, isMissing, isUuid } from '../util/guards';
+import { OwnWriteTracker } from '../util/ownWrites';
 
 interface LoadedSnapshot {
     readonly comments: WorkspaceCommentsFile;
@@ -36,34 +37,17 @@ interface StorageDirectory {
 }
 
 const ABSENT_FINGERPRINT = 'absent';
-const DEFAULT_OWN_WRITE_WINDOW_MS = 300;
-
-export type WorkspaceWatchEventClassification =
-    | 'exactOwnWrite'
-    | 'suppressed'
-    | 'external';
-
-interface OwnWriteRecord {
-    /** Undefined means this write intentionally removed the canonical file. */
-    readonly expectedHash: string | undefined;
-    readonly expiresAt: number;
-}
 
 export class WorkspaceCommentStorage {
     readonly filePath: string;
     readonly lockPath: string;
-    public _lastWrittenHash: string | undefined;
-    private suppressWatcherUntil = 0;
-    private ignoreWatchDepth = 0;
-    private readonly ownWrites = new Map<string, OwnWriteRecord>();
+    private readonly ownWrites = new OwnWriteTracker();
     private readonly directorySyncCapabilities = new Set<string>();
     private readonly hardLinkCapabilities = new Set<string>();
 
     constructor(
         _workspaceRoot: string,
-        private readonly pathResolver: WorkspacePathResolver,
-        private readonly now: () => number = () => Date.now(),
-        private readonly ownWriteWindowMs: number = DEFAULT_OWN_WRITE_WINDOW_MS
+        private readonly pathResolver: WorkspacePathResolver
     ) {
         const directory = path.join(pathResolver.canonicalRoot, '.vscode', 'offline-reviews');
         this.filePath = path.join(directory, 'workspace-comments.json');
@@ -222,39 +206,9 @@ export class WorkspaceCommentStorage {
         });
     }
 
-    classifyWatch(fsPath?: string): WorkspaceWatchEventClassification {
-        const now = this.now();
-        const ownWrite = fsPath ? this.ownWrites.get(fsPath) : undefined;
-        if (fsPath && ownWrite) {
-            if (now >= ownWrite.expiresAt) {
-                this.ownWrites.delete(fsPath);
-            } else {
-                try {
-                    if (ownWrite.expectedHash === undefined) {
-                        if (!fs.existsSync(fsPath)) {
-                            return 'exactOwnWrite';
-                        }
-                    } else if (fs.existsSync(fsPath)
-                        && hash(fs.readFileSync(fsPath)) === ownWrite.expectedHash) {
-                        return 'exactOwnWrite';
-                    }
-                } catch {
-                    // An unreadable or changing path is never an exact own write.
-                }
-            }
-        }
-        if (this.ignoreWatchDepth > 0 || now < this.suppressWatcherUntil) {
-            return 'suppressed';
-        }
-        return 'external';
-    }
-
-    shouldIgnoreWatch(fsPath?: string): boolean {
-        return this.classifyWatch(fsPath) !== 'external';
-    }
-
-    msUntilWatchAllowed(): number {
-        return Math.max(0, this.suppressWatcherUntil - this.now());
+    /** True when a watcher event for `fsPath` reflects this storage's own write. */
+    isOwnWrite(fsPath: string): boolean {
+        return this.ownWrites.isOwnWrite(fsPath);
     }
 
     private setThreadState(threadId: string, state: WorkspaceCommentState): void {
@@ -437,7 +391,7 @@ export class WorkspaceCommentStorage {
         }
         if (comments.threads.length === 0) {
             this.deleteExpected(expectedFingerprint, directory);
-            this.markOwnWrite('');
+            this.ownWrites.recordDeletion(this.filePath);
             return;
         }
 
@@ -493,7 +447,7 @@ export class WorkspaceCommentStorage {
             // Milestone 3: retirement of backup and temporary names is durable.
             syncDirectoryStrict(directory);
             recoveryEntriesRetired = true;
-            this.markOwnWrite(serialized);
+            this.ownWrites.recordWrite(this.filePath, serialized);
         } finally {
             if (descriptor !== undefined) {
                 fs.closeSync(descriptor);
@@ -731,19 +685,6 @@ export class WorkspaceCommentStorage {
         this.hardLinkCapabilities.add(identity);
     }
 
-    private markOwnWrite(serialized: string): void {
-        this._lastWrittenHash = hash(Buffer.from(serialized));
-        const deadline = this.now() + this.ownWriteWindowMs;
-        this.ownWrites.set(this.filePath, {
-            expectedHash: serialized === '' ? undefined : this._lastWrittenHash,
-            expiresAt: deadline,
-        });
-        this.suppressWatcherUntil = Math.max(this.suppressWatcherUntil, deadline);
-        this.ignoreWatchDepth++;
-        setTimeout(() => {
-            this.ignoreWatchDepth = Math.max(0, this.ignoreWatchDepth - 1);
-        }, 0);
-    }
 
 }
 

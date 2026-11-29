@@ -312,10 +312,10 @@ test('production transition coordinator retries source and watcher dirtiness and
     const { ReviewCommentsWatcherCoordinator } = built(
         'services/reviewCommentsWatcherCoordinator'
     );
-    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => {}, 10, 10);
+    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => {}, 10);
     await watcherReady;
     const revisionBeforeOwnEvent = storage.getReviewRevision(review.id);
-    assert.equal(storage.classifyWatch(commentsPath), 'exactOwnWrite');
+    assert.equal(storage.isOwnWrite(commentsPath), true);
     watcher.notify(review.id, commentsPath);
     assert.equal(storage.getReviewRevision(review.id), revisionBeforeOwnEvent);
     watcherRelease();
@@ -367,12 +367,10 @@ test('production transition coordinator retries source and watcher dirtiness and
     assert.deepEqual([noisy.status, noisy.attempts], ['retry', 3]);
 });
 
-test('review watcher bounds own hash and absence recognition across A/B/A and deletion races', async () => {
+test('review watcher recognises own hash and absence, forgetting them after external changes', async () => {
     const { workspace, manager, review, head } = await reviewFixture();
-    let now = 1_000;
-    const ownWriteWindowMs = 15;
     const { StorageService } = built('storage/storageService');
-    const storage = new StorageService(manager, () => now, ownWriteWindowMs);
+    const storage = new StorageService(manager);
     const target = {
         kind: 'worktree', reviewId: review.id, headCommit: head,
         planId: '22222222-2222-4222-8222-222222222222', filePath: 'file.ts',
@@ -388,65 +386,62 @@ test('review watcher bounds own hash and absence recognition across A/B/A and de
     const { ReviewCommentsWatcherCoordinator } = built(
         'services/reviewCommentsWatcherCoordinator'
     );
-    const watcher = new ReviewCommentsWatcherCoordinator(
-        storage, () => refreshes++, 2, 1
-    );
-    await new Promise(resolve => setImmediate(resolve));
+    const debounceMs = 2;
+    const settle = () => new Promise(resolve => setTimeout(resolve, debounceMs + 8));
+    const watcher = new ReviewCommentsWatcherCoordinator(storage, () => refreshes++, debounceMs);
 
     const revisionAfterInternalA = storage.getReviewRevision(review.id);
-    assert.equal(storage.classifyWatch(commentsPath), 'exactOwnWrite');
+    assert.equal(storage.isOwnWrite(commentsPath), true);
     watcher.notify(review.id, commentsPath);
     watcher.notify(review.id, commentsPath);
+    await settle();
     assert.equal(storage.getReviewRevision(review.id), revisionAfterInternalA);
-    assert.equal(refreshes, 0, 'multiple immediate events for internal A are ignored');
+    assert.equal(refreshes, 0, 'multiple events for internal A are ignored');
 
     const externalB = JSON.parse(bytesA.toString('utf8'));
     externalB.threads[0].comments[0].body = 'external B';
     fs.writeFileSync(commentsPath, JSON.stringify(externalB, null, 2));
-    assert.equal(storage.classifyWatch(commentsPath), 'suppressed');
     watcher.notify(review.id, commentsPath);
-    assert.equal(storage.getReviewRevision(review.id), revisionAfterInternalA + 1);
-    now += ownWriteWindowMs + 1;
-    await new Promise(resolve => setTimeout(resolve, ownWriteWindowMs + 10));
-    assert.equal(refreshes, 1, 'mismatched external B refreshes after suppression');
+    assert.equal(
+        storage.getReviewRevision(review.id),
+        revisionAfterInternalA + 1,
+        'external B marks the bucket dirty before the debounce'
+    );
+    await settle();
+    assert.equal(refreshes, 1, 'external B refreshes');
 
     fs.writeFileSync(commentsPath, bytesA);
-    assert.equal(storage.classifyWatch(commentsPath), 'external');
+    assert.equal(storage.isOwnWrite(commentsPath), false);
     watcher.notify(review.id, commentsPath);
-    await new Promise(resolve => setTimeout(resolve, 8));
-    assert.equal(refreshes, 2, 'later external bytes identical to A are not owned forever');
+    await settle();
+    assert.equal(refreshes, 2, 'external bytes identical to A are not owned after an external change');
 
     storage.deleteComment(review.id, thread.id, thread.comments[0].id);
-    await new Promise(resolve => setTimeout(resolve, 1));
     const revisionAfterInternalDelete = storage.getReviewRevision(review.id);
     assert.equal(fs.existsSync(commentsPath), false);
-    assert.equal(storage.classifyWatch(commentsPath), 'exactOwnWrite');
+    assert.equal(storage.isOwnWrite(commentsPath), true);
     watcher.notify(review.id, commentsPath);
     watcher.notify(review.id, commentsPath);
+    await settle();
     assert.equal(storage.getReviewRevision(review.id), revisionAfterInternalDelete);
+    assert.equal(refreshes, 2, 'internal deletion is ignored');
 
-    now += ownWriteWindowMs + 1;
-    assert.equal(storage.classifyWatch(commentsPath), 'external');
     fs.mkdirSync(path.dirname(commentsPath), { recursive: true });
     fs.writeFileSync(commentsPath, bytesA);
     watcher.notify(review.id, commentsPath);
     fs.unlinkSync(commentsPath);
+    assert.equal(storage.isOwnWrite(commentsPath), false, 'absence is not owned after external recreation');
     watcher.notify(review.id, commentsPath);
-    await new Promise(resolve => setTimeout(resolve, 8));
-    assert.equal(refreshes, 3, 'later external recreation/deletion of an absent path refreshes');
-    watcher.dispose();
-});
+    await settle();
+    assert.equal(refreshes, 3, 'external recreation then deletion refreshes once');
 
-test('review own writes cannot shorten an explicit watcher suppression deadline', async () => {
-    const { manager, review } = await reviewFixture();
-    let now = 10_000;
-    const { StorageService } = built('storage/storageService');
-    const storage = new StorageService(manager, () => now, 15);
-    await storage.withWatchSuppressed(() => {
-        storage.ensureCommentsFileForReview(review.id);
-        now += 1;
-    });
-    assert.equal(storage.msUntilWatchAllowed(), 4_999);
+    storage.ensureCommentsFileForReview(review.id);
+    fs.writeFileSync(commentsPath, 'external');
+    watcher.notify(review.id, commentsPath);
+    storage.deleteCommentsForReview(review.id);
+    await settle();
+    assert.equal(refreshes, 3, 'an own write after an external event supersedes the pending refresh');
+    watcher.dispose();
 });
 
 test('malformed present review comments refuse every mutation without changing bytes', async () => {
@@ -581,7 +576,7 @@ test('workspace absent reads stay non-mutating and delayed open uses the latest 
     controller.dispose();
 });
 
-test('workspace watcher bounds own hash and absence recognition across A/B/A and deletion races', async () => {
+test('workspace watcher recognises own hash and absence, forgetting them after external changes', async () => {
     const workspace = temporaryDirectory('offline-workspace-watch-expiry-');
     installVscodeMock(workspace);
     write(workspace, 'src/file.ts', 'anchor\n');
@@ -589,56 +584,48 @@ test('workspace watcher bounds own hash and absence recognition across A/B/A and
     const { WorkspaceCommentStorage } = built('workspaceComments/storage');
     const { WorkspaceCommentsWatcherCoordinator } = built('workspaceComments/wiring');
     const resolver = new WorkspacePathResolver(workspace);
-    let now = 2_000;
-    const ownWriteWindowMs = 15;
-    const storage = new WorkspaceCommentStorage(
-        workspace, resolver, () => now, ownWriteWindowMs
-    );
+    const storage = new WorkspaceCommentStorage(workspace, resolver);
     const thread = storage.addThread(
         'src/file.ts', 0, 0, 'anchor', 'body A', 'tester'
     );
     const bytesA = fs.readFileSync(storage.filePath);
     let refreshes = 0;
-    const watcher = new WorkspaceCommentsWatcherCoordinator(
-        storage, () => refreshes++, 2, 1
-    );
-    await new Promise(resolve => setImmediate(resolve));
+    const debounceMs = 2;
+    const settle = () => new Promise(resolve => setTimeout(resolve, debounceMs + 8));
+    const watcher = new WorkspaceCommentsWatcherCoordinator(storage, () => refreshes++, debounceMs);
 
-    assert.equal(storage.classifyWatch(storage.filePath), 'exactOwnWrite');
+    assert.equal(storage.isOwnWrite(storage.filePath), true);
     watcher.notify(storage.filePath);
     watcher.notify(storage.filePath);
-    assert.equal(refreshes, 0, 'multiple immediate workspace events for internal A are ignored');
+    await settle();
+    assert.equal(refreshes, 0, 'multiple workspace events for internal A are ignored');
 
     const externalB = JSON.parse(bytesA.toString('utf8'));
     externalB.threads[0].comments[0].body = 'external B';
     fs.writeFileSync(storage.filePath, `${JSON.stringify(externalB, null, 2)}\n`);
-    assert.equal(storage.classifyWatch(storage.filePath), 'suppressed');
     watcher.notify(storage.filePath);
-    now += ownWriteWindowMs + 1;
-    await new Promise(resolve => setTimeout(resolve, ownWriteWindowMs + 10));
-    assert.equal(refreshes, 1, 'workspace external B refreshes after suppression');
+    await settle();
+    assert.equal(refreshes, 1, 'workspace external B refreshes');
 
     fs.writeFileSync(storage.filePath, bytesA);
-    assert.equal(storage.shouldIgnoreWatch(storage.filePath), false);
+    assert.equal(storage.isOwnWrite(storage.filePath), false);
     watcher.notify(storage.filePath);
-    await new Promise(resolve => setTimeout(resolve, 8));
+    await settle();
     assert.equal(refreshes, 2, 'later workspace bytes identical to A are external');
 
     storage.deleteComment(thread.id, thread.comments[0].id);
-    await new Promise(resolve => setTimeout(resolve, 1));
     assert.equal(fs.existsSync(storage.filePath), false);
-    assert.equal(storage.classifyWatch(storage.filePath), 'exactOwnWrite');
+    assert.equal(storage.isOwnWrite(storage.filePath), true);
     watcher.notify(storage.filePath);
     watcher.notify(storage.filePath);
+    await settle();
     assert.equal(refreshes, 2);
 
-    now += ownWriteWindowMs + 1;
-    assert.equal(storage.shouldIgnoreWatch(storage.filePath), false);
     fs.writeFileSync(storage.filePath, bytesA);
     watcher.notify(storage.filePath);
     fs.unlinkSync(storage.filePath);
     watcher.notify(storage.filePath);
-    await new Promise(resolve => setTimeout(resolve, 8));
+    await settle();
     assert.equal(refreshes, 3, 'later workspace recreation/deletion refreshes final absence');
     watcher.dispose();
 });

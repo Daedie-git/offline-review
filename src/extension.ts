@@ -846,17 +846,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 const wasActive = localPrManager.getActiveReview()?.id === review.id;
                 if (wasActive) {
                     const generation = transitionCoordinator.beginTransition();
-                    await storageService.withWatchSuppressed(async () => {
-                        localPrManager.deleteReview(review.id);
-                        await clearReviewUi(generation, true);
-                    });
+                    localPrManager.deleteReview(review.id);
+                    await clearReviewUi(generation, true);
                 } else {
-                    await storageService.withWatchSuppressed(() => {
-                        localPrManager.deleteReview(review.id);
-                        localPrsProvider.refresh();
-                        localCommentsProvider.refresh();
-                        fileDecorationProvider.refresh();
-                    });
+                    localPrManager.deleteReview(review.id);
+                    localPrsProvider.refresh();
+                    localCommentsProvider.refresh();
+                    fileDecorationProvider.refresh();
                 }
             }
         ),
@@ -881,10 +877,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 return;
             }
             const generation = transitionCoordinator.beginTransition();
-            await storageService.withWatchSuppressed(async () => {
-                localPrManager.deleteReview(active.id);
-                await clearReviewUi(generation, true);
-            });
+            localPrManager.deleteReview(active.id);
+            await clearReviewUi(generation, true);
             vscode.window.showInformationMessage('Active review cleared.');
         }),
         vscode.commands.registerCommand('localPrReview.clearAllReviews', async () => {
@@ -902,10 +896,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 return;
             }
             const generation = transitionCoordinator.beginTransition();
-            await storageService.withWatchSuppressed(async () => {
-                localPrManager.clearAllReviews();
-                await clearReviewUi(generation, true);
-            });
+            localPrManager.clearAllReviews();
+            await clearReviewUi(generation, true);
             vscode.window.showInformationMessage('All reviews and comments cleared.');
         })
     );
@@ -1231,9 +1223,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                     return;
                 }
                 transitionCoordinator.beginTransition();
-                await storageService.withWatchSuppressed(() => {
-                    storageService.deleteCommentsForReview(reviewId);
-                });
+                storageService.deleteCommentsForReview(reviewId);
                 if (localPrManager.getActiveReview()?.id === reviewId) {
                     await transitionToReview(review, {
                         ensureCommentsFile: false,

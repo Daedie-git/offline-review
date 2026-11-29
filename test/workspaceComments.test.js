@@ -305,7 +305,7 @@ test('v1 storage persists atomically, reports stale/missing, and mutates by UUID
     storage.resolveThread(thread.id);
     assert.equal(storage.load().threads[0].comments[1].id, reply.id);
     assert.equal(storage.load().threads[0].state, 'resolved');
-    assert.equal(storage.shouldIgnoreWatch(storage.filePath), true);
+    assert.equal(storage.isOwnWrite(storage.filePath), true);
 
     write(workspace, 'src/file.ts', 'changed\nsecond\nthird\n');
     assert.equal(storage.getReports()[0].rangeStatus, 'stale');
@@ -320,8 +320,7 @@ test('v1 storage persists atomically, reports stale/missing, and mutates by UUID
 
     delete malformed.threads[0].unexpected;
     fs.writeFileSync(storage.filePath, JSON.stringify(malformed), 'utf8');
-    await new Promise(resolve => setTimeout(resolve, 350));
-    assert.equal(storage.shouldIgnoreWatch(storage.filePath), false);
+    assert.equal(storage.isOwnWrite(storage.filePath), false);
     assert.equal(storage.deleteComment(thread.id, thread.comments[0].id), false);
     assert.equal(storage.deleteComment(thread.id, reply.id), true);
     assert.equal(fs.existsSync(storage.filePath), false);

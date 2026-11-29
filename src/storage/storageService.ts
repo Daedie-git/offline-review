@@ -1,6 +1,5 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import * as crypto from 'crypto';
 import {
     CommentFileDiscovery,
     CommentsFile,
@@ -13,38 +12,19 @@ import {
 } from '../types';
 import { LocalPrManager } from '../services/localPrManager';
 import { isFullObjectId, isRecord, isUuid } from '../util/guards';
-
-export type WatchEventClassification = 'exactOwnWrite' | 'suppressed' | 'external';
-
-interface OwnWriteRecord {
-    /** Undefined means this write intentionally removed the path. */
-    readonly expectedHash: string | undefined;
-    readonly expiresAt: number;
-}
-
-const DEFAULT_OWN_WRITE_WINDOW_MS = 300;
+import { OwnWriteTracker } from '../util/ownWrites';
 
 export class StorageService {
-    /** Hash used by the file watcher to distinguish the service's own write. */
-    public _lastWrittenHash: string | undefined;
-
-    // Wall-clock milliseconds; comments.json watchers should ignore writes until then.
-    private suppressWatcherUntil = 0;
-    private ignoreWatchDepth = 0;
-    private readonly ownWrites = new Map<string, OwnWriteRecord>();
+    private readonly ownWrites = new OwnWriteTracker();
     private readonly reviewRevisions = new Map<string, number>();
 
-    constructor(
-        private readonly localPrManager: LocalPrManager,
-        private readonly now: () => number = () => Date.now(),
-        private readonly ownWriteWindowMs: number = DEFAULT_OWN_WRITE_WINDOW_MS
-    ) {}
+    constructor(private readonly localPrManager: LocalPrManager) {}
 
     getReviewRevision(reviewId: string): number {
         return this.reviewRevisions.get(reviewId) ?? 0;
     }
 
-    /** Signal an external watcher event before any debounce or suppression delay. */
+    /** Signal an external watcher event before any debounce delay. */
     markExternalChange(reviewId: string): void {
         if (this.localPrManager.getReviewById(reviewId)) {
             this.markReviewChanged(reviewId);
@@ -55,79 +35,9 @@ export class StorageService {
         this.reviewRevisions.set(reviewId, this.getReviewRevision(reviewId) + 1);
     }
 
-    private markOwnWrite(serializedContent: string, filePath: string): void {
-        this._lastWrittenHash = crypto
-            .createHash('sha1')
-            .update(serializedContent)
-            .digest('hex');
-        const deadline = this.now() + this.ownWriteWindowMs;
-        this.ownWrites.set(filePath, {
-            expectedHash: serializedContent === '' ? undefined : this._lastWrittenHash,
-            expiresAt: deadline,
-        });
-
-        // Multiple immediate watcher events can belong to one write, but exact
-        // byte/absence recognition is intentionally bounded by this deadline.
-        this.suppressWatcherUntil = Math.max(this.suppressWatcherUntil, deadline);
-        this.ignoreWatchDepth++;
-        setTimeout(() => {
-            this.ignoreWatchDepth = Math.max(0, this.ignoreWatchDepth - 1);
-        }, 0);
-    }
-
-    classifyWatch(fsPath?: string): WatchEventClassification {
-        const now = this.now();
-        const ownWrite = fsPath ? this.ownWrites.get(fsPath) : undefined;
-        if (fsPath && ownWrite) {
-            if (now >= ownWrite.expiresAt) {
-                this.ownWrites.delete(fsPath);
-            } else {
-                try {
-                    if (ownWrite.expectedHash === undefined) {
-                        if (!fs.existsSync(fsPath)) {
-                            return 'exactOwnWrite';
-                        }
-                    } else if (fs.existsSync(fsPath)) {
-                        const actualHash = crypto
-                            .createHash('sha1')
-                            .update(fs.readFileSync(fsPath))
-                            .digest('hex');
-                        if (actualHash === ownWrite.expectedHash) {
-                            return 'exactOwnWrite';
-                        }
-                    }
-                } catch {
-                    // An unreadable or changing path is never an exact own write.
-                }
-            }
-        }
-        if (this.ignoreWatchDepth > 0 || now < this.suppressWatcherUntil) {
-            return 'suppressed';
-        }
-        return 'external';
-    }
-
-    shouldIgnoreWatch(fsPath?: string): boolean {
-        return this.classifyWatch(fsPath) !== 'external';
-    }
-
-    msUntilWatchAllowed(): number {
-        return Math.max(0, this.suppressWatcherUntil - this.now());
-    }
-
-    async withWatchSuppressed<T>(fn: () => Promise<T> | T): Promise<T> {
-        this.suppressWatcherUntil = Math.max(
-            this.suppressWatcherUntil,
-            this.now() + 5000
-        );
-        this.ignoreWatchDepth++;
-        try {
-            return await fn();
-        } finally {
-            setTimeout(() => {
-                this.ignoreWatchDepth = Math.max(0, this.ignoreWatchDepth - 1);
-            }, 800);
-        }
+    /** True when a watcher event for `fsPath` reflects this service's own write. */
+    isOwnWrite(fsPath: string): boolean {
+        return this.ownWrites.isOwnWrite(fsPath);
     }
 
     loadComments(): CommentsFile | undefined {
@@ -194,7 +104,7 @@ export class StorageService {
 
         // Empty comments remove only this review's UUID-owned file/directory.
         if (comments.threads.length === 0) {
-            this.markOwnWrite('', filePath);
+            this.ownWrites.recordDeletion(filePath);
             if (fs.existsSync(filePath)) {
                 fs.unlinkSync(filePath);
                 const reviewDir = path.dirname(filePath);
@@ -209,7 +119,7 @@ export class StorageService {
         const reviewDir = path.dirname(filePath);
         fs.mkdirSync(reviewDir, { recursive: true });
         const serialized = JSON.stringify(comments, null, 2);
-        this.markOwnWrite(serialized, filePath);
+        this.ownWrites.recordWrite(filePath, serialized);
         fs.writeFileSync(filePath, serialized, 'utf-8');
         this.markReviewChanged(reviewId);
     }
@@ -227,7 +137,7 @@ export class StorageService {
 
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
         const serialized = JSON.stringify(this.createCommentsShell(review), null, 2);
-        this.markOwnWrite(serialized, filePath);
+        this.ownWrites.recordWrite(filePath, serialized);
         fs.writeFileSync(filePath, serialized, 'utf-8');
     }
 
@@ -240,7 +150,7 @@ export class StorageService {
         if (!fs.existsSync(filePath)) {
             return false;
         }
-        this.markOwnWrite('', filePath);
+        this.ownWrites.recordDeletion(filePath);
         fs.unlinkSync(filePath);
         const reviewDir = path.dirname(filePath);
         if (fs.existsSync(reviewDir) && fs.readdirSync(reviewDir).length === 0) {
