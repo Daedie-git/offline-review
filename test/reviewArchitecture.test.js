@@ -2435,7 +2435,8 @@ test('a checkout during the first-use open opens the new branch instead of clear
     session.gitFileContentProvider.refreshAllWorkingTree = () => {};
     let finishFirstOpen;
     let opens = 0;
-    session.reviewActiveBranch = options => {
+    delete session.reviewActiveBranch; // use the real, tracked mode open
+    session.openReviewForCurrentBranch = options => {
         opens++;
         calls.push(['branch', options]);
         return opens === 1
@@ -2457,7 +2458,8 @@ function firstUseCheckoutSession() {
     session.gitService.getSelectedWorktreeRoot = () => '/tmp/offline-review-first-use';
     session.gitFileContentProvider.refreshAllWorkingTree = () => {};
     const pending = [];
-    session.reviewActiveBranch = options => {
+    delete session.reviewActiveBranch; // use the real, tracked mode open
+    session.openReviewForCurrentBranch = options => {
         context.calls.push(['branch', options]);
         return new Promise(resolve => pending.push(resolve));
     };
@@ -2488,4 +2490,16 @@ test('first-use ownership passes along successive checkouts', async () => {
     assert.equal(calls.filter(call => Array.isArray(call) && call[0] === 'branch').length, 3);
     pending[1]('superseded');
     pending[2]('applied');
+});
+
+test('a checkout during an explicit, still-preparing Active branch request restarts it for the new branch', async () => {
+    installVscodeMock('/tmp/offline-review-explicit-checkout');
+    const { session, calls, pending } = firstUseCheckoutSession();
+    session.reviewRegistry.firstUse = false;
+    const clicked = session.reviewActiveBranch(); // explicit, not quiet
+    session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' });
+    assert.deepEqual(calls.filter(call => Array.isArray(call)), [['branch', {}], ['branch', { quiet: false }]]);
+    pending[0]('superseded');
+    pending[1]('applied');
+    await clicked;
 });

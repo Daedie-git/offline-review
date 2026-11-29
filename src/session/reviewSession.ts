@@ -13,6 +13,7 @@ import {
     formatReviewLabel,
     PreparedDiffState,
     Review,
+    ReviewMode,
     WorktreeDiffPlan,
 } from '../types';
 import { errorMessage } from '../util/guards';
@@ -82,12 +83,12 @@ export class ReviewSession implements vscode.Disposable {
     private worktreeSelectionGeneration = 0;
     private settledGeneration = 0;
     /**
-     * Owner of the automatic first-use open, if one is running. A checkout
-     * during it hands ownership to a reopen for the new branch; clearing the
-     * UI or an explicit request revokes it.
+     * The review-mode open (automatic or clicked) that has not finished yet.
+     * A checkout before it applies restarts that mode for the new branch;
+     * clearing the UI revokes it.
      */
-    private firstUseOwner: number | undefined;
-    private firstUseOwners = 0;
+    private pendingOpen: { owner: number; mode: ReviewMode; quiet: boolean } | undefined;
+    private openOwners = 0;
     /** Callers waiting for the final result of a transition that is retrying. */
     private retryWaiters: Array<(applied: boolean) => void> = [];
     private retryGeneration: number | undefined;
@@ -170,7 +171,7 @@ export class ReviewSession implements vscode.Disposable {
         const active = this.reviewRegistry.getActiveReview();
         if (!active) {
             if (this.reviewRegistry.isFirstUse()) {
-                const attempt = await this.runFirstUseOpen();
+                const attempt = await this.openDefaultMode();
                 if (attempt !== 'failed') {
                     return;
                 }
@@ -399,8 +400,8 @@ export class ReviewSession implements vscode.Disposable {
     ): Promise<void> {
         const generation = reservedGeneration ?? this.transitionCoordinator.beginTransition();
         // The view is being cleared on purpose (Clear All, Delete, ...): no
-        // automatic first-use open may recreate a review afterwards.
-        this.firstUseOwner = undefined;
+        // unfinished open may recreate a review after a later checkout.
+        this.pendingOpen = undefined;
         if (!this.transitionCoordinator.isCurrent(generation)) {
             return;
         }
@@ -480,9 +481,6 @@ export class ReviewSession implements vscode.Disposable {
         describe: (review: Review, branch: string, fileCount: number) => string
     ): Promise<ReviewAttempt> {
         const generation = this.transitionCoordinator.beginTransition();
-        if (!options.quiet) {
-            this.firstUseOwner = undefined; // an explicit request takes over
-        }
         let branch: string | undefined;
         try {
             branch = await this.gitService.getCurrentBranch();
@@ -531,7 +529,12 @@ export class ReviewSession implements vscode.Disposable {
                 generation
             );
             if (applied === 'pending') {
-                return 'pending';
+                // Wait for the retry's final result, so the open (and its
+                // claim on the next checkout) lasts until it really ends.
+                if (await this.awaitRetry(generation)) {
+                    return 'applied';
+                }
+                return this.transitionCoordinator.isCurrent(generation) ? 'failed' : 'superseded';
             }
             if (!applied) {
                 return this.transitionCoordinator.isCurrent(generation) ? 'failed' : 'superseded';
@@ -556,13 +559,13 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     reviewUncommitted(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
-        return this.openReviewForCurrentBranch(
+        return this.trackModeOpen('uncommitted', options, () => this.openReviewForCurrentBranch(
             options,
             'uncommitted review',
             async branch => ({ review: await this.getOrCreateUncommittedReview(branch) }),
             (_review, branch, count) =>
                 `Uncommitted review on ${branch}: ${fileCountLabel(count)}`
-        );
+        ));
     }
 
     private async resolveBaseBranch(
@@ -610,7 +613,7 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     reviewActiveBranch(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
-        return this.openReviewForCurrentBranch(
+        return this.trackModeOpen('branch', options, () => this.openReviewForCurrentBranch(
             options,
             'branch review',
             async (branch, generation) => {
@@ -635,7 +638,7 @@ export class ReviewSession implements vscode.Disposable {
                     : '';
                 return `Branch review: ${formatReviewLabel(review)} — ${fileCountLabel(count)}${suffix}`;
             }
-        );
+        ));
     }
 
     async activateReviewFromUi(review: Review): Promise<void> {
@@ -701,15 +704,19 @@ export class ReviewSession implements vscode.Disposable {
      * the user has not meanwhile established a comparison or started a
      * request: an explicit action always wins over the late restore.
      */
-    private async runFirstUseOpen(): Promise<ReviewAttempt> {
-        const owner = ++this.firstUseOwners;
-        this.firstUseOwner = owner;
+    private async trackModeOpen(
+        mode: ReviewMode,
+        options: ReviewModeOptions,
+        open: () => Promise<ReviewAttempt>
+    ): Promise<ReviewAttempt> {
+        const owner = ++this.openOwners;
+        this.pendingOpen = { owner, mode, quiet: options.quiet === true };
         try {
-            return await this.openDefaultMode();
+            return await open();
         } finally {
             // An older open finishing must not revoke its successor.
-            if (this.firstUseOwner === owner) {
-                this.firstUseOwner = undefined;
+            if (this.pendingOpen?.owner === owner) {
+                this.pendingOpen = undefined;
             }
         }
     }
@@ -1177,9 +1184,12 @@ export class ReviewSession implements vscode.Disposable {
             this.gitService.getSelectedWorktreeRoot()
         );
         if (!this.reviewRegistry.getActiveReview()) {
-            if (this.firstUseOwner !== undefined && branch) {
-                // The first-use open was for the previous branch: open the new one.
-                void this.runFirstUseOpen();
+            if (this.pendingOpen && branch) {
+                // An unfinished open was for the previous branch: open the new one.
+                const { mode, quiet } = this.pendingOpen;
+                void (mode === 'uncommitted'
+                    ? this.reviewUncommitted({ quiet })
+                    : this.reviewActiveBranch({ quiet }));
                 return;
             }
             void this.clearReviewUi();
