@@ -66,7 +66,6 @@ export interface FileChange {
     status: FileChangeStatus;
     filePath: string;
     oldFilePath?: string; // for renames
-    contentHash?: string | null; // null if an annotated target could not be hashed
 }
 
 export type FileChangeStatus = 'added' | 'modified' | 'deleted' | 'renamed';
@@ -197,6 +196,8 @@ export interface ReviewAnchorMatch {
 }
 
 export interface ReviewThreadProjection {
+    /** Exact disk bytes used for placement, or the last good hash after a failed read. */
+    readonly contentHash?: string;
     readonly reviewId: string;
     readonly thread: ReviewThread;
     readonly side: 'original' | 'modified';

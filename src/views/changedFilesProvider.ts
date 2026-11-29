@@ -34,7 +34,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
 
     constructor(
         private readonly gitService: GitService,
-        private readonly storageService: StorageService,
+        _storageService: StorageService,
         private readonly reviewRegistry: ReviewRegistry,
         private readonly anchorResolver?: ReviewAnchorResolver
     ) {
@@ -221,11 +221,8 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
         const review = isDiffPlan(input)
             ? this.reviewRegistry.listReviews().find(candidate => candidate.id === plan.reviewId)
             : input;
-        const annotatedFiles = plan.kind === 'worktree' ? new Set(
-            this.storageService.loadCommentsForReview(plan.reviewId)?.threads.map(thread => thread.filePath)
-        ) : undefined;
         const [files, commits] = await Promise.all([
-            this.gitService.getChangedFiles(plan, signal, annotatedFiles),
+            this.gitService.getChangedFiles(plan, signal),
             this.gitService.getCommitsForDiff(plan),
         ]);
 
@@ -281,13 +278,6 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
         this.filesSection = undefined;
         this.commitsSection = undefined;
         this._onDidChangeTreeData.fire(undefined);
-    }
-
-    /** Adopt the scan's hash baselines without replacing any displayed file rows or URIs. */
-    updateWorktreeHashBaselines(plan: DiffPlan, files: readonly FileChange[]): void {
-        if (this.preparedState?.plan === plan) {
-            this.preparedState = Object.freeze({ ...this.preparedState, files });
-        }
     }
 
     getPreparedState(): PreparedDiffState | undefined {

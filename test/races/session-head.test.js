@@ -199,16 +199,16 @@ test('a superseded worktree scan stops after the current annotated file', async 
     }
     await ui.activate();
     const reading = gate();
-    const stat = fs.promises.lstat;
+    const read = fs.promises.readFile;
     let calls = 0;
-    t.mock.method(fs.promises, 'lstat', async function (file, ...args) {
+    t.mock.method(fs.promises, 'readFile', async function (file, ...args) {
         if (typeof file === 'string' && file.startsWith(path.join(repo.root, 'asset-'))) {
             calls++;
             await reading.wait();
         }
-        return stat.call(this, file, ...args);
+        return read.call(this, file, ...args);
     });
-    const started = observe(t, 'git/gitService', 'GitService', 'getChangedFiles')();
+    const started = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'prepare')();
     const choosing = ui.command('reviewUncommitted');
     const scan = await started;
     const settled = scan.result.then(() => undefined, error => error);

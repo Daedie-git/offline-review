@@ -250,9 +250,7 @@ test('worktree projections move persisted anchors and retire anchorless legacy p
     );
     let content = 'before\nmove me\nduplicate\nx\nduplicate\n';
     const gitService = {
-        async getFileContentResult() {
-            return { status: 'available', content };
-        },
+        async getWorktreeAnchorBytes() { return Buffer.from(content); },
     };
     const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
     const resolver = new ReviewAnchorResolver(gitService, storage);
@@ -302,9 +300,7 @@ test('controller, changed files, decorations, and tool consume the same applied 
     );
     const gitService = {
         getSelectedWorktreeRoot: () => workspace,
-        async getFileContentResult() {
-            return { status: 'available', content: 'before\nanchor\n' };
-        },
+        async getWorktreeAnchorBytes() { return Buffer.from('before\nanchor\n'); },
         async getChangedFiles() {
             return [{ status: 'modified', filePath: 'src/file.ts' }];
         },
@@ -337,8 +333,6 @@ test('controller, changed files, decorations, and tool consume the same applied 
     const { ChangedFilesProvider } = built('views/changedFilesProvider');
     const changedFiles = new ChangedFilesProvider(gitService, storage, manager, resolver);
     assert.equal(await changedFiles.refresh(plan), true);
-    assert.equal(uiStorageLoads, 1, 'preparation reads which files are annotated');
-    uiStorageLoads = 0;
     changedFiles.getChildren();
     assert.equal(changedFiles.getAllFileItems()[0].commentCount, 1);
 

@@ -191,13 +191,13 @@ test('production transition coordinator retries in-process comment mutations and
     const gitService = {
         getSelectedWorktreeRoot: () => workspace,
         async getCurrentBranch() { return 'feature'; },
-        async getFileContentResult() {
+        async getWorktreeAnchorBytes() {
             if (blockFirstRead) {
                 blockFirstRead = false;
                 readStarted();
                 await blocked;
             }
-            return { status: 'available', content: 'existing\nnew anchor\n' };
+            return Buffer.from('existing\nnew anchor\n');
         },
         async getChangedFiles() {
             return [{ status: 'modified', filePath: 'file.ts' }];
@@ -815,10 +815,8 @@ test('consumer eligibility matrix renders only effective statuses and counts onl
     const gitService = {
         getSelectedWorktreeRoot: () => workspace,
         async getCurrentBranch() { return 'feature'; },
-        async getFileContentResult(_document, filePath) {
-            return Object.hasOwn(contents, filePath)
-                ? { status: 'available', content: contents[filePath] }
-                : { status: 'unavailable' };
+        async getWorktreeAnchorBytes(_document, filePath) {
+            return Object.hasOwn(contents, filePath) ? Buffer.from(contents[filePath]) : undefined;
         },
         async getChangedFiles() {
             return Object.keys({ ...contents, 'unavailable.ts': '' })

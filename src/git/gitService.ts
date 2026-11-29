@@ -781,7 +781,7 @@ export class GitService {
         });
     }
 
-    async getChangedFiles(plan: DiffPlan, signal?: AbortSignal, annotatedFiles?: ReadonlySet<string>): Promise<FileChange[]> {
+    async getChangedFiles(plan: DiffPlan, signal?: AbortSignal): Promise<FileChange[]> {
         signal?.throwIfAborted();
         this.assertValidPlan(plan);
         await this.requireLinkedWorktreeRoot(plan.worktreeRoot);
@@ -829,17 +829,6 @@ export class GitService {
                     seen.add(filePath);
                 }
             }
-            for (const file of files) {
-                if (file.status === 'deleted' || !annotatedFiles?.has(file.filePath)) continue;
-                signal?.throwIfAborted();
-                // Hash exact bytes, without buffering even very large annotated files.
-                file.contentHash = (await this.readWorkingTreePath(plan.worktreeRoot, file.filePath,
-                    async filePath => {
-                        const hash = crypto.createHash('sha256');
-                        for await (const chunk of fs.createReadStream(filePath, { signal })) hash.update(chunk);
-                        return hash.digest('hex');
-                    }, async linkPath => crypto.createHash('sha256').update(await fs.promises.readlink(linkPath, 'buffer')).digest('hex'))) ?? null;
-            }
         }
         signal?.throwIfAborted();
         return files;
@@ -873,6 +862,13 @@ export class GitService {
     async getFileContent(document: DiffDocument, filePath: string): Promise<string> {
         const result = await this.getFileContentResult(document, filePath);
         return result.status === 'available' ? result.content : '';
+    }
+
+    /** Read the exact bytes used for both hashing and positioning worktree anchors. */
+    async getWorktreeAnchorBytes(document: WorktreeDiffDocument, filePath: string, signal?: AbortSignal): Promise<Buffer | undefined> {
+        if (!await this.isLinkedWorktreeRoot(document.worktreeRoot).catch(() => false)) return undefined;
+        return this.readWorkingTreePath(document.worktreeRoot, filePath,
+            realFile => fs.promises.readFile(realFile, { signal }), link => fs.promises.readlink(link, 'buffer'));
     }
 
     /** Read content while preserving the distinction between an empty blob and failure. */

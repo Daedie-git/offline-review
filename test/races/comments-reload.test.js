@@ -253,9 +253,9 @@ test('closing a virtual document follows disk, but reopening discards a delayed 
     const reopened = await ui.openVirtualDocument(uri);
     const delayed = gate();
     const git = built('git/gitService').GitService.prototype;
-    const original = git.getFileContentResult;
+    const original = git.getWorktreeAnchorBytes;
     let first = true;
-    t.mock.method(git, 'getFileContentResult', async function (...args) {
+    t.mock.method(git, 'getWorktreeAnchorBytes', async function (...args) {
         const result = await original.apply(this, args);
         if (first) { first = false; await delayed.wait(); }
         return result;
@@ -362,8 +362,8 @@ test('switching plans retires the closed URI stamp once its disk read settles', 
     const { ui, document, resolver } = await openWorktreeComment(t);
     const reading = gate();
     const git = built('git/gitService').GitService.prototype;
-    const original = git.getFileContentResult;
-    t.mock.method(git, 'getFileContentResult', async function (target, ...args) {
+    const original = git.getWorktreeAnchorBytes;
+    t.mock.method(git, 'getWorktreeAnchorBytes', async function (target, ...args) {
         if (target.kind === 'worktree') await reading.wait();
         return original.call(this, target, ...args);
     });
@@ -421,9 +421,9 @@ async function checkCloseReadOwnership(t, newerFirst) {
     await composer.entered;
     const reads = [gate(), gate()];
     const git = built('git/gitService').GitService.prototype;
-    const original = git.getFileContentResult;
+    const original = git.getWorktreeAnchorBytes;
     let index = 0;
-    t.mock.method(git, 'getFileContentResult', async function (target, file) {
+    t.mock.method(git, 'getWorktreeAnchorBytes', async function (target, file) {
         const result = await original.call(this, target, file);
         if (target.kind === 'worktree' && file === 'draft.txt') await reads[index++]?.wait();
         return result;
@@ -467,10 +467,10 @@ test('unrelated editor events do not invalidate a prepared worktree anchor', asy
         return state;
     });
     const git = built('git/gitService').GitService.prototype;
-    const original = git.getFileContentResult;
+    const original = git.getWorktreeAnchorBytes;
     let reads = 0;
-    t.mock.method(git, 'getFileContentResult', async function (target, file) {
-        if (target.kind === 'worktree' && file === 'draft.txt' && ++reads > 1) return { status: 'unavailable' };
+    t.mock.method(git, 'getWorktreeAnchorBytes', async function (target, file) {
+        if (target.kind === 'worktree' && file === 'draft.txt' && ++reads > 1) return undefined;
         return original.call(this, target, file);
     });
     const refreshing = ui.command('refreshFiles');
@@ -519,7 +519,7 @@ for (const changesBytes of [false, true]) {
         ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
         await (await reload).result;
         if (changesBytes) {
-            assert.notEqual(ui.provider.getDiffPlan(), plan, 'a byte change requires a fresh comparison');
+            assert.equal(ui.provider.getDiffPlan(), plan, 'only the anchor placement changed');
             assert.equal(visible().range.start.line, 1);
         } else {
             assert.equal(ui.provider.getDiffPlan(), plan);
@@ -550,7 +550,7 @@ test('a worktree scan leaves a large unannotated file unread', async t => {
     assert.deepEqual(inspected, []);
 });
 
-test('the first foreign annotation keeps the open comparison and records a hash baseline', async t => {
+test('the first foreign annotation keeps the open comparison and uses the displayed text', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
     repo.write('draft.txt', 'one\ntwo\n');
@@ -565,22 +565,27 @@ test('the first foreign annotation keeps the open comparison and records a hash 
     async function reload() {
         const notice = reloading();
         ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
-        await (await notice).result;
+        const call = await notice;
+        await call.result;
+        return call.receiver.reviewAnchorResolver.getAppliedState().projections[0];
     }
-    await reload();
+    const projection = await reload();
     assert.equal(ui.provider.getDiffPlan(), plan);
     const visible = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
     assert.equal(visible().uri.toString(), document.uri.toString());
-    assert.match(ui.provider.getPreparedState().files.find(file => file.filePath === 'draft.txt').contentHash, /^[0-9a-f]{64}$/);
+    assert.equal(projection.contentHash, undefined);
+    assert.equal(visible().range.start.line, 0);
 
     repo.write('draft.txt', 'two\none\n');
     storage.addReplyToThread(plan.reviewId, saved.id, 'another reply', 'Reviewer');
     await reload();
-    assert.notEqual(ui.provider.getDiffPlan(), plan, 'a later byte change is compared with the newly learned baseline');
+    assert.equal(ui.provider.getDiffPlan(), plan);
+    assert.equal(visible().range.start.line, 0, 'the tab still displays the original bytes');
+    ui.editVirtualDocument(document, 'two\none\n');
     assert.equal(visible().range.start.line, 1);
 });
 
-test('learning a local annotation baseline reprojects the closed file without replacing its plan', async t => {
+test('a verification records the hash of the same bytes used for placement', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
     const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
@@ -596,45 +601,219 @@ test('learning a local annotation baseline reprojects the closed file without re
     ui.closeVirtualDocument(document);
     await (await closing).result;
     const line = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed).range.start.line;
-    const hash = () => ui.provider.getPreparedState().files.find(file => file.filePath === 'draft.txt').contentHash;
+    const hash = () => session.reviewAnchorResolver.getAppliedState().projections[0].contentHash;
     assert.equal(line(), 0);
-    assert.equal(hash(), undefined);
     repo.write('draft.txt', 'two\none\n');
+    const read = fs.promises.readFile;
+    let replaced = false;
+    t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+        const bytes = await read(file, ...args);
+        if (!replaced && file === path.join(repo.root, 'draft.txt')) {
+            replaced = true;
+            repo.write('draft.txt', 'one\ntwo\n');
+        }
+        return bytes;
+    });
     await session.handleHeadChanged();
     assert.equal(ui.provider.getDiffPlan(), plan);
     assert.equal(line(), 1);
-    assert.match(hash(), /^[0-9a-f]{64}$/);
+    assert.equal(hash(), require('node:crypto').createHash('sha256').update('two\none\n').digest('hex'));
+    await session.handleHeadChanged();
+    assert.equal(line(), 0);
+    assert.equal(hash(), require('node:crypto').createHash('sha256').update('one\ntwo\n').digest('hex'));
 });
 
-test('a transient hash failure preserves the last baseline until the next HEAD check', async t => {
-    const { repo, ui, document, resolver, session } = await openWorktreeComment(t);
+test('a failed anchor read leaves only that file unavailable and retries without a comments revision', async t => {
+    const { repo, ui, resolver, session } = await openWorktreeComment(t);
+    repo.write('other.txt', 'number one\n');
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    worktreeThread(storage, ui.provider.getDiffPlan(), 'other.txt');
+    await ui.command('refreshFiles');
+    const plan = ui.provider.getDiffPlan();
+    const read = fs.promises.readFile;
+    let failures = 0;
+    t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+        if (file === path.join(repo.root, 'draft.txt') && failures++ === 0) {
+            throw Object.assign(new Error('transient I/O failure'), { code: 'EIO' });
+        }
+        return read(file, ...args);
+    });
+    const projection = file => resolver.getAppliedState().projections.find(candidate => candidate.thread.filePath === file);
+    const before = projection('draft.txt').contentHash;
+    repo.write('draft.txt', 'inserted\nnumber one\n');
+    repo.write('other.txt', 'inserted\nnumber one\n');
+    await session.handleHeadChanged();
+    assert.equal(ui.provider.getDiffPlan(), plan);
+    assert.equal(projection('draft.txt').anchorStatus, 'unavailable');
+    assert.equal(projection('draft.txt').contentHash, before);
+    assert.equal(projection('other.txt').effectiveStartLine, 1);
+    assert.equal(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').commentCount, 0);
+    const payload = JSON.parse((await ui.reviewTool({})).content[0].value);
+    assert.equal(payload.threads.find(thread => thread.filePath === 'draft.txt').anchorStatus, 'unavailable');
+    // A status/refs notice, not another storage revision, retries the failed file.
+    const refs = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshMovedBranchReview')();
+    ui.notifyGit();
+    await (await refs).result;
+    assert.notEqual(projection('draft.txt').contentHash, before);
+    assert.equal(projection('draft.txt').effectiveStartLine, 1);
+});
+
+test('a failed comment anchor read retries at the same comments revision', async t => {
+    const { repo, ui, session, resolver, saved } = await openWorktreeComment(t);
+    await ui.command('refreshFiles'); // The active plan's URI is closed.
+    const plan = ui.provider.getDiffPlan();
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    let reads = 0;
+    const read = fs.promises.readFile;
+    t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+        if (file === path.join(repo.root, 'draft.txt') && reads++ === 0) {
+            throw Object.assign(new Error('transient I/O failure'), { code: 'EIO' });
+        }
+        return read(file, ...args);
+    });
+    storage.addReplyToThread(plan.reviewId, saved.id, 'foreign reply', 'Reviewer');
+    const reload = watchReload(t)();
+    ui.notifyComments(registry.getCommentsFilePath(registry.getActiveReview()));
+    await (await reload).result;
+    const projection = () => resolver.getAppliedState().projections[0];
+    assert.equal(projection().anchorStatus, 'unavailable');
+    assert.equal(projection().thread.comments.at(-1).body, 'foreign reply');
+    const revision = session.storageService.getReviewRevision(plan.reviewId);
+    await session.markCommentsStale(plan.reviewId);
+    assert.equal(session.storageService.getReviewRevision(plan.reviewId), revision);
+    assert.equal(projection().effectiveStartLine, 0);
+    assert.equal(reads, 2);
+});
+
+function pauseAnchorReads(t, repo, file, pauses) {
+    const read = fs.promises.readFile;
+    let count = 0;
+    t.mock.method(fs.promises, 'readFile', async (name, ...args) => {
+        const bytes = await read(name, ...args);
+        if (name === path.join(repo.root, file)) await pauses[count++]?.wait();
+        return bytes;
+    });
+    return () => count;
+}
+
+for (const order of ['close first', 'HEAD first', 'reopen']) {
+    test(`a close and HEAD read publish only the newest placement: ${order}`, async t => {
+        const { repo, ui, document, resolver, session } = await openWorktreeComment(t);
+        const plan = ui.provider.getDiffPlan();
+        const pauses = [gate(), gate()];
+        const reads = pauseAnchorReads(t, repo, 'draft.txt', pauses);
+        const closing = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument')();
+        ui.closeVirtualDocument(document);
+        await pauses[0].entered;
+        repo.write('draft.txt', 'inserted\nnumber one\n');
+        const checking = session.handleHeadChanged();
+        const line = () => resolver.getAppliedState().projections[0].effectiveStartLine;
+        try {
+            await Promise.race([pauses[1].entered, checking]);
+            assert.equal(reads(), 2);
+            if (order === 'reopen') {
+                const reopened = await ui.openVirtualDocument(document.uri);
+                ui.editVirtualDocument(reopened, 'editor\nonly\nnumber one\n');
+            }
+            if (order === 'close first') {
+                pauses[0].release();
+                await (await closing).result;
+                assert.equal(line(), undefined, 'the older read cannot publish while HEAD is reading');
+            }
+            pauses[1].release();
+            await checking;
+        } finally {
+            pauses[0].release();
+            pauses[1].release();
+        }
+        await (await closing).result;
+        assert.equal(line(), order === 'reopen' ? 2 : 1);
+        assert.equal(ui.provider.getDiffPlan(), plan);
+        if (order === 'reopen') assert.equal(resolver.getAppliedState().projections[0].contentHash, undefined);
+    });
+}
+
+test('a delayed verification preserves replies, deletions, and same-id anchor edits', async t => {
+    const { repo, ui, session, resolver, saved } = await openWorktreeComment(t);
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    const plan = ui.provider.getDiffPlan();
+    const deleted = worktreeThread(storage, plan, 'draft.txt');
+    const edited = worktreeThread(storage, plan, 'draft.txt');
+    await ui.command('refreshFiles');
+    repo.write('draft.txt', 'another anchor\nnumber one\n');
+    const read = gate();
+    pauseAnchorReads(t, repo, 'draft.txt', [read]);
+    const checking = session.handleHeadChanged();
+    await Promise.race([read.entered, checking]);
+    try {
+        storage.addReplyToThread(plan.reviewId, saved.id, 'concurrent reply', 'Reviewer');
+        storage.deleteComment(plan.reviewId, deleted.id, deleted.comments[0].id);
+        const latest = storage.loadCommentsForReview(plan.reviewId);
+        latest.threads.find(thread => thread.id === edited.id).sourceAnchor = 'another anchor';
+        storage.saveCommentsForReview(plan.reviewId, latest);
+    } finally {
+        read.release();
+    }
+    await checking;
+    const get = id => resolver.getAppliedState().projections.find(projection => projection.thread.id === id);
+    assert.equal(get(saved.id).thread.comments.at(-1).body, 'concurrent reply');
+    assert.equal(get(deleted.id), undefined);
+    assert.equal(get(edited.id).thread.sourceAnchor, 'another anchor');
+    assert.notEqual(get(edited.id).effectiveStartLine, 1, 'the result for the previous anchor cannot publish');
+    await session.handleHeadChanged();
+    assert.equal(get(edited.id).effectiveStartLine, 0);
+});
+
+test('a HEAD check keeps a foreign thread merged by a local reply while its placement is pending', async t => {
+    const { repo, ui, document, session, resolver, saved } = await openWorktreeComment(t);
     const closing = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument')();
     ui.closeVirtualDocument(document);
     await (await closing).result;
-    const head = observe(t, 'session/reviewSession', 'ReviewSession', 'refreshHead');
-    const reading = fs.createReadStream;
-    let failed = false;
-    t.mock.method(fs, 'createReadStream', (file, ...args) => {
-        if (!failed && file === path.join(repo.root, 'draft.txt')) {
-            failed = true;
-            throw Object.assign(new Error('transient I/O failure'), { code: 'EIO' });
-        }
-        return reading(file, ...args);
-    });
     const plan = ui.provider.getDiffPlan();
-    const hash = () => ui.provider.getPreparedState().files.find(file => file.filePath === 'draft.txt').contentHash;
-    const before = hash();
-    repo.write('draft.txt', 'inserted\nnumber one\n');
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    const foreign = worktreeThread(storage, plan, 'draft.txt');
+    const pending = gate();
+    const prepare = resolver.prepare;
+    t.mock.method(resolver, 'prepare', async function (...args) {
+        const result = await prepare.apply(this, args);
+        if (args[2]?.some(thread => thread.id === foreign.id)) await pending.wait();
+        return result;
+    });
+    const visible = ui.vscode.__createdCommentThreads.find(thread => !thread.disposed && thread.__threadData.threadId === saved.id);
+    await ui.command('replyComment', { thread: visible, text: 'merging reply' });
+    await pending.entered;
+    try {
+        await session.handleHeadChanged();
+        const merged = resolver.getAppliedState().projections.find(projection => projection.thread.id === foreign.id);
+        assert.equal(merged?.effectiveStartLine, 0);
+        assert.equal(ui.provider.getDiffPlan(), plan);
+    } finally {
+        pending.release();
+    }
+});
+
+test('a HEAD check reads each closed annotated file once and no unannotated files', async t => {
+    const { repo, ui, session } = await openWorktreeComment(t);
+    const { registry } = seedRegistry(t, repo);
+    const storage = new (built('storage/storageService').StorageService)(registry);
+    const plan = ui.provider.getDiffPlan();
+    for (let count = 0; count < 5; count++) worktreeThread(storage, plan, 'draft.txt');
+    repo.write('unannotated.txt', 'body\n');
+    await ui.command('refreshFiles');
+    const counts = new Map();
+    const read = fs.promises.readFile;
+    t.mock.method(fs.promises, 'readFile', async (name, ...args) => {
+        if (typeof name === 'string' && ['draft.txt', 'unannotated.txt'].includes(path.basename(name))) {
+            counts.set(path.basename(name), (counts.get(path.basename(name)) ?? 0) + 1);
+        }
+        return read(name, ...args);
+    });
     await session.handleHeadChanged();
-    assert.equal(failed, true);
-    assert.equal(hash(), before);
-    assert.equal(ui.provider.getDiffPlan(), plan);
-    const next = head();
-    ui.notifyGit();
-    await (await next).result;
-    assert.notEqual(ui.provider.getDiffPlan(), plan);
-    assert.notEqual(hash(), before);
-    assert.equal(resolver.getAppliedState().projections[0].effectiveStartLine, 1);
+    assert.deepEqual([...counts], [['draft.txt', 1]]);
 });
 
 test('superseding comment preparation releases completed files before a stalled read returns', async t => {
@@ -653,10 +832,10 @@ test('superseding comment preparation releases completed files before a stalled 
     const resolver = (await restoring).receiver.reviewAnchorResolver;
     const reading = gate();
     const git = built('git/gitService').GitService.prototype;
-    const original = git.getFileContentResult;
+    const original = git.getWorktreeAnchorBytes;
     let completed;
     const ready = new Promise(resolve => { completed = resolve; });
-    t.mock.method(git, 'getFileContentResult', async function (target, file) {
+    t.mock.method(git, 'getWorktreeAnchorBytes', async function (target, file) {
         if (target.kind === 'worktree' && file === 'stalled.txt') await reading.wait();
         const result = await original.call(this, target, file);
         if (target.kind === 'worktree' && file === 'completed.txt') completed();

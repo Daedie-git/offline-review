@@ -1067,9 +1067,7 @@ test('same-HEAD worktree comments remain attached after a document-cache refresh
     manager.setActiveReview(review.id);
     const storage = new StorageService(manager);
     const anchorResolver = new ReviewAnchorResolver({
-        async getFileContentResult() {
-            return { status: 'available', content: 'dirty line\n' };
-        },
+        async getWorktreeAnchorBytes() { return Buffer.from('dirty line\n'); },
     }, storage);
     const controller = new ReviewCommentController(storage, anchorResolver);
     const plan = planId => ({
@@ -1683,7 +1681,7 @@ test('review comment mutations on a stale thread throw instead of silently doing
     manager.setActiveReview(review.id);
     const storage = new StorageService(manager);
     const anchorResolver = new ReviewAnchorResolver({
-        async getFileContentResult() { return { status: 'available', content: 'line\n' }; },
+        async getWorktreeAnchorBytes() { return Buffer.from('line\n'); },
     }, storage);
     const controller = new ReviewCommentController(storage, anchorResolver);
     const plan = {
