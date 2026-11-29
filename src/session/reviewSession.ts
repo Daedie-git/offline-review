@@ -70,8 +70,12 @@ export class ReviewSession implements vscode.Disposable {
     private refreshTimer: ReturnType<typeof setTimeout> | undefined;
     private worktreeSelectionGeneration = 0;
     private comparisonReview: Review | undefined;
-    /** Reviews whose comments changed on disk and await a reload. */
-    private readonly staleReviews = new Set<string>();
+    /**
+     * Reviews whose comments changed on disk and await a reload, with a
+     * version bumped on every notice, so a failed read can tell whether a
+     * newer change arrived while it ran.
+     */
+    private readonly staleReviews = new Map<string, number>();
     private staleReloadRunning = false;
     private staleReloadTimer: ReturnType<typeof setTimeout> | undefined;
     private refsCheckTimer: ReturnType<typeof setTimeout> | undefined;
@@ -503,7 +507,7 @@ export class ReviewSession implements vscode.Disposable {
         if (this.disposed) {
             return;
         }
-        this.staleReviews.add(reviewId);
+        this.staleReviews.set(reviewId, (this.staleReviews.get(reviewId) ?? 0) + 1);
         void this.reloadStaleComments();
     }
 
@@ -511,8 +515,17 @@ export class ReviewSession implements vscode.Disposable {
         if (this.disposed || this.staleReloadRunning) {
             return;
         }
+        const appliedReviewId = this.changedFilesProvider.getDiffPlan()?.reviewId;
+        // Another window may have deleted the review; its comments must not
+        // stay editable here.
+        this.reviewRegistry.reloadFromDisk();
         const active = this.reviewRegistry.getActiveReview();
-        for (const reviewId of [...this.staleReviews]) {
+        if (!active && appliedReviewId) {
+            this.staleReviews.clear();
+            await this.clearReviewUi();
+            return;
+        }
+        for (const reviewId of [...this.staleReviews.keys()]) {
             // Opening an inactive review later reads its comments afresh.
             if (reviewId !== active?.id) {
                 this.staleReviews.delete(reviewId);
@@ -529,6 +542,7 @@ export class ReviewSession implements vscode.Disposable {
             this.staleReviews.delete(active.id);
             return;
         }
+        const staleVersion = this.staleReviews.get(active.id);
         const generation = this.transitionCoordinator.currentGeneration;
         const inputs = this.transitionCoordinator.captureInputs(
             active.id,
@@ -542,17 +556,28 @@ export class ReviewSession implements vscode.Disposable {
                 && this.transitionCoordinator.inputsAreCurrent(inputs)
                 && this.changedFilesProvider.getDiffPlan() === plan
                 && this.reviewRegistry.getActiveReview()?.id === active.id) {
+                if (plan.kind === 'worktree') {
+                    // Anchors were placed against the files on disk now; make
+                    // open working-tree documents show those same bytes.
+                    this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
+                }
                 this.reviewAnchorResolver.applyPreparedState(comments);
                 this.commentController.loadAllThreads(plan, comments);
-                this.staleReviews.delete(active.id);
+                if (this.staleReviews.get(active.id) === staleVersion) {
+                    this.staleReviews.delete(active.id);
+                } else {
+                    this.scheduleStaleReload(); // a newer change arrived meanwhile
+                }
                 this.refreshCommentUi();
                 return;
             }
         } catch {
-            // A failed read is not a race; retrying would loop. The next
-            // external change or apply of this review reloads it.
-            this.staleReviews.delete(active.id);
-            return;
+            // A failed read is not a race, and retrying it would loop. Drop
+            // only the change it attempted; a newer notice still reloads.
+            if (this.staleReviews.get(active.id) === staleVersion) {
+                this.staleReviews.delete(active.id);
+                return;
+            }
         } finally {
             this.staleReloadRunning = false;
         }

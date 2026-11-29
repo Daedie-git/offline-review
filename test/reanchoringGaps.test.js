@@ -1121,14 +1121,19 @@ function staleReloadSession(activeReview) {
     const plan = { kind: 'git-branch', reviewId: activeReview.id };
     const state = {
         active: activeReview, plan, applied: [], loaded: [], prepares: 0,
-        nextPrepare: undefined, revision: 0,
+        nextPrepare: undefined, revision: 0, deletedOnDisk: false, cleared: 0, contentRefreshes: [],
     };
     const transitionCoordinator = new ReviewTransitionCoordinator({
         getReviewRevision: () => state.revision,
     });
     const session = new ReviewSession({
-        gitService: {},
-        reviewRegistry: { getActiveReview: () => state.active },
+        gitService: { getCurrentBranch: async () => 'feature' },
+        reviewRegistry: {
+            getActiveReview: () => state.active,
+            getActiveMode: () => 'branch',
+            reloadFromDisk() { if (state.deletedOnDisk) { state.active = undefined; } },
+            deactivateReview() {},
+        },
         storageService: {},
         transitionCoordinator,
         reviewAnchorResolver: {
@@ -1137,18 +1142,23 @@ function staleReloadSession(activeReview) {
                 return state.nextPrepare ? state.nextPrepare() : Promise.resolve({ prepared: state.prepares });
             },
             applyPreparedState: comments => state.applied.push(comments),
+            clear() {},
         },
         changedFilesProvider: {
             getDiffPlan: () => state.plan,
             getPreparedState: () => state.plan && { plan: state.plan, files: [] },
             fireChange() {},
+            clear() { state.cleared++; state.plan = undefined; },
         },
-        commentController: { loadAllThreads: (appliedPlan) => state.loaded.push(appliedPlan) },
-        branchSelectorProvider: {},
-        reviewsProvider: {},
+        commentController: {
+            loadAllThreads: (appliedPlan) => { if (appliedPlan) { state.loaded.push(appliedPlan); } },
+            setReviewableFiles() {},
+        },
+        branchSelectorProvider: { setReviewState() {} },
+        reviewsProvider: { refresh() {} },
         reviewCommentsProvider: { refresh() {} },
         fileDecorationProvider: { refresh() {} },
-        gitFileContentProvider: {},
+        gitFileContentProvider: { refreshAllWorkingTree: root => state.contentRefreshes.push(root) },
     });
     return { session, state, transitionCoordinator };
 }
@@ -1262,5 +1272,43 @@ test('a stale reload whose read fails does not retry in a loop', async () => {
     session.markCommentsStale('review-a');
     await new Promise(resolve => setTimeout(resolve, 450));
     assert.equal(state.prepares, 1);
+    session.dispose();
+});
+
+test('a stale reload for a review another window deleted retires its comment UI', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a' });
+    state.deletedOnDisk = true;
+    session.markCommentsStale('review-a');
+    await ticks();
+    assert.equal(state.cleared, 1);
+    assert.equal(state.applied.length, 0);
+    session.dispose();
+});
+
+test('an in-place reload of an uncommitted review refreshes open working-tree documents', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a' });
+    state.plan = { kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload' };
+    session.markCommentsStale('review-a');
+    await ticks();
+    assert.equal(state.applied.length, 1);
+    assert.deepEqual(state.contentRefreshes, ['/tmp/offline-review-stale-reload']);
+    session.dispose();
+});
+
+test('a failed stale read keeps a newer notice that arrived while it ran', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a' });
+    let fail;
+    state.nextPrepare = () => new Promise((_resolve, reject) => { fail = () => reject(new Error('EIO')); });
+    session.markCommentsStale('review-a');
+    await ticks();
+    session.markCommentsStale('review-a'); // a second external reply
+    state.nextPrepare = undefined;
+    fail();
+    await new Promise(resolve => setTimeout(resolve, 230));
+    assert.equal(state.prepares, 2);
+    assert.equal(state.applied.length, 1);
     session.dispose();
 });

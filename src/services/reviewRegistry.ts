@@ -367,6 +367,19 @@ export class ReviewRegistry {
         });
     }
 
+    /**
+     * Re-read the saved reviews another window may have changed. This
+     * window's active review pointer is kept; if that review was deleted,
+     * getActiveReview() returns undefined from now on.
+     */
+    reloadFromDisk(): void {
+        const before = JSON.stringify(this.registry.reviews);
+        this.loadRegistry();
+        if (JSON.stringify(this.registry.reviews) !== before) {
+            this._onDidChange.fire();
+        }
+    }
+
     /** No registry existed when the workspace opened and no review was made since. */
     isFirstUse(): boolean {
         return !this.registryExistedAtLoad && this.listReviews().length === 0;
