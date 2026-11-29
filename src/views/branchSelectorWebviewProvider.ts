@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { GitService } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
 import { GitWorktreeInfo, Review, ReviewMode } from '../types';
+import { errorMessage } from '../util/guards';
 import { getNonce } from './webviewNonce';
 
 interface BranchSelection {
