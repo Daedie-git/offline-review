@@ -145,6 +145,38 @@ for (const samePath of [false, true]) {
     });
 }
 
+test('a superseded worktree scan stops after the current stat batch', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    await seedRegistry(t, repo).review();
+    await ui.activate();
+    for (let index = 0; index < 34; index++) repo.write(`asset-${index}`, 'asset');
+    const reading = gate();
+    const stat = fs.promises.lstat;
+    let calls = 0;
+    t.mock.method(fs.promises, 'lstat', async function (file, ...args) {
+        if (typeof file === 'string' && file.startsWith(path.join(repo.root, 'asset-'))) {
+            calls++;
+            await reading.wait();
+        }
+        return stat.call(this, file, ...args);
+    });
+    const started = observe(t, 'git/gitService', 'GitService', 'getChangedFiles')();
+    const choosing = ui.command('reviewUncommitted');
+    const scan = await started;
+    const settled = scan.result.then(() => undefined, error => error);
+    await reading.entered;
+    try {
+        assert.equal(await ui.command('reviewActiveBranch'), 'applied');
+        assert.equal(await choosing, 'superseded');
+    } finally {
+        reading.release();
+    }
+    const error = await settled;
+    assert.equal(calls, 16);
+    assert.equal(error?.name, 'AbortError');
+});
+
 test('a moved HEAD triggers one changed-files scan, not a redundant comparison scan', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);

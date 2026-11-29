@@ -28,6 +28,11 @@ interface DocumentStamp {
     readonly version?: number;
 }
 
+interface TrackedDocument {
+    revision: number;
+    reads: number;
+}
+
 interface WorktreeRead {
     readonly stamp?: DocumentStamp;
     readonly lines?: readonly string[];
@@ -44,7 +49,9 @@ export class ReviewAnchorResolver {
     private appliedFiles: readonly FileChange[] = [];
     private readonly preparedFiles = new WeakMap<PreparedReviewCommentState, readonly FileChange[]>();
     private readonly worktreeAnchors = new WeakMap<ReviewThreadProjection, ProjectedWorktreeAnchor>();
-    private readonly documentRevisions = new Map<string, number>();
+    private documentRevision = 0;
+    private readonly documentRevisions = new Map<string, TrackedDocument>();
+    private activeDocumentUris = new Set<string>();
     private readonly closedDocuments = new WeakSet<vscode.TextDocument>();
     private readonly projectionChanged = new vscode.EventEmitter<void>();
     readonly onDidChangeProjection = this.projectionChanged.event;
@@ -89,18 +96,21 @@ export class ReviewAnchorResolver {
             return pending;
         };
 
+        const openUris = new Set(this.openDocuments().keys());
         const worktreeReads = new Map<string, Promise<WorktreeRead>>();
         const worktreeRead = (candidate: Candidate, filePath: string) => {
             let pending = worktreeReads.get(candidate.uri);
             if (!pending) {
-                const { stamp, document } = this.documentInput(candidate.uri);
-                // An open document supplies its current text synchronously at publication;
-                // do not keep a copy of its text or lines in async preparation.
-                pending = document
-                    ? Promise.resolve({})
-                    : read(candidate.document, filePath).then(result => ({
+                // Open documents supply their current text synchronously at publication.
+                if (openUris.has(candidate.uri)) {
+                    pending = Promise.resolve({});
+                } else {
+                    const release = this.retainDocumentRead(candidate.uri);
+                    const stamp = this.documentStamp(candidate.uri);
+                    pending = Promise.resolve().then(() => read(candidate.document, filePath)).then(result => ({
                         stamp, lines: result.status === 'available' ? splitExactLines(result.content) : undefined,
-                    }));
+                    })).finally(release);
+                }
                 worktreeReads.set(candidate.uri, pending);
             }
             return pending;
@@ -133,10 +143,13 @@ export class ReviewAnchorResolver {
         if (parseDiffDocumentUri(document.uri)?.document.kind !== 'worktree') return;
         const uri = document.uri.toString();
         if (closed) this.closedDocuments.add(document);
-        this.documentRevisions.set(uri, (this.documentRevisions.get(uri) ?? 0) + 1);
+        else this.closedDocuments.delete(document); // A language change can reopen the same object.
+        const revision = ++this.documentRevision;
+        const tracked = this.documentRevisions.get(uri);
+        if (tracked) tracked.revision = revision;
         const state = this.appliedState;
-        if (state?.projections.some(projection => projection.currentPlanUri === uri && this.worktreeAnchors.has(projection))) {
-            this.publish(state, closed ? undefined : document);
+        if (state && this.activeDocumentUris.has(uri)) {
+            this.publish(state, { uri, document: closed ? this.openDocuments().get(uri) : document });
             this.projectionChanged.fire();
         }
     }
@@ -151,10 +164,10 @@ export class ReviewAnchorResolver {
         if (created) {
             let projection = created;
             if (created.thread.target.kind === 'worktree' && created.currentPlanUri) {
-                const { document, stamp } = this.documentInput(created.currentPlanUri);
                 const anchor = { base: unavailableProjection(created), sourceAnchor: created.thread.sourceAnchor };
-                if (document) projection = this.projectWorktree(anchor, stamp, splitExactLines(document.getText()));
-                else this.worktreeAnchors.set(created, { anchor, stamp });
+                // A composer can outlive its document. Let publication use the live text
+                // or, if closed, leave the placement unavailable until disk resolves it.
+                projection = this.projectWorktree(anchor);
             }
             known.set(created.thread.id, projection);
         }
@@ -190,6 +203,7 @@ export class ReviewAnchorResolver {
     clear(): void {
         this.appliedState = undefined;
         this.appliedFiles = [];
+        this.trackActiveDocuments(new Set());
     }
 
     dispose(): void {
@@ -198,10 +212,41 @@ export class ReviewAnchorResolver {
         this.projectionChanged.dispose();
     }
 
-    private documentInput(uri: string, observed?: vscode.TextDocument): { stamp: DocumentStamp; document?: vscode.TextDocument } {
-        const document = observed?.uri.toString() === uri ? observed : vscode.workspace.textDocuments.find(candidate =>
-            !this.closedDocuments.has(candidate) && candidate.uri.toString() === uri);
-        return { stamp: { revision: this.documentRevisions.get(uri) ?? 0, version: document ? document.version ?? 0 : undefined }, document };
+    private openDocuments(): Map<string, vscode.TextDocument> {
+        return new Map(vscode.workspace.textDocuments.filter(document =>
+            document.uri.scheme === 'git-local-review' && !this.closedDocuments.has(document)
+        ).map(document => [document.uri.toString(), document]));
+    }
+
+    private documentStamp(uri: string, document?: vscode.TextDocument): DocumentStamp {
+        // A prepared result may outlive its disk read. If its URI retired,
+        // compare against the global revision to conservatively reject old data.
+        return { revision: this.documentRevisions.get(uri)?.revision ?? this.documentRevision, version: document?.version };
+    }
+
+    private trackDocument(uri: string): TrackedDocument {
+        let tracked = this.documentRevisions.get(uri);
+        if (!tracked) {
+            tracked = { revision: this.documentRevision, reads: 0 };
+            this.documentRevisions.set(uri, tracked);
+        }
+        return tracked;
+    }
+
+    private retainDocumentRead(uri: string): () => void {
+        const tracked = this.trackDocument(uri);
+        tracked.reads++;
+        return () => {
+            if (--tracked.reads === 0 && !this.activeDocumentUris.has(uri)) this.documentRevisions.delete(uri);
+        };
+    }
+
+    private trackActiveDocuments(next: Set<string>): void {
+        for (const uri of this.activeDocumentUris) {
+            if (!next.has(uri) && this.documentRevisions.get(uri)?.reads === 0) this.documentRevisions.delete(uri);
+        }
+        this.activeDocumentUris = next;
+        for (const uri of next) this.trackDocument(uri);
     }
 
     private projectWorktree(
@@ -222,38 +267,49 @@ export class ReviewAnchorResolver {
     }
 
     /** Publication is synchronous for open documents; stale disk results never get displayed. */
-    private publish(state: PreparedReviewCommentState, observed?: vscode.TextDocument): PreparedReviewCommentState {
-        const inputs = new Map<string, ReturnType<ReviewAnchorResolver['documentInput']> & { lines?: readonly string[] }>();
-        const stale = new Map<string, string>();
+    private publish(
+        state: PreparedReviewCommentState, observed?: { uri: string; document?: vscode.TextDocument }
+    ): PreparedReviewCommentState {
+        let documents: Map<string, vscode.TextDocument> | undefined;
+        if (!observed) {
+            this.trackActiveDocuments(new Set(state.projections.flatMap(projection =>
+                projection.currentPlanUri && this.worktreeAnchors.has(projection) ? [projection.currentPlanUri] : [])));
+            if (this.activeDocumentUris.size) documents = this.openDocuments();
+        }
+        const inputs = new Map<string, { stamp: DocumentStamp; document?: vscode.TextDocument; lines?: readonly string[] }>();
+        const stale = new Map<string, { filePath: string; stamp: DocumentStamp }>();
         const projections = state.projections.map(projection => {
             const source = this.worktreeAnchors.get(projection);
             const uri = projection.currentPlanUri;
-            if (!source || !uri) return projection;
+            if (!source || !uri || (observed && uri !== observed.uri)) return projection;
             let input = inputs.get(uri);
             if (!input) {
-                input = this.documentInput(uri, observed);
+                const document = observed ? observed.document : documents?.get(uri);
+                input = { document, stamp: this.documentStamp(uri, document) };
                 inputs.set(uri, input);
             }
             if (sameStamp(source.stamp, input.stamp)) return projection;
             if (input.document) input.lines ??= splitExactLines(input.document.getText());
-            if (!input.document) stale.set(uri, projection.thread.filePath);
+            if (!input.document) stale.set(uri, { filePath: projection.thread.filePath, stamp: input.stamp });
             return this.projectWorktree(source.anchor, input.stamp, input.lines, !input.document);
         });
         const applied = projections.some((projection, index) => projection !== state.projections[index])
             ? freezeState(state.plan, projections) : state;
         this.appliedState = applied;
         if (applied.plan.kind === 'worktree') {
-            for (const [uri, filePath] of stale) void this.refreshClosedDocument(applied.plan, uri, filePath);
+            for (const [uri, { filePath, stamp }] of stale) void this.refreshClosedDocument(applied.plan, uri, filePath, stamp);
         }
         return applied;
     }
 
-    private async refreshClosedDocument(plan: Extract<DiffPlan, { kind: 'worktree' }>, uri: string, filePath: string): Promise<void> {
-        const { stamp } = this.documentInput(uri);
+    private async refreshClosedDocument(
+        plan: Extract<DiffPlan, { kind: 'worktree' }>, uri: string, filePath: string, stamp: DocumentStamp
+    ): Promise<void> {
+        const release = this.retainDocumentRead(uri);
         try {
             const result = await this.gitService.getFileContentResult(plan.right, filePath);
             const current = this.appliedState;
-            if (current?.plan !== plan || !sameStamp(stamp, this.documentInput(uri).stamp)) return;
+            if (current?.plan !== plan || !sameStamp(stamp, this.documentStamp(uri))) return;
             const lines = result.status === 'available' ? splitExactLines(result.content) : undefined;
             let changed = false;
             const projections = current.projections.map(projection => {
@@ -268,6 +324,8 @@ export class ReviewAnchorResolver {
             }
         } catch {
             // Leave the anchor unavailable if this disk read fails.
+        } finally {
+            release();
         }
     }
 

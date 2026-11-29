@@ -214,7 +214,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
      * Resolve and query a review without changing visible provider state. This is
      * the async half used by an extension coordinator before an atomic apply.
      */
-    async prepareRefresh(input: Review | DiffPlan): Promise<PreparedDiffState> {
+    async prepareRefresh(input: Review | DiffPlan, signal?: AbortSignal): Promise<PreparedDiffState> {
         const plan = isDiffPlan(input)
             ? freezeDiffPlan(input)
             : await this.gitService.prepareDiffPlan(input);
@@ -222,7 +222,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
             ? this.reviewRegistry.listReviews().find(candidate => candidate.id === plan.reviewId)
             : input;
         const [files, commits] = await Promise.all([
-            this.gitService.getChangedFiles(plan),
+            this.gitService.getChangedFiles(plan, signal),
             this.gitService.getCommitsForDiff(plan),
         ]);
 

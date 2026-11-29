@@ -271,7 +271,7 @@ export class ReviewSession implements vscode.Disposable {
                 const notice = this.refsNotice;
                 const current = this.gitService.getCurrentBranch();
                 const [prepared, currentBranch] = await Promise.all([
-                    this.changedFilesProvider.prepareRefresh(review),
+                    this.changedFilesProvider.prepareRefresh(review, work.signal),
                     review.mode === 'branch' ? current.catch(() => undefined) : current,
                 ]);
                 if (!work.current) return undefined;
@@ -681,7 +681,7 @@ export class ReviewSession implements vscode.Disposable {
     ): Promise<boolean> {
         let fresh: PreparedDiffState;
         try {
-            fresh = await this.changedFilesProvider.prepareRefresh(active);
+            fresh = await this.changedFilesProvider.prepareRefresh(active, work.signal);
         } catch {
             // The file list cannot be checked right now (say, a locked Git
             // index). A comment reload may still use the known files while
@@ -692,7 +692,7 @@ export class ReviewSession implements vscode.Disposable {
         // JSON keeps paths containing separators distinct; the plain sort
         // compares code units, so distinct Unicode spellings stay distinct.
         const key = (list: PreparedDiffState['files']): string => list
-            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath, file.contentHash ?? null]))
+            .map(file => JSON.stringify([file.status, file.oldFilePath ?? null, file.filePath, file.worktreeFingerprint ?? null]))
             .sort()
             .join('\n');
         return fresh.plan.kind === 'worktree'
@@ -771,7 +771,7 @@ export class ReviewSession implements vscode.Disposable {
                 return 'failed';
             }
             try {
-                const prepared = await this.changedFilesProvider.prepareRefresh({ ...this.comparisonReview, reviewedFiles: [] });
+                const prepared = await this.changedFilesProvider.prepareRefresh({ ...this.comparisonReview, reviewedFiles: [] }, work.signal);
                 if (!work.current) return 'superseded';
                 this.changedFilesProvider.applyPreparedState(prepared);
                 return 'applied';

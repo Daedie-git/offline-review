@@ -296,6 +296,113 @@ test('thread expansion survives an in-place reload and a replacement plan URI', 
     assert.equal(displayed().collapsibleState, Collapsed);
 });
 
+test('a reply keeps an unfinished edit in another thread', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry, review } = seedRegistry(t, repo);
+    const saved = await review();
+    const { StorageService } = built('storage/storageService');
+    const storage = new StorageService(registry);
+    const add = body => storage.addThread(saved.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt' },
+        'feature.txt', 0, 0, body, 'Reviewer', 'feature.txt');
+    const editing = add('initial');
+    const replying = add('sibling');
+    await ui.activate();
+    const visible = id => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed && thread.__threadData.threadId === id);
+    const draft = visible(editing.id).comments[0];
+    await ui.command('editComment', draft);
+    draft.body = new ui.vscode.MarkdownString('unfinished');
+    await ui.command('replyComment', { thread: visible(replying.id), text: 'local reply' });
+    assert.equal(visible(editing.id).comments[0], draft);
+    assert.equal(draft.mode, ui.vscode.CommentMode.Editing);
+    assert.equal(draft.body.value, 'unfinished');
+    assert.equal(storage.loadCommentsForReview(saved.id).threads[0].comments[0].body, 'initial');
+
+    // A real persisted edit from another window must still replace the old comment.
+    const commentId = storage.loadCommentsForReview(saved.id).threads[0].comments[0].id;
+    storage.editComment(saved.id, editing.id, commentId, 'foreign edit');
+    await ui.command('replyComment', { thread: visible(replying.id), text: 'another reply' });
+    assert.equal(visible(editing.id).comments[0].body.value, 'foreign edit');
+});
+
+async function openWorktreeComment(t) {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    repo.write('draft.txt', 'number one\n');
+    await ui.activate();
+    await ui.command('reviewUncommitted');
+    const { registry } = seedRegistry(t, repo);
+    const { StorageService } = built('storage/storageService');
+    const storage = new StorageService(registry);
+    const saved = worktreeThread(storage, ui.provider.getDiffPlan(), 'draft.txt');
+    await ui.command('refreshFiles');
+    const uri = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'draft.txt').rightUri;
+    const document = await ui.openVirtualDocument(uri);
+    return { repo, ui, document, saved, resolver: (await restoring).receiver.reviewAnchorResolver };
+}
+
+test('a reply still uses the editor after a language change reopens the same document', async t => {
+    const { ui, document } = await openWorktreeComment(t);
+    ui.editVirtualDocument(document, 'inserted\nnumber one\n');
+    const closing = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument')();
+    ui.closeVirtualDocument(document);
+    ui.reopenVirtualDocument(document);
+    await (await closing).result;
+    const visible = () => ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
+    assert.equal(visible().range.start.line, 1);
+    await ui.command('replyComment', { thread: visible(), text: 'local reply' });
+    assert.equal(visible()?.range.start.line, 1);
+    assert.equal(visible().comments.at(-1).body.value, 'local reply');
+});
+
+test('switching plans retires the closed URI stamp once its disk read settles', async t => {
+    const { ui, document, resolver } = await openWorktreeComment(t);
+    const reading = gate();
+    const git = built('git/gitService').GitService.prototype;
+    const original = git.getFileContentResult;
+    t.mock.method(git, 'getFileContentResult', async function (target, ...args) {
+        if (target.kind === 'worktree') await reading.wait();
+        return original.call(this, target, ...args);
+    });
+    const closing = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument')();
+    ui.closeVirtualDocument(document);
+    await reading.entered;
+    try {
+        assert.equal(await ui.command('reviewActiveBranch'), 'applied');
+        assert.equal(resolver.documentRevisions.size, 1, 'the in-flight read still owns its stamp');
+    } finally {
+        reading.release();
+    }
+    await (await closing).result;
+    assert.equal(resolver.documentRevisions.size, 0);
+});
+
+test('a suggestion submitted after close resolves against disk before showing an anchor', async t => {
+    const { ui, document, saved, resolver } = await openWorktreeComment(t);
+    ui.editVirtualDocument(document, 'inserted\nnumber one\n');
+    const draft = { uri: document.uri, range: new ui.vscode.Range(1, 0, 1, 0), comments: [], dispose() {} };
+    const composer = gate();
+    t.mock.method(built('views/suggestChangePanel').SuggestChangePanel, 'show', async () => {
+        await composer.wait();
+        return 'late suggestion';
+    });
+    const composing = ui.command('suggestChange', { thread: draft, text: '' });
+    await composer.entered;
+    const close = observe(t, 'comments/reviewAnchorResolver', 'ReviewAnchorResolver', 'refreshClosedDocument');
+    const closing = close();
+    ui.closeVirtualDocument(document);
+    await (await closing).result;
+    const newProjection = () => resolver.getAppliedState().projections.find(projection => projection.thread.id !== saved.id);
+    const locating = close();
+    composer.release();
+    await composing;
+    assert.notEqual(newProjection().effectiveStartLine, 1, 'must not publish the old editor line');
+    await (await locating).result;
+    assert.equal(newProjection().effectiveStartLine, 0);
+    assert.equal(newProjection().thread.sourceAnchor, 'number one');
+});
+
 test('a failed Clear unlocks watcher reload after the registry recovers', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);

@@ -781,9 +781,11 @@ export class GitService {
         });
     }
 
-    async getChangedFiles(plan: DiffPlan): Promise<FileChange[]> {
+    async getChangedFiles(plan: DiffPlan, signal?: AbortSignal): Promise<FileChange[]> {
+        signal?.throwIfAborted();
         this.assertValidPlan(plan);
         await this.requireLinkedWorktreeRoot(plan.worktreeRoot);
+        signal?.throwIfAborted();
         const output = plan.kind === 'branch'
             ? await this.execGit([
                 'diff',
@@ -805,6 +807,7 @@ export class GitService {
                 '--',
             ], DEFAULT_GIT_TIMEOUT, plan.worktreeRoot);
 
+        signal?.throwIfAborted();
         // Review metadata is implementation state, never user-authored review
         // content—even when the host repository does not ignore these paths.
         const files = parseNameStatus(output).filter(change =>
@@ -826,21 +829,21 @@ export class GitService {
                     seen.add(filePath);
                 }
             }
-            // Bound the number of open files while hashing large changesets.
             for (let index = 0; index < files.length; index += 16) {
+                signal?.throwIfAborted();
                 await Promise.all(files.slice(index, index + 16).map(async file => {
-                    if (file.status !== 'deleted') {
-                        file.contentHash = await this.readWorkingTreePath(plan.worktreeRoot, file.filePath,
-                            async realFile => {
-                                const hash = crypto.createHash('sha256').update('file\0');
-                                for await (const bytes of fs.createReadStream(realFile)) hash.update(bytes);
-                                return hash.digest('hex');
-                            }, async symlink => crypto.createHash('sha256').update('symlink\0')
-                                .update(await fs.promises.readlink(symlink, 'buffer')).digest('hex'));
+                    if (file.status === 'deleted' || !isSafeRelativeGitPath(file.filePath)) return;
+                    try {
+                        // Detect rewrites even when Git's path and status are unchanged. No file bytes are read.
+                        const stat = await fs.promises.lstat(path.join(plan.worktreeRoot, file.filePath), { bigint: true });
+                        file.worktreeFingerprint = `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
+                    } catch {
+                        // A concurrently removed or unreadable target has no fingerprint.
                     }
                 }));
             }
         }
+        signal?.throwIfAborted();
         return files;
     }
 

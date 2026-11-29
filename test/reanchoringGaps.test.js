@@ -141,6 +141,7 @@ test('review creation reuses exact open documents, falls back once, and shares c
     vscode.workspace.textDocuments = [textDocument];
     vscode.workspace.openTextDocument = async () => {
         openCalls++;
+        vscode.workspace.textDocuments.push(textDocument);
         return textDocument;
     };
     await controller.createThread(

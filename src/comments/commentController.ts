@@ -274,8 +274,12 @@ export class ReviewCommentController {
             const projection = projectionForNewThread(plan, savedThread, uri, side);
             const key = threadKey(savedThread.id, uri);
             if (existingThread) {
-                this.populateThread(existingThread as ManagedCommentThread, plan.reviewId, savedThread, key);
-                existingThread.range = new vscode.Range(range.start.line, 0, range.end.line, 0);
+                if (target.kind === 'worktree' && this.anchorResolver && !findOpenDocument(uri)) {
+                    existingThread.dispose();
+                } else {
+                    this.populateThread(existingThread as ManagedCommentThread, plan.reviewId, savedThread, key);
+                    existingThread.range = new vscode.Range(range.start.line, 0, range.end.line, 0);
+                }
             } else if (!this.anchorResolver) {
                 this.createVscodeThread(plan.reviewId, uri, projection, key);
             }
@@ -336,8 +340,7 @@ export class ReviewCommentController {
         const existing = this.threads.get(key);
         if (existing) {
             if (existing.__savedThread !== savedThread) {
-                existing.comments = this.toVscodeComments(reviewId, savedThread);
-                existing.__savedThread = savedThread;
+                this.reconcileComments(existing, reviewId, savedThread);
             }
             existing.range = new vscode.Range(startLine, 0, endLine, 0);
             this.applyThreadState(existing, savedThread);
@@ -372,6 +375,19 @@ export class ReviewCommentController {
             : vscode.CommentThreadState.Unresolved;
         thread.label = resolved ? 'Resolved' : undefined;
         thread.contextValue = resolved ? 'resolved' : 'unresolved';
+    }
+
+    private reconcileComments(thread: ManagedCommentThread, reviewId: string, saved: ReviewThread): void {
+        const previous = new Map(thread.__savedThread?.comments.map(comment => [comment.id, comment]));
+        const rendered = new Map(thread.comments.map(comment => [this.resolveCommentIdentity(comment, thread.__threadData)?.commentId, comment]));
+        thread.comments = saved.comments.map(comment => {
+            const old = previous.get(comment.id);
+            const existing = rendered.get(comment.id);
+            // Compare persisted values, not the editor's possibly unsubmitted body.
+            return existing && old?.body === comment.body && old.author === comment.author && old.timestamp === comment.timestamp
+                ? existing : this.toVscodeComment(reviewId, saved.id, comment);
+        });
+        thread.__savedThread = saved;
     }
 
     private toVscodeComments(reviewId: string, thread: ReviewThread): vscode.Comment[] {
@@ -510,6 +526,11 @@ export class ReviewCommentController {
         ), { thread })) {
             throw new Error('Could not save the edited comment');
         }
+        // A same-body save may have retained the comment object.
+        if (thread.comments.includes(comment)) {
+            comment.mode = vscode.CommentMode.Preview;
+            thread.comments = [...thread.comments];
+        }
     }
 
     /** Reload thread comments from storage, discarding in-progress edit UI state. */
@@ -524,6 +545,7 @@ export class ReviewCommentController {
             .find(candidate => candidate.id === threadData.threadId);
         if (refreshed) {
             thread.comments = this.toVscodeComments(threadData.reviewId, refreshed);
+            managed.__savedThread = refreshed;
         }
     }
 

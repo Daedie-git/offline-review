@@ -225,6 +225,10 @@ function editor(t, repo, { late = false } = {}) {
             setDocumentText(document, text);
             edits.fire({ document, contentChanges: [{ text }] });
         },
+        reopenVirtualDocument(document) {
+            vscode.workspace.textDocuments.push(document);
+            opens.fire(document);
+        },
         closeVirtualDocument(document) {
             vscode.workspace.textDocuments = vscode.workspace.textDocuments.filter(candidate => candidate !== document);
             closes.fire(document);

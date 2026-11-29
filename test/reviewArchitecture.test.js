@@ -1696,10 +1696,14 @@ test('review comment mutations on a stale thread throw instead of silently doing
     }]));
     controller.setReviewableFiles(['file.txt']);
     controller.loadAllThreads(plan);
-    vscode.workspace.openTextDocument = async uri => ({
-        uri, lineCount: 1,
-        lineAt() { return { text: 'line', range: { end: { character: 4 } } }; },
-    });
+    vscode.workspace.openTextDocument = async uri => {
+        const document = {
+            uri, version: 1, lineCount: 1, getText: () => 'line',
+            lineAt() { return { text: 'line', range: { end: { character: 4 } } }; },
+        };
+        vscode.workspace.textDocuments.push(document);
+        return document;
+    };
     const uri = getDiffDocumentUri(plan.right, 'file.txt', 'modified', review.id, workspace);
     await controller.createThread(uri, new vscode.Range(0, 0, 0, 0), 'body', 'file.txt');
     const thread = vscode.__createdCommentThreads.at(-1);
