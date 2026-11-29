@@ -108,6 +108,9 @@ export class ReviewSession implements vscode.Disposable {
     private refsCheckRunning = false;
     /** Counts notices that trigger background follows (saves, repository state). */
     private followNotices = 0;
+    /** Oldest notice a queued refs / save follow stands for. */
+    private refsPendingNotice: number | undefined;
+    private readonly savePendingNotices = new Map<string, number>();
     /** Comparisons deleted while background follows were pending. */
     /**
      * Comparisons deleted while background follows were pending, keyed by
@@ -142,7 +145,6 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Start an explicit request without giving callers control of its ownership. */
     private request(task: (work: Work) => Promise<RequestResult>, intent?: Intent): Promise<RequestResult> {
-        this.deletedComparisons.clear(); // an explicit request may reopen anything
         return this.scheduler.run(intent, async work => {
             const result = await task(work);
             if (intent && work.current && result === 'applied') this.scheduler.discard(CHECKOUT);
@@ -201,18 +203,23 @@ export class ReviewSession implements vscode.Disposable {
         const unchanged = (): boolean =>
             this.deletedComparisons.get(identity) === entry && this.followNotices === entry.notice;
         let branch: string | undefined;
-        let head: string;
         try {
             branch = await this.gitService.getCurrentBranch();
-            head = await this.gitService.getCommitHash('HEAD', entry.root);
         } catch {
-            return; // unresolved: it keeps excluding only the follows pending at deletion
+            return; // unresolved: the follow pending at deletion pins it
         }
         if (!unchanged()) return;
         if (branch !== review.branch) {
-            this.deletedComparisons.delete(identity);
+            this.deletedComparisons.delete(identity); // another branch: nothing to exclude
             return;
         }
+        let head: string;
+        try {
+            head = await this.gitService.getCommitHash('HEAD', entry.root);
+        } catch {
+            return;
+        }
+        if (!unchanged() || entry.resolved) return;
         entry.head = head;
         entry.resolved = true;
     }
@@ -753,9 +760,13 @@ export class ReviewSession implements vscode.Disposable {
             REFS_CHECK_DEBOUNCE_MS,
             this.refsPendingSince + REFS_CHECK_MAX_WAIT_MS - now
         ));
-        const notice = this.followNotices;
+        // A coalesced follow keeps the oldest notice it stands for, so one that
+        // was pending at a deletion is still recognised as such.
+        this.refsPendingNotice ??= this.followNotices;
+        const notice = this.refsPendingNotice;
         void this.scheduler.enqueue('refs', async work => {
             this.refsPendingSince = undefined;
+            this.refsPendingNotice = undefined;
             this.refsCheckRunning = true;
             try {
                 return await this.refreshMovedBranchReview(work, notice);
@@ -858,8 +869,11 @@ export class ReviewSession implements vscode.Disposable {
                 this.gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
             }
         }
-        const notice = ++this.followNotices;
+        ++this.followNotices;
+        const notice = this.savePendingNotices.get(selectedWorktreeRoot) ?? this.followNotices;
+        this.savePendingNotices.set(selectedWorktreeRoot, notice);
         void this.scheduler.enqueue(`save:${selectedWorktreeRoot}`, async work => {
+            this.savePendingNotices.delete(selectedWorktreeRoot);
             const current = this.reviewRegistry.getActiveReview();
             if (current?.mode !== 'uncommitted' || current.id !== active.id
                 || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'applied';
@@ -924,15 +938,20 @@ export class ReviewSession implements vscode.Disposable {
         this.expireExclusions(root, branch);
         const entry = this.deletedComparisons.get(comparisonIdentity(branch));
         if (!entry || entry.root !== root) return false;
-        // Not yet known what was checked out at deletion: exclude only the
-        // follows that were already pending then. A later one may be a new
-        // checkout, which the deletion must not suppress.
-        if (!entry.resolved) return notice <= entry.notice;
         let head: string;
         try {
             head = await this.gitService.getCommitHash('HEAD', root);
         } catch {
             return true; // unknown: keep honouring the deletion
+        }
+        if (!entry.resolved) {
+            // Not yet known what was checked out at deletion. A follow that
+            // was pending then sees that checkout: it pins the premise. A
+            // newer one may be a new checkout, which must not be suppressed.
+            if (notice > entry.notice) return false;
+            entry.head = head;
+            entry.resolved = true;
+            return true;
         }
         if (entry.head === head) return true;
         this.deletedComparisons.delete(comparisonIdentity(branch)); // HEAD moved: a new premise
