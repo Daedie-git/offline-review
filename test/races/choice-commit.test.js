@@ -417,8 +417,18 @@ for (const changed of [false, true]) {
         assert.notEqual(current, oldItem.diffPlan);
         assert.equal(current.reviewId, oldItem.diffPlan.reviewId);
         assert.equal(current.targetCommit === oldItem.diffPlan.targetCommit, !changed);
+        let treeChanges = 0;
+        const listener = ui.provider.onDidChangeTreeData(() => { treeChanges++; });
         ui.check(oldItem);
+        listener.dispose();
         assert.deepEqual(repo.registry().reviews.find(review => review.id === before.id).reviewedFiles ?? [], changed ? [] : [path]);
+        if (!changed) {
+            assert.ok(treeChanges > 0, 'the tree is told to redraw');
+            const [files] = ui.provider.getChildren();
+            const visible = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === path);
+            assert.ok(files && visible);
+            assert.equal(visible.checkboxState, ui.vscode.TreeItemCheckboxState.Checked, 'the visible row shows the check');
+        }
     });
 }
 
