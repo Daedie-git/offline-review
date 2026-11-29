@@ -92,6 +92,7 @@ export function registerReviewCommands({
                         const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
                         if (!mutate(() => reviewRegistry.deleteReview(review.id))) return 'failed';
                         if (wasActive) return session.clearReviewUi(work, true);
+                        session.reviewDeleted(review);
                         reviewsProvider.refresh();
                         reviewCommentsProvider.refresh();
                         fileDecorationProvider.refresh();

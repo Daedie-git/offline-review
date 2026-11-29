@@ -526,8 +526,11 @@ export class GitService {
                 root
             )).trim();
             return branch || undefined;
-        } catch {
-            return undefined;
+        } catch (error: unknown) {
+            // symbolic-ref --quiet exits 1 for a detached HEAD, not for a
+            // repository/process failure. Only a confirmed detach is empty.
+            if (typeof error === 'object' && error !== null && 'code' in error && error.code === 1) return undefined;
+            throw error;
         }
     }
 
@@ -1019,7 +1022,7 @@ export class GitService {
                 env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
             }, (error, stdout, stderr) => {
                 if (error) {
-                    reject(new Error(stderr || error.message));
+                    reject(Object.assign(new Error(stderr || error.message), { code: error.code }));
                 } else {
                     resolve(stdout);
                 }

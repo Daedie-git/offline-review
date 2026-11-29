@@ -63,12 +63,11 @@ export class RequestScheduler<T> {
         return accepted === true ? this.run(undefined, task) : 'failed';
     }
 
-    run(intent: T | undefined, task: (work: Ownership<T>) => Promise<RequestResult>, replaces?: string): Promise<RequestResult> {
+    run(intent: T | undefined, task: (work: Ownership<T>) => Promise<RequestResult>): Promise<RequestResult> {
         if (this.closed) return Promise.resolve('superseded');
         this.requests.abort();
         this.requests = new AbortController();
         this.active?.revoke();
-        if (replaces !== undefined) this.discard(replaces);
         this.preemptRefresh();
         const work = new Ownership(intent);
         this.active = work;
@@ -119,6 +118,10 @@ export class RequestScheduler<T> {
         }
         this.drain();
         return result;
+    }
+
+    refreshIntent(key: string): T | undefined {
+        return this.queued.get(key)?.intent ?? (this.running?.refresh.key === key ? this.running.work.intent : undefined);
     }
 
     /** Drop an older refresh whose purpose has been replaced. */

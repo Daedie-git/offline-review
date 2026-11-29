@@ -9,6 +9,7 @@ import { ReviewRegistry } from '../services/reviewRegistry';
 import { ReviewInputSnapshot, ReviewTransitionCoordinator } from '../services/reviewTransitionCoordinator';
 import { StorageService } from '../storage/storageService';
 import {
+    BranchDiffPlan,
     DiffPlan,
     formatReviewLabel,
     PreparedDiffState,
@@ -40,7 +41,8 @@ export interface ReviewModeOptions {
 }
 
 type ModeIntent = { kind: 'mode'; mode: ReviewMode; options: ReviewModeOptions };
-type Intent = ModeIntent | { kind: 'saved-branch' } | { kind: 'saved-worktree'; root: string; switchingTo?: string };
+type CheckoutIntent = { kind: 'checkout'; inherited?: ModeIntent; excluded: Set<string> };
+type Intent = ModeIntent | CheckoutIntent | { kind: 'saved-branch' } | { kind: 'saved-worktree'; root: string; switchingTo?: string };
 type Work = Ownership<Intent>;
 const CHECKOUT = 'checkout';
 const HEAD = 'head';
@@ -85,6 +87,7 @@ export class ReviewSession implements vscode.Disposable {
     private readonly gitFileContentProvider: GitFileContentProvider;
 
     private readonly scheduler = new RequestScheduler<Intent>();
+    private refsNotice = 0;
     private comparisonReview: Review | undefined;
     private readonly appliedCommentsRevisions = new Map<string, number>();
 
@@ -110,7 +113,11 @@ export class ReviewSession implements vscode.Disposable {
 
     /** Start an explicit request without giving callers control of its ownership. */
     private request(task: (work: Work) => Promise<RequestResult>, intent?: Intent): Promise<RequestResult> {
-        return this.scheduler.run(intent, task, intent ? CHECKOUT : undefined);
+        return this.scheduler.run(intent, async work => {
+            const result = await task(work);
+            if (intent && work.current && result === 'applied') this.scheduler.discard(CHECKOUT);
+            return result;
+        });
     }
 
     /** A confirmation does not own the session until the user accepts it. */
@@ -119,6 +126,16 @@ export class ReviewSession implements vscode.Disposable {
             async () => await vscode.window.showWarningMessage(prompt, { modal: true }, choice) === choice,
             onConfirm
         );
+    }
+
+    /** Exclude this identity only from checkout work already pending at deletion. */
+    reviewDeleted(review: Review): void {
+        const checkout = this.scheduler.refreshIntent(CHECKOUT);
+        if (checkout?.kind === 'checkout') {
+            checkout.excluded.add(review.mode === 'branch'
+                ? comparisonIdentity(review.targetBranch, review.baseBranch)
+                : comparisonIdentity(review.branch));
+        }
     }
 
     restore(): Promise<RefreshResult> {
@@ -161,12 +178,19 @@ export class ReviewSession implements vscode.Disposable {
         work.targetReviewId = review.id;
         try {
             const prepare = async () => {
+                const notice = this.refsNotice;
                 const [prepared, currentBranch] = await Promise.all([
                     this.changedFilesProvider.prepareRefresh(review),
                     this.gitService.getCurrentBranch(),
                 ]);
                 if (!work.current) return undefined;
                 const preparedComments = await this.reviewAnchorResolver.prepare(prepared.plan, prepared.files);
+                // Repository state also reports status-only events. Check the
+                // actual compared refs before invalidating an in-flight plan.
+                if (work.current && prepared.plan.kind === 'branch' && notice !== this.refsNotice
+                    && await this.branchRefsMoved(prepared.plan) && work.current) {
+                    this.transitionCoordinator.markGitChanged();
+                }
                 return { prepared, currentBranch, preparedComments };
             };
             let guarded;
@@ -340,6 +364,9 @@ export class ReviewSession implements vscode.Disposable {
                     'Offline Review: no primary/base branch found. Fetch remote metadata or select a base branch.'
                 );
                 return 'failed';
+            }
+            if (work.intent?.kind === 'checkout' && work.intent.excluded.has(comparisonIdentity(branch, base))) {
+                return 'superseded';
             }
             const review = base ? await this.getOrCreateBranchReview(base, branch, work)
                 : await this.getOrCreateUncommittedReview(branch, work);
@@ -607,8 +634,9 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     handleRepositoryStateChanged(): void {
-        this.transitionCoordinator.markGitChanged();
+        this.refsNotice++;
         this.scheduler.wake(HEAD);
+        this.scheduler.wake(CHECKOUT);
         void this.scheduler.enqueue('refs', work => this.refreshMovedBranchReview(work), { delay: REFS_CHECK_DEBOUNCE_MS });
     }
 
@@ -616,14 +644,20 @@ export class ReviewSession implements vscode.Disposable {
         const active = this.reviewRegistry.getActiveReview();
         const plan = this.changedFilesProvider.getDiffPlan();
         if (active?.mode !== 'branch' || plan?.kind !== 'branch' || plan.reviewId !== active.id) return 'applied';
+        const moved = await this.branchRefsMoved(plan);
+        if (!this.ownsComparison(work, active, plan)) return 'superseded';
+        if (!moved) return 'applied';
+        this.transitionCoordinator.markGitChanged();
+        return this.prepareAndApply(active, { showError: false, persistSelection: false }, work);
+    }
+
+    private async branchRefsMoved(plan: BranchDiffPlan): Promise<boolean> {
         // A deleted endpoint retains the last applied commit.
         const resolve = (ref: string, applied: string): Promise<string> => this.gitService.getCommitHash(ref).catch(() => applied);
         const [baseCommit, targetCommit] = await Promise.all([
             resolve(plan.baseBranch, plan.baseCommit), resolve(plan.targetBranch, plan.targetCommit),
         ]);
-        if (!this.ownsComparison(work, active, plan)) return 'superseded';
-        return baseCommit !== plan.baseCommit || targetCommit !== plan.targetCommit
-            ? await this.prepareAndApply(active, { showError: false, persistSelection: false }, work) : 'applied';
+        return baseCommit !== plan.baseCommit || targetCommit !== plan.targetCommit;
     }
 
     /** Refresh views that show comment counts after a comment mutation. */
@@ -733,22 +767,31 @@ export class ReviewSession implements vscode.Disposable {
         this.gitFileContentProvider.refreshAllWorkingTree(root);
         const request = this.scheduler.request;
         const ownerIntent = this.scheduler.owner?.intent;
-        const intent = ownerIntent?.kind === 'mode' ? ownerIntent : undefined;
+        const pending = this.scheduler.refreshIntent(CHECKOUT);
+        const intent = ownerIntent?.kind === 'mode' ? ownerIntent
+            : pending?.kind === 'checkout' ? pending.inherited : undefined;
         const ownCheckout = ownerIntent?.kind === 'saved-worktree' && branch && ownerIntent.switchingTo === branch;
-        if (request && (ownerIntent?.kind === 'saved-branch' || ownCheckout)) {
-            if (ownCheckout) this.scheduler.discard(CHECKOUT);
+        if (request && ownerIntent?.kind === 'saved-branch') {
             void this.handleHeadChanged();
             return;
         }
-        this.scheduler.invalidateRefresh({ requeue: !intent });
-        if (request && intent && branch) {
-            void this.requestMode(intent.mode, intent.options);
+        this.scheduler.invalidateRefresh({ requeue: ownerIntent?.kind !== 'mode' });
+        if (request && ownerIntent?.kind === 'mode' && branch) {
+            void this.requestMode(ownerIntent.mode, ownerIntent.options);
             return;
         }
-        if (request && (intent || ownerIntent?.kind === 'saved-worktree')) this.scheduler.revokeRequest();
+        if (request && (ownerIntent?.kind === 'mode'
+            || (ownerIntent?.kind === 'saved-worktree' && !ownCheckout))) this.scheduler.revokeRequest();
+        // Carry first-use ownership before the branch lookup yields to another checkout.
+        const checkout: CheckoutIntent = { kind: 'checkout', inherited: intent, excluded: new Set() };
         void this.scheduler.enqueue(CHECKOUT, async work => {
             if (this.gitService.getSelectedWorktreeRoot() !== root) return 'superseded';
-            const currentBranch = await this.gitService.getCurrentBranch();
+            let currentBranch: string | undefined;
+            try {
+                currentBranch = await this.gitService.getCurrentBranch();
+            } catch {
+                return 'wait';
+            }
             if (!work.current || this.gitService.getSelectedWorktreeRoot() !== root) return 'superseded';
             // A non-mode request may have finished while this checkout waited.
             // Re-read the active review instead of replaying its old mode or clearing a new plan.
@@ -756,7 +799,6 @@ export class ReviewSession implements vscode.Disposable {
             const mode = intent?.mode ?? active?.mode;
             if (currentBranch && mode) {
                 const options = intent?.options ?? { quiet: true };
-                work.intent = { kind: 'mode', mode, options };
                 return this.openMode(mode, options, work);
             }
             if (!active || active.mode === 'uncommitted') {
@@ -767,7 +809,7 @@ export class ReviewSession implements vscode.Disposable {
                 return this.clearReviewUi(work);
             }
             return 'applied';
-        });
+        }, { intent: checkout });
     }
 
     /**
@@ -825,6 +867,10 @@ export class ReviewSession implements vscode.Disposable {
         if (!this.ownsComparison(work, active, plan)) return 'superseded';
         return this.prepareAndApply(active, { persistSelection: false }, work);
     }
+}
+
+function comparisonIdentity(target: string, base?: string): string {
+    return JSON.stringify([target, base]);
 }
 
 function fileCountLabel(count: number): string {
