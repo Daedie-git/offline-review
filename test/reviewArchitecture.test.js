@@ -2034,7 +2034,10 @@ test('reselecting the shown base cancels a base change that is still pending', a
 test('a base change that cannot be applied puts the selector back on the shown base', async () => {
     installVscodeMock('/tmp/offline-review-deleted-target');
     const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'deleted' };
-    const { session } = bugFixSession({ registry: { active: saved } });
+    const { session } = bugFixSession({
+        registry: { active: saved },
+        changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', baseBranch: 'main' }) },
+    });
     let shownBase;
     session.branchSelectorProvider.getSourceBranch = () => 'origin/main';
     session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
@@ -2058,8 +2061,8 @@ test('a late repository open does not replace a comparison the user already has'
     await session.restoreLate();
     assert.equal(restored, 0, 'an in-flight user request wins');
     session.settleTransition(session.transitionCoordinator.currentGeneration);
-    await session.restoreLate();
-    assert.equal(restored, 1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(restored, 1, 'the deferred restore runs once that request settles');
     assert.deepEqual(calls, []);
 });
 
@@ -2094,4 +2097,53 @@ test('a ref check deferred by a pending request runs when that request settles',
     await new Promise(resolve => setTimeout(resolve, 560));
     assert.deepEqual(calls, [['transition', 'r', { showError: false }]], 'the notice was kept');
     session.dispose();
+});
+
+test('a superseded base selection that fails leaves the newer selection alone', async () => {
+    installVscodeMock('/tmp/offline-review-rollback-owner');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const { session } = bugFixSession({ registry: { active: saved } });
+    let shownBase = 'temp-base';
+    session.branchSelectorProvider.getSourceBranch = () => 'temp-base';
+    session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
+    let failLookup;
+    session.getOrCreateBranchReview = () => new Promise((_resolve, reject) => {
+        failLookup = () => reject(new Error('temp-base disappeared'));
+    });
+    const older = session.handleBaseSelected();
+    await new Promise(resolve => setImmediate(resolve));
+    session.transitionCoordinator.beginTransition(); // the user picked origin/main meanwhile
+    shownBase = 'origin/main';
+    failLookup();
+    await older;
+    assert.equal(shownBase, 'origin/main');
+});
+
+test('a base whose comparison cannot be prepared puts the selector back on the shown base', async () => {
+    installVscodeMock('/tmp/offline-review-prepare-failure');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const { session } = bugFixSession({
+        registry: { active: saved },
+        transitionResult: false,
+        changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', baseBranch: 'main' }) },
+    });
+    let shownBase;
+    session.branchSelectorProvider.getSourceBranch = () => 'disjoint';
+    session.branchSelectorProvider.setSourceBranch = branch => { shownBase = branch; };
+    session.getOrCreateBranchReview = async base => ({ ...saved, id: base, baseBranch: base });
+    await session.handleBaseSelected();
+    assert.equal(shownBase, 'main');
+});
+
+test('a late repository open during a dialog restores once the dialog is cancelled', async () => {
+    installVscodeMock('/tmp/offline-review-late-cancel');
+    const { session } = bugFixSession();
+    let restored = 0;
+    session.restore = async () => { restored++; };
+    const generation = session.transitionCoordinator.beginTransition(); // dialog open
+    await session.restoreLate();
+    assert.equal(restored, 0);
+    session.settleTransition(generation); // cancelled
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(restored, 1);
 });

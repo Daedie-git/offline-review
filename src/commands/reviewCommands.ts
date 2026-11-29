@@ -377,7 +377,15 @@ export function registerReviewCommands({
                     return;
                 }
                 const generation = transitionCoordinator.beginTransition();
-                storageService.deleteCommentsForReview(reviewId);
+                try {
+                    storageService.deleteCommentsForReview(reviewId);
+                } catch (error: unknown) {
+                    session.settleTransition(generation);
+                    vscode.window.showErrorMessage(
+                        `Could not delete comments: ${errorMessage(error)}`
+                    );
+                    return;
+                }
                 if (reviewRegistry.getActiveReview()?.id === reviewId) {
                     await session.transitionToReview(review, {
                         ensureCommentsFile: false,

@@ -1149,6 +1149,7 @@ function staleReloadSession(activeReview) {
             getPreparedState: () => state.plan && { plan: state.plan, files: [] },
             fireChange() {},
             clear() { state.cleared++; state.plan = undefined; },
+            prepareRefresh: async () => ({ plan: state.freshPlan ?? state.plan, files: state.freshFiles ?? [] }),
         },
         commentController: {
             loadAllThreads: (appliedPlan) => { if (appliedPlan) { state.loaded.push(appliedPlan); } },
@@ -1348,5 +1349,25 @@ test('a failed stale read keeps a newer notice that arrived while it ran', async
     await new Promise(resolve => setTimeout(resolve, 230));
     assert.equal(state.prepares, 2);
     assert.equal(state.applied.length, 1);
+    session.dispose();
+});
+
+test('an uncommitted reload whose file list changed prepares afresh without recording a selection', async () => {
+    installVscodeMock('/tmp/offline-review-stale-reload');
+    const { session, state } = staleReloadSession({ id: 'review-a' });
+    state.plan = {
+        kind: 'worktree', reviewId: 'review-a', worktreeRoot: '/tmp/offline-review-stale-reload',
+        branch: 'feature', headCommit: 'a'.repeat(40),
+    };
+    state.freshFiles = [{ status: 'modified', filePath: 'new-file.txt' }]; // another window edited it
+    const transitions = [];
+    session.prepareAndApply = async (review, options) => {
+        transitions.push([review.id, options.persistSelection]);
+        return true;
+    };
+    session.markCommentsStale('review-a');
+    await ticks();
+    assert.deepEqual(transitions, [['review-a', false]]);
+    assert.equal(state.applied.length, 0, 'the old file list is not used in place');
     session.dispose();
 });

@@ -8,7 +8,13 @@ import { GitCheckoutChange, GitService } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
 import { ReviewTransitionCoordinator } from '../services/reviewTransitionCoordinator';
 import { StorageService } from '../storage/storageService';
-import { DiffPlan, formatReviewLabel, PreparedDiffState, Review } from '../types';
+import {
+    DiffPlan,
+    formatReviewLabel,
+    PreparedDiffState,
+    Review,
+    WorktreeDiffPlan,
+} from '../types';
 import { errorMessage } from '../util/guards';
 import { BranchSelectorWebviewProvider } from '../views/branchSelectorWebviewProvider';
 import { ChangedFilesProvider } from '../views/changedFilesProvider';
@@ -18,6 +24,11 @@ import { ReviewsProvider } from '../views/reviewsProvider';
 export interface TransitionOptions {
     ensureCommentsFile?: boolean;
     showError?: boolean;
+    /**
+     * Record the review as this workspace's active one (default). Background
+     * refreshes pass false: they must not overwrite another window's choice.
+     */
+    persistSelection?: boolean;
 }
 
 export interface ReviewModeOptions {
@@ -84,6 +95,8 @@ export class ReviewSession implements vscode.Disposable {
     private refsCheckTimer: ReturnType<typeof setTimeout> | undefined;
     /** A ref check found the session busy; run it when the request settles. */
     private refsCheckDeferred = false;
+    /** The repository opened late while a request was unsettled. */
+    private lateRestoreDeferred = false;
     private disposed = false;
 
     constructor(dependencies: ReviewSessionDependencies) {
@@ -187,6 +200,10 @@ export class ReviewSession implements vscode.Disposable {
                 this.refsCheckDeferred = false;
                 this.handleRepositoryStateChanged();
             }
+            if (this.lateRestoreDeferred) {
+                this.lateRestoreDeferred = false;
+                void this.restoreLate();
+            }
         }
     }
 
@@ -253,7 +270,10 @@ export class ReviewSession implements vscode.Disposable {
                 || !this.transitionCoordinator.inputsAreCurrent(guarded.snapshot)) {
                 return false;
             }
-            if (!this.reviewRegistry.setActiveReview(review.id)) {
+            const owned = options.persistSelection === false
+                ? this.reviewRegistry.getReviewById(review.id) !== undefined
+                : this.reviewRegistry.setActiveReview(review.id);
+            if (!owned) {
                 return false;
             }
             this.reviewAnchorResolver.applyPreparedState(preparedComments);
@@ -547,7 +567,12 @@ export class ReviewSession implements vscode.Disposable {
      * request: an explicit action always wins over the late restore.
      */
     async restoreLate(): Promise<void> {
-        if (this.disposed || !this.isIdle() || this.changedFilesProvider.getDiffPlan()) {
+        if (this.disposed || this.changedFilesProvider.getDiffPlan()) {
+            return;
+        }
+        if (!this.isIdle()) {
+            // Decide once the user's request settles (it may be cancelled).
+            this.lateRestoreDeferred = true;
             return;
         }
         await this.restore();
@@ -617,7 +642,10 @@ export class ReviewSession implements vscode.Disposable {
         this.staleReloadRunning = true;
         let reloaded: boolean;
         try {
-            reloaded = await this.reloadCommentsInPlace(active, plan, prepared.files);
+            reloaded = plan.kind === 'worktree'
+                && !await this.worktreeComparisonUnchanged(active, plan, prepared.files)
+                ? await this.reloadChangedWorktree(active)
+                : await this.reloadCommentsInPlace(active, plan, prepared.files);
         } catch {
             // A failed read is not a race, and retrying it would loop. Drop
             // only what it attempted; a newer notice still reloads.
@@ -631,6 +659,48 @@ export class ReviewSession implements vscode.Disposable {
         if (!reloaded || this.staleReviews.has(active.id)) {
             this.scheduleStaleReload();
         }
+    }
+
+    /**
+     * An uncommitted review's file list and checkout can change behind it
+     * (another window or tool edits files, a linked checkout moves). A
+     * comment reload must not resolve against the old list or checkout.
+     */
+    private async worktreeComparisonUnchanged(
+        active: Review,
+        plan: WorktreeDiffPlan,
+        files: PreparedDiffState['files']
+    ): Promise<boolean> {
+        const fresh = await this.changedFilesProvider.prepareRefresh(active);
+        const key = (list: PreparedDiffState['files']): string => list
+            .map(file => `${file.status}:${file.oldFilePath ?? ''}:${file.filePath}`)
+            .sort()
+            .join('\n');
+        return fresh.plan.kind === 'worktree'
+            && fresh.plan.worktreeRoot === plan.worktreeRoot
+            && fresh.plan.branch === plan.branch
+            && fresh.plan.headCommit === plan.headCommit
+            && key(fresh.files) === key(files);
+    }
+
+    /**
+     * The comparison itself changed, so prepare it afresh, but only when no
+     * request is unsettled, and without recording a selection.
+     */
+    private async reloadChangedWorktree(active: Review): Promise<boolean> {
+        if (!this.isIdle()) {
+            return false;
+        }
+        const generation = this.transitionCoordinator.beginTransition();
+        const result = await this.transitionToReview(active, {
+            ensureCommentsFile: false,
+            showError: false,
+            persistSelection: false,
+        }, generation);
+        if (result === false && this.transitionCoordinator.isCurrent(generation)) {
+            throw new Error('Reloading the review failed');
+        }
+        return result !== false;
     }
 
     /**
@@ -704,15 +774,28 @@ export class ReviewSession implements vscode.Disposable {
             return;
         }
         const generation = this.transitionCoordinator.beginTransition();
+        let failure: unknown;
         try {
             const review = await this.getOrCreateBranchReview(base, active.targetBranch);
-            await this.transitionToReview(review, {}, generation);
+            if (await this.transitionToReview(review, {}, generation) !== false) {
+                return;
+            }
         } catch (error: unknown) {
-            this.settleTransition(generation);
-            // Keep the selector describing the comparison that is shown.
-            this.branchSelectorProvider.setSourceBranch(active.baseBranch);
+            failure = error;
+        }
+        // Only the request that still owns the selection may roll it back; a
+        // newer selection has already replaced this one.
+        if (!this.transitionCoordinator.isCurrent(generation)) {
+            return;
+        }
+        this.settleTransition(generation);
+        const shown = this.changedFilesProvider.getDiffPlan();
+        if (shown?.kind === 'branch') {
+            this.branchSelectorProvider.setSourceBranch(shown.baseBranch);
+        }
+        if (failure !== undefined) {
             vscode.window.showErrorMessage(
-                `Could not compare against ${base}: ${errorMessage(error)}`
+                `Could not compare against ${base}: ${errorMessage(failure)}`
             );
         }
     }
