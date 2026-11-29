@@ -2261,3 +2261,29 @@ test('a HEAD notice that the applied plan already reflects does not rebuild it',
     await session.handleHeadChanged();
     assert.deepEqual(calls, [], 'an open diff on the current plan stays usable');
 });
+
+test('a superseded lookup failure leaves the newer review alone', async () => {
+    installVscodeMock('/tmp/offline-review-superseded-lookup');
+    const { ReviewSession } = built('session/reviewSession');
+    const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
+    let failLookup;
+    const coordinator = new ReviewTransitionCoordinator({ getReviewRevision: () => 0 });
+    const session = new ReviewSession({
+        gitService: {
+            getCurrentBranch: () => new Promise((_resolve, reject) => {
+                failLookup = () => reject(new Error('Git temporarily unavailable'));
+            }),
+        },
+        reviewRegistry: { getActiveReview: () => undefined },
+        storageService: {}, transitionCoordinator: coordinator,
+        reviewAnchorResolver: {}, changedFilesProvider: {}, commentController: {},
+        branchSelectorProvider: {}, reviewsProvider: {}, reviewCommentsProvider: {},
+        fileDecorationProvider: {}, gitFileContentProvider: {},
+    });
+    const older = session.reviewUncommitted({ quiet: true });
+    await new Promise(resolve => setImmediate(resolve));
+    coordinator.beginTransition(); // the user's newer request
+    failLookup();
+    assert.equal(await older, 'superseded');
+    session.dispose();
+});

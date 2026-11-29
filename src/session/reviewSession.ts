@@ -385,7 +385,9 @@ export class ReviewSession implements vscode.Disposable {
             this.settleTransition(generation);
             return;
         }
-        const currentBranch = await this.gitService.getCurrentBranch();
+        // Only a label for the selector: Git being unavailable must not stop
+        // the cleanup (or activation, which awaits it).
+        const currentBranch = await this.gitService.getCurrentBranch().catch(() => undefined);
         if (this.transitionCoordinator.isCurrent(generation)) {
             this.branchSelectorProvider.setReviewState({
                 currentBranch: currentBranch ?? '',
@@ -431,6 +433,9 @@ export class ReviewSession implements vscode.Disposable {
         try {
             branch = await this.gitService.getCurrentBranch();
         } catch (error: unknown) {
+            if (!this.transitionCoordinator.isCurrent(generation)) {
+                return 'superseded'; // a newer request owns the view; no cleanup
+            }
             // Git is unavailable: this request is over, not pending. Report it
             // as a failure (activation's quiet restore must not reject).
             this.settleTransition(generation);
