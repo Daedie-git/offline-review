@@ -1,6 +1,6 @@
 # Plan: fix the known limitations
 
-Status: approved by the user; revised after plan review (rev 3). In progress
+Status: approved by the user; revised after plan review (rev 4). Steps 0-2 done. In progress
 on branch `limitations`.
 
 The limitations listed after the quality cleanup share four root causes. The
@@ -114,6 +114,27 @@ the path is safe to remove. So:
   Separate-process tests: takeover refusal across namespaces, same-boot dead
   owner reclaim, PID reuse, two reclaimers, delete/write and Clear All
   interleaves.
+
+**Rev 4 amendments (plan review before implementation):**
+- Automatic reclaim only with a matching boot id and PID namespace **and**
+  `kill(pid, 0)` failing with `ESRCH`. No start-time comparison: time
+  namespaces make `/proc/<pid>/stat` start time reader-relative, so a live
+  owner can look different. `EPERM`, unreadable procfs and live PIDs fail
+  closed.
+- A lock created with `wx` but never given a token, and an orphan
+  `.reclaim` marker, are never age-reclaimed. Both are cleared only by
+  the quiescent Reset Storage Lock: writers stopped on every host sharing
+  the workspace, resets serialised, and the exact entry shown at
+  confirmation revalidated before removal. The existing test expecting
+  automatic recovery of an old malformed lock changes accordingly.
+- Clear All deletes the intersection of the confirmed ids and current
+  membership, read under the registry lock.
+- The strict membership check reads the registry directly under the
+  registry lock (ENOENT vs access/parse failure distinguished) and holds
+  that lock through bucket publication; the existing pre-lock reread is
+  not sufficient.
+- Measure two-window hold/wait time and extension-host event-loop delay
+  (acquisition waits synchronously).
 
 ## Step 4 — anchors resolved against what is displayed
 
