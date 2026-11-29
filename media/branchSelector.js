@@ -10,6 +10,8 @@
     let mode = 'branch';
     let currentBranch = '';
     let compareBranch = '';
+    let gitUnavailable = false;
+    let remotesUnavailable = false;
 
     const worktreeSelect = document.getElementById('worktreeSelect');
     const baseInput = document.getElementById('baseInput');
@@ -19,6 +21,7 @@
     const btnUncommitted = document.getElementById('btnUncommitted');
     const btnActive = document.getElementById('btnActive');
     const activeSub = document.getElementById('activeSub');
+    const retryGit = document.getElementById('retryGit');
 
     function element(tag, className, text) {
         const node = document.createElement(tag);
@@ -101,6 +104,11 @@
         btnActive.classList.toggle('active', mode === 'branch');
         baseField.classList.toggle('disabled', mode === 'uncommitted');
         activeSub.textContent = baseInput.value ? 'vs ' + baseInput.value : 'vs base';
+        retryGit.hidden = !gitUnavailable && !remotesUnavailable;
+        if (gitUnavailable) {
+            setStatus('Git unavailable');
+            return;
+        }
         const compare = compareBranch || currentBranch;
         if (mode === 'uncommitted') {
             setStatus('Active: ', { strong: 'uncommitted' }, ' on ', { strong: compare || '?' },
@@ -112,8 +120,10 @@
             setStatus('Active: ', { strong: compare || '?' }, ' vs ',
                 { strong: baseInput.value || '?' }, '. Saved branch reviews work from any checkout.');
         }
+        if (remotesUnavailable) status.append(document.createTextNode(' Remote branches unavailable.'));
     }
 
+    retryGit.onclick = () => vscode.postMessage({ type: 'requestState' });
     worktreeSelect.onfocus = () => vscode.postMessage({ type: 'refreshWorktrees' });
     worktreeSelect.onchange = () => {
         const root = worktreeSelect.value;
@@ -167,6 +177,8 @@
             selectedWorktreeRoot = msg.selectedRoot || '';
             renderWorktrees();
         } else if (msg.type === 'setState') {
+            gitUnavailable = Boolean(msg.gitUnavailable);
+            remotesUnavailable = Boolean(msg.remotesUnavailable);
             if (msg.base !== undefined) {
                 currentValue = msg.base || '';
                 baseInput.value = currentValue;

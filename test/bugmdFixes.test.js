@@ -82,6 +82,7 @@ test('WV-06: a failed branch refresh in the selector is reported once, not throw
     let handler;
     const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
         getBranches: async () => { throw new Error('git unavailable'); },
+        getSelectedWorktreeRoot: () => '/tmp/offline-review-wv06',
     }, { getPreferredBaseBranch: () => undefined, getActiveMode: () => 'branch', getActiveReview: () => undefined });
     provider.resolveWebviewView({
         webview: {
@@ -155,6 +156,7 @@ test('WV-06: a dropped post does not count as recovery', async () => {
     let handler;
     const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
         getBranches: async () => { if (!branchesUp) { throw new Error('git unavailable'); } return ['main']; },
+        getSelectedWorktreeRoot: () => '/tmp/offline-review-wv06-dropped',
     }, { getPreferredBaseBranch: () => undefined, getActiveMode: () => 'branch', getActiveReview: () => undefined });
     provider.resolveWebviewView({
         webview: {

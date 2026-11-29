@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { runInNewContext } = require('node:vm');
 const { test } = require('node:test');
 const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
 const { raceSession } = require('../helpers/raceSession');
@@ -220,9 +222,7 @@ test('quiet startup does not ask the remote for HEAD', async t => {
     assert.deepEqual(remoteCalls, []);
 });
 
-test('a state request during a Git outage does not describe the old checkout as current', {
-    todo: 'limitation: the selector reports stale state during a Git outage',
-}, async t => {
+test('a state request during a Git outage does not describe the old checkout as current', async t => {
     const repo = repository(t);
     const ui = editor(t, repo);
     await seedRegistry(t, repo).review();
@@ -233,5 +233,122 @@ test('a state request during a Git outage does not describe the old checkout as 
     t.mock.method(git, 'getBranches', async () => { throw new Error('Git unavailable'); });
     repo.git('switch', 'main');
     await ui.message({ type: 'requestState' });
-    assert.notEqual(ui.state.currentBranch, 'feature');
+    assert.equal(ui.state.currentBranch, 'main');
+    assert.equal(ui.state.gitUnavailable, true);
+    assert.deepEqual(ui.branches, []);
+});
+
+for (const empty of [false, true]) {
+    test(`the selector does not treat ${empty ? 'an empty branch list' : 'detached HEAD'} as a Git outage`, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        await seedRegistry(t, repo).review();
+        repo.git('switch', '--detach');
+        if (empty) repo.git('branch', '-D', 'main', 'feature');
+        await ui.activate();
+        await ui.message({ type: 'requestState' });
+        assert.equal(ui.state.currentBranch, '');
+        assert.equal(ui.state.gitUnavailable, false);
+        assert.equal(ui.state.remotesUnavailable, false);
+        assert.deepEqual(ui.branches, empty ? [] : ['feature', 'main']);
+    });
+}
+
+function renderSelector() {
+    const nodes = new Map();
+    const messages = [];
+    let receive;
+    const node = () => ({
+        hidden: true, textContent: '', value: '', classList: { toggle() {}, contains() { return false; } },
+        replaceChildren(...children) { this.textContent = ''; this.append(...children); },
+        append(...children) { this.textContent += children.map(child => child.textContent).join(''); },
+    });
+    runInNewContext(fs.readFileSync(require.resolve('../../media/branchSelector.js'), 'utf8'), {
+        acquireVsCodeApi: () => ({ postMessage: message => messages.push(message) }),
+        window: { addEventListener: (_event, handler) => { receive = handler; } },
+        document: {
+            getElementById(id) {
+                if (!nodes.has(id)) nodes.set(id, node());
+                return nodes.get(id);
+            },
+            createTextNode: textContent => ({ textContent }), createElement: node,
+        },
+    });
+    return { messages, retry: nodes.get('retryGit'), status: nodes.get('status'), render: data => receive({ data }) };
+}
+
+for (const manual of [true, false]) {
+    test(`the selector recovers ${manual ? 'when Retry is clicked' : 'on the next repository notice'}`, async t => {
+        const repo = repository(t);
+        const ui = editor(t, repo);
+        await ui.activate();
+        const git = built('git/gitService').GitService.prototype;
+        const branch = git.getCurrentBranch;
+        let unavailable = true;
+        t.mock.method(git, 'getCurrentBranch', function () {
+            if (unavailable) return Promise.reject(new Error('symbolic-ref failed'));
+            return branch.call(this);
+        });
+        await ui.message({ type: 'requestState' });
+        const sidebar = renderSelector();
+        sidebar.render(ui.state);
+        assert.equal(ui.state.currentBranch, '');
+        assert.equal(sidebar.status.textContent, 'Git unavailable');
+        assert.equal(sidebar.retry.hidden, false);
+        unavailable = false;
+        if (manual) {
+            sidebar.retry.onclick();
+            assert.equal(sidebar.messages.at(-1).type, 'requestState');
+            await ui.message(sidebar.messages.at(-1));
+        } else {
+            const refresh = observe(t, 'views/branchSelectorWebviewProvider', 'BranchSelectorWebviewProvider', 'pushFullState')();
+            ui.notifyGit();
+            await (await refresh).result;
+        }
+        sidebar.render(ui.state);
+        assert.equal(ui.state.currentBranch, 'feature');
+        assert.equal(ui.state.gitUnavailable, false);
+        assert.equal(sidebar.retry.hidden, true);
+    });
+}
+
+test('an unavailable upstream lookup is distinguishable from no upstream', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.trackMain();
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const git = (await restoring).receiver.gitService;
+    assert.equal(await git.getUpstreamBranch('main'), 'origin/main');
+    assert.equal(await git.getUpstreamBranch('feature'), undefined);
+    t.mock.method(git, 'execGit', async () => { throw new Error('Git unavailable'); });
+    await assert.rejects(git.getUpstreamBranch('feature'), /Git unavailable/);
+});
+
+test('a remote query failure keeps local branches and marks remotes unavailable', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    repo.trackMain();
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const git = (await restoring).receiver.gitService;
+    const list = git.repo.getBranches;
+    let unavailable = false;
+    t.mock.method(git.repo, 'getBranches', async query => {
+        if (unavailable && query.remote) throw new Error('remote tracking refs unavailable');
+        return list(query);
+    });
+    await ui.message({ type: 'requestState' });
+    assert.ok(ui.branches.includes('origin/main'));
+    unavailable = true;
+    const { RemoteBranchesUnavailableError } = built('git/gitService');
+    await assert.rejects(git.getBranches(true), RemoteBranchesUnavailableError);
+    await ui.message({ type: 'refreshBranches' });
+    const sidebar = renderSelector();
+    sidebar.render(ui.state);
+    assert.equal(ui.state.gitUnavailable, false);
+    assert.equal(ui.state.remotesUnavailable, true);
+    assert.deepEqual(ui.branches, ['feature', 'main']);
+    assert.match(sidebar.status.textContent, /Remote branches unavailable/);
+    assert.equal(sidebar.retry.hidden, false);
 });

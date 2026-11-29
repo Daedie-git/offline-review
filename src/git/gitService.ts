@@ -33,6 +33,13 @@ export interface FileDiffUris {
     readonly right: vscode.Uri;
 }
 
+/** Local branches were listed, but the remote-tracking branch list could not be read. */
+export class RemoteBranchesUnavailableError extends Error {
+    constructor(readonly localBranches: string[], readonly cause: unknown) {
+        super('Remote branches unavailable');
+    }
+}
+
 export type GitFileContentResult =
     | { readonly status: 'available'; readonly content: string }
     | { readonly status: 'unavailable' };
@@ -475,9 +482,7 @@ export class GitService {
     }
 
     async getBranches(includeRemote: boolean = false): Promise<string[]> {
-        if (!this.repo) {
-            return [];
-        }
+        if (!this.repo) throw new Error('Git repository unavailable');
 
         const localBranches = await this.repo.getBranches({ remote: false });
         const localNames = localBranches
@@ -494,8 +499,8 @@ export class GitService {
                 .filter((name): name is string => Boolean(name));
             const localSet = new Set(localNames);
             return [...localNames, ...remoteNames.filter(name => !localSet.has(name))];
-        } catch {
-            return localNames;
+        } catch (error: unknown) {
+            throw new RemoteBranchesUnavailableError(localNames, error);
         }
     }
 
@@ -569,7 +574,10 @@ export class GitService {
         excludeBranch?: string,
         options: { allowUnavailable?: boolean; localFallback?: boolean; offline?: boolean } = {}
     ): Promise<string | undefined> {
-        const available = branches ?? await this.getBranches(true);
+        const available = branches ?? await this.getBranches(true).catch(error => {
+            if (error instanceof RemoteBranchesUnavailableError) return error.localBranches;
+            throw error;
+        });
         const { allowUnavailable = false, localFallback = true, offline = false } = options;
         let remotes: string[] = [];
         try {
@@ -645,14 +653,11 @@ export class GitService {
 
     /** The remote-tracking branch `branch` is configured to track (a local lookup). */
     async getUpstreamBranch(branch: string): Promise<string | undefined> {
-        try {
-            const upstream = (await this.execGit(
-                ['rev-parse', '--abbrev-ref', '--symbolic-full-name', `${branch}@{upstream}`]
-            )).trim();
-            return upstream || undefined;
-        } catch {
-            return undefined; // no upstream configured
-        }
+        const ref = `refs/heads/${branch}`;
+        const output = await this.execGit(['for-each-ref', '--format=%(refname)%00%(upstream:short)', '--', ref]);
+        // for-each-ref also matches descendants of a ref that is no longer present.
+        const entry = splitLines(output).map(line => line.split('\0')).find(([name]) => name === ref);
+        return entry?.[1] || undefined;
     }
 
     async getSoleLocalBranch(excludeBranch?: string): Promise<string | undefined> {

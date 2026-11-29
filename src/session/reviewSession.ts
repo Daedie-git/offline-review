@@ -4,7 +4,7 @@ import { ReviewAnchorResolver } from '../comments/reviewAnchorResolver';
 import { ReviewCommentController } from '../comments/commentController';
 import { ReviewFileDecorationProvider } from '../decorations/fileDecorationProvider';
 import { GitFileContentProvider } from '../git/gitFileContentProvider';
-import { GitCheckoutChange, GitService } from '../git/gitService';
+import { GitCheckoutChange, GitService, RemoteBranchesUnavailableError } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
 import { ReviewInputSnapshot, ReviewTransitionCoordinator } from '../services/reviewTransitionCoordinator';
 import { StorageService } from '../storage/storageService';
@@ -567,7 +567,10 @@ export class ReviewSession implements vscode.Disposable {
         work?: Work,
         { offline = false }: { offline?: boolean } = {}
     ): Promise<string | undefined> {
-        const branches = await this.gitService.getBranches(true);
+        const branches = await this.gitService.getBranches(true).catch(error => {
+            if (error instanceof RemoteBranchesUnavailableError) return error.localBranches;
+            throw error;
+        });
         if (work && !work.current) {
             return undefined;
         }
@@ -587,7 +590,7 @@ export class ReviewSession implements vscode.Disposable {
             const sole = await this.gitService.getSoleLocalBranch(compareBranch);
             if (work && !work.current) return undefined;
             // Compare against the locally available upstream of the sole base.
-            const upstream = sole ? await this.gitService.getUpstreamBranch(sole) : undefined;
+            const upstream = sole ? await this.gitService.getUpstreamBranch(sole).catch(() => undefined) : undefined;
             base = upstream && upstream !== compareBranch && branches.includes(upstream) ? upstream : sole;
         }
         if (work && !work.current) return undefined;
