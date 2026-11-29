@@ -2503,3 +2503,41 @@ test('a checkout during an explicit, still-preparing Active branch request resta
     pending[1]('applied');
     await clicked;
 });
+
+test('deleting the review a pending open targets stops a checkout from recreating it', async () => {
+    installVscodeMock('/tmp/offline-review-delete-pending');
+    const { session, calls } = firstUseCheckoutSession();
+    session.reviewRegistry.firstUse = false;
+    session.openReviewForCurrentBranch = (options, _label, _find, _describe, noteTarget) => {
+        calls.push(['branch', options]);
+        noteTarget('review-a');
+        return new Promise(() => {}); // still preparing
+    };
+    void session.reviewActiveBranch();
+    await new Promise(resolve => setImmediate(resolve));
+    session.cancelPendingOpenFor('review-a'); // Delete in the Reviews view
+    let cleared = 0;
+    session.clearReviewUi = async () => { cleared++; };
+    session.handleCheckoutChanged({ previousBranch: 'a', branch: 'b' });
+    assert.equal(calls.filter(call => Array.isArray(call)).length, 1, 'no restart for the deleted review');
+    assert.equal(cleared, 1);
+});
+
+test('a worktree refresh superseded by an explicit open does not retry over it', async () => {
+    installVscodeMock('/tmp/offline-review-worktree-click');
+    const { session, registry } = bugFixSession({
+        registry: { active: { id: 'b', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' } },
+        changedFilesProvider: { getDiffPlan: () => ({ kind: 'branch', worktreeRoot: '/local' }) },
+    });
+    registry.getActiveMode = () => 'branch';
+    session.gitService.getSelectedWorktreeRoot = () => '/linked';
+    session.branchSelectorProvider.refresh = () => {};
+    let branchOpens = 0;
+    session.reviewActiveBranch = async () => {
+        branchOpens++;
+        session.pendingOpen = { owner: 99, mode: 'uncommitted', quiet: false }; // the user clicked Uncommitted
+        return 'superseded';
+    };
+    await session.handleWorktreeSelectionChanged();
+    assert.equal(branchOpens, 1);
+});

@@ -122,6 +122,7 @@ export function registerReviewCommands({
                     await session.clearReviewUi(generation, true);
                 } else {
                     reviewRegistry.deleteReview(review.id);
+                    session.cancelPendingOpenFor(review.id);
                     reviewsProvider.refresh();
                     reviewCommentsProvider.refresh();
                     fileDecorationProvider.refresh();

@@ -87,7 +87,13 @@ export class ReviewSession implements vscode.Disposable {
      * A checkout before it applies restarts that mode for the new branch;
      * clearing the UI revokes it.
      */
-    private pendingOpen: { owner: number; mode: ReviewMode; quiet: boolean } | undefined;
+    private pendingOpen: {
+        owner: number;
+        mode: ReviewMode;
+        quiet: boolean;
+        /** The review it is opening, once chosen. */
+        reviewId?: string;
+    } | undefined;
     private openOwners = 0;
     /** Callers waiting for the final result of a transition that is retrying. */
     private retryWaiters: Array<(applied: boolean) => void> = [];
@@ -478,7 +484,8 @@ export class ReviewSession implements vscode.Disposable {
         failureLabel: string,
         findReview: (branch: string, generation: number) =>
             Promise<{ review: Review } | { warning: string } | undefined>,
-        describe: (review: Review, branch: string, fileCount: number) => string
+        describe: (review: Review, branch: string, fileCount: number) => string,
+        noteTarget: (reviewId: string) => void = () => undefined
     ): Promise<ReviewAttempt> {
         const generation = this.transitionCoordinator.beginTransition();
         let branch: string | undefined;
@@ -523,6 +530,7 @@ export class ReviewSession implements vscode.Disposable {
                 return 'failed';
             }
             const { review } = found;
+            noteTarget(review.id);
             const applied = await this.transitionToReview(
                 review,
                 { showError: !options.quiet },
@@ -559,12 +567,13 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     reviewUncommitted(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
-        return this.trackModeOpen('uncommitted', options, () => this.openReviewForCurrentBranch(
+        return this.trackModeOpen('uncommitted', options, noteTarget => this.openReviewForCurrentBranch(
             options,
             'uncommitted review',
             async branch => ({ review: await this.getOrCreateUncommittedReview(branch) }),
             (_review, branch, count) =>
-                `Uncommitted review on ${branch}: ${fileCountLabel(count)}`
+                `Uncommitted review on ${branch}: ${fileCountLabel(count)}`,
+            noteTarget
         ));
     }
 
@@ -613,7 +622,7 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     reviewActiveBranch(options: ReviewModeOptions = {}): Promise<ReviewAttempt> {
-        return this.trackModeOpen('branch', options, () => this.openReviewForCurrentBranch(
+        return this.trackModeOpen('branch', options, noteTarget => this.openReviewForCurrentBranch(
             options,
             'branch review',
             async (branch, generation) => {
@@ -637,7 +646,8 @@ export class ReviewSession implements vscode.Disposable {
                     ? ' (intentional primary-branch self-review)'
                     : '';
                 return `Branch review: ${formatReviewLabel(review)} — ${fileCountLabel(count)}${suffix}`;
-            }
+            },
+            noteTarget
         ));
     }
 
@@ -707,17 +717,29 @@ export class ReviewSession implements vscode.Disposable {
     private async trackModeOpen(
         mode: ReviewMode,
         options: ReviewModeOptions,
-        open: () => Promise<ReviewAttempt>
+        open: (noteTarget: (reviewId: string) => void) => Promise<ReviewAttempt>
     ): Promise<ReviewAttempt> {
         const owner = ++this.openOwners;
         this.pendingOpen = { owner, mode, quiet: options.quiet === true };
+        const noteTarget = (reviewId: string): void => {
+            if (this.pendingOpen?.owner === owner) {
+                this.pendingOpen.reviewId = reviewId;
+            }
+        };
         try {
-            return await open();
+            return await open(noteTarget);
         } finally {
             // An older open finishing must not revoke its successor.
             if (this.pendingOpen?.owner === owner) {
                 this.pendingOpen = undefined;
             }
+        }
+    }
+
+    /** A review was deleted: an unfinished open for it must not recreate it. */
+    cancelPendingOpenFor(reviewId: string): void {
+        if (this.pendingOpen?.reviewId === reviewId) {
+            this.pendingOpen = undefined;
         }
     }
 
@@ -1155,6 +1177,7 @@ export class ReviewSession implements vscode.Disposable {
 
         const appliedPlan = this.changedFilesProvider.getDiffPlan();
         if (result === 'superseded'
+            && !this.pendingOpen // a newer explicit open won: do not retry over it
             && appliedPlan?.worktreeRoot !== this.gitService.getSelectedWorktreeRoot()) {
             // A background event raced the selector. Retry once so the
             // latest selected checkout remains authoritative, unless a
