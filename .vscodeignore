@@ -14,3 +14,5 @@ resources/screenshots/**
 resources/graphs/**
 out/**/*.map
 out/**/*.d.ts
+captures/**
+docs/**

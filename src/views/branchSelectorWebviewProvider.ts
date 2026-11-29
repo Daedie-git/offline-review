@@ -134,7 +134,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
         await Promise.all([
             this.view?.webview.postMessage({ type: 'branches', branches: this.branches })
-                .then(posted => { this.refreshFailuresReported.delete('branches'); return posted; }),
+                .then(posted => { this.notePublished('branches', posted); return posted; }),
             this.postWorktrees(false),
         ]);
         if (generation === this.stateGeneration) {
@@ -152,10 +152,17 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
     }
 
+    /** VS Code resolves false when it drops a message; only delivery ends an outage. */
+    private notePublished(what: 'branches' | 'worktrees', posted: boolean | undefined): void {
+        if (posted === true) {
+            this.refreshFailuresReported.delete(what);
+        }
+    }
+
     private async postBranches(): Promise<void> {
         this.branches = await this.gitService.getBranches(true);
-        this.refreshFailuresReported.delete('branches');
-        await this.view?.webview.postMessage({ type: 'branches', branches: this.branches });
+        this.notePublished('branches',
+            await this.view?.webview.postMessage({ type: 'branches', branches: this.branches }));
     }
 
     private async postWorktrees(refresh: boolean = true): Promise<void> {
@@ -178,12 +185,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                 selectedRoot = this.gitService.getSelectedWorktreeRoot();
             }
         }
-        await this.view?.webview.postMessage({
+        this.notePublished('worktrees', await this.view?.webview.postMessage({
             type: 'worktrees',
             worktrees: this.worktrees,
             selectedRoot,
-        });
-        this.refreshFailuresReported.delete('worktrees');
+        }));
     }
 
     private async defaultBase(branches: string[], current: string): Promise<string | undefined> {

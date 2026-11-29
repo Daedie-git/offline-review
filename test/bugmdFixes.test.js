@@ -125,16 +125,52 @@ test('WV-06: branch and worktree failures are reported per list, once per outage
             postMessage: async () => true,
         },
     }, {}, {});
+    const counts = [];
     try {
         await handler({ type: 'refreshWorktrees' }); // outage 1: warn
+        counts.push(warnings.length);
         await handler({ type: 'refreshBranches' }); // a branch success does not reset worktrees
+        counts.push(warnings.length);
         await handler({ type: 'refreshWorktrees' }); // still outage 1: no new warning
+        counts.push(warnings.length);
         worktreesUp = true;
         await handler({ type: 'refreshWorktrees' }); // recovered
+        counts.push(warnings.length);
         worktreesUp = false;
         await handler({ type: 'refreshWorktrees' }); // outage 2: warn again
+        counts.push(warnings.length);
     } finally {
         vscode.window.showWarningMessage = originalWarning;
     }
-    assert.equal(warnings.length, 2);
+    assert.deepEqual(counts, [1, 1, 1, 1, 2]);
+});
+
+test('WV-06: a dropped post does not count as recovery', async () => {
+    installVscodeMock('/tmp/offline-review-wv06-dropped');
+    const { BranchSelectorWebviewProvider } = built('views/branchSelectorWebviewProvider');
+    const warnings = [];
+    const originalWarning = vscode.window.showWarningMessage;
+    vscode.window.showWarningMessage = async message => { warnings.push(message); };
+    let branchesUp = false;
+    let handler;
+    const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
+        getBranches: async () => { if (!branchesUp) { throw new Error('git unavailable'); } return ['main']; },
+    }, { getPreferredBaseBranch: () => undefined, getActiveMode: () => 'branch', getActiveReview: () => undefined });
+    provider.resolveWebviewView({
+        webview: {
+            options: {}, cspSource: 'vscode-resource:', asWebviewUri: uri => uri,
+            onDidReceiveMessage: callback => { handler = callback; return { dispose() {} }; },
+            postMessage: async () => false, // the view is hidden: VS Code drops messages
+        },
+    }, {}, {});
+    try {
+        await handler({ type: 'refreshBranches' });
+        branchesUp = true;
+        await handler({ type: 'refreshBranches' }); // listed, but not delivered
+        branchesUp = false;
+        await handler({ type: 'refreshBranches' });
+    } finally {
+        vscode.window.showWarningMessage = originalWarning;
+    }
+    assert.equal(warnings.length, 1);
 });
