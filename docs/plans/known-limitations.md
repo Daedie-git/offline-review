@@ -136,6 +136,14 @@ the path is safe to remove. So:
 - Measure two-window hold/wait time and extension-host event-loop delay
   (acquisition waits synchronously).
 
+**Accepted limit (found in review, not fixed):** on Linux, the
+workspace-comments lock path is relative to an open directory descriptor
+(`/proc/self/fd/N/...`). A release that fails for lack of descriptors is
+retried only under the same path, so if the directory reopens on another
+descriptor the stale entry blocks workspace-comment writes until the
+extension host restarts, after which the dead owner is reclaimed. Review
+and registry locks, and their reclaim markers, retry the failed release.
+
 ## Step 4 — anchors resolved against what is displayed
 
 Instead of capturing and serving file bytes (memory, lifetime and

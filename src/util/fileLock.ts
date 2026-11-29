@@ -131,6 +131,7 @@ function acquire(lockPath: string, verifyDirectory: () => void): AcquiredLock {
     const started = Date.now();
     while (true) {
         verifyDirectory();
+        retryPendingRelease(marker);
         retryPendingRelease(lockPath);
         if (!inspectEntry(marker)) {
             let acquired: AcquiredLock | undefined;

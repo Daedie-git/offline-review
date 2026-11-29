@@ -462,3 +462,23 @@ test('a release that hits the descriptor limit is retried by the next acquire', 
     assert.equal(withFileLock(lock, () => 'committed'), 'committed', 'the next acquire is not blocked by itself');
     assert.equal(fs.existsSync(lock), false);
 });
+
+test('a reclaim-marker release that hits the descriptor limit is retried', linux, async t => {
+    const { withFileLock } = built('util/fileLock');
+    const lock = path.join(temporaryDirectory(t), '.registry.lock');
+    await leaveDeadLock(t, lock);
+    const marker = `${lock}.reclaim`;
+    const openSync = fs.openSync;
+    let failed = false;
+    t.mock.method(fs, 'openSync', (file, flags, ...rest) => {
+        if (!failed && file === marker && flags !== 'wx') {
+            failed = true;
+            throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+        }
+        return openSync(file, flags, ...rest);
+    });
+    assert.equal(withFileLock(lock, () => 'applied'), 'applied');
+    assert.ok(failed, 'the marker release was interrupted');
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(fs.existsSync(lock), false);
+});
