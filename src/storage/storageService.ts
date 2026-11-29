@@ -13,6 +13,7 @@ import {
 import { LocalPrManager } from '../services/localPrManager';
 import { isFullObjectId, isRecord, isUuid } from '../util/guards';
 import { OwnWriteTracker } from '../util/ownWrites';
+import { writeFileAtomic } from '../util/atomicWrite';
 
 export class StorageService {
     private readonly ownWrites = new OwnWriteTracker();
@@ -119,8 +120,8 @@ export class StorageService {
         const reviewDir = path.dirname(filePath);
         fs.mkdirSync(reviewDir, { recursive: true });
         const serialized = JSON.stringify(comments, null, 2);
+        writeFileAtomic(filePath, serialized);
         this.ownWrites.recordWrite(filePath, serialized);
-        fs.writeFileSync(filePath, serialized, 'utf-8');
         this.markReviewChanged(reviewId);
     }
 
@@ -137,8 +138,8 @@ export class StorageService {
 
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
         const serialized = JSON.stringify(this.createCommentsShell(review), null, 2);
+        writeFileAtomic(filePath, serialized);
         this.ownWrites.recordWrite(filePath, serialized);
-        fs.writeFileSync(filePath, serialized, 'utf-8');
     }
 
     deleteCommentsForReview(reviewId: string): boolean {

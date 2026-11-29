@@ -14,6 +14,7 @@ import {
 import { GitService } from '../git/gitService';
 import { withFileLock } from '../workspaceComments/fileLock';
 import { isRecord, isUuid } from '../util/guards';
+import { writeFileAtomic } from '../util/atomicWrite';
 
 const EMPTY_REGISTRY = (): LocalPrRegistry => ({
     version: 2,
@@ -97,34 +98,7 @@ export class LocalPrManager {
 
     private saveRegistry(): void {
         fs.mkdirSync(this.storageDir, { recursive: true });
-        const tempPath = path.join(
-            this.storageDir,
-            `.registry.${process.pid}.${crypto.randomUUID()}.tmp`
-        );
-        let descriptor: number | undefined;
-
-        try {
-            descriptor = fs.openSync(tempPath, 'wx', 0o600);
-            fs.writeFileSync(descriptor, JSON.stringify(this.registry, null, 2), 'utf8');
-            fs.fsyncSync(descriptor);
-            fs.closeSync(descriptor);
-            descriptor = undefined;
-            fs.renameSync(tempPath, this.registryPath);
-        } catch (error) {
-            if (descriptor !== undefined) {
-                try {
-                    fs.closeSync(descriptor);
-                } catch {
-                    // Preserve the original write failure.
-                }
-            }
-            try {
-                fs.unlinkSync(tempPath);
-            } catch {
-                // The temporary file may not have been created.
-            }
-            throw error;
-        }
+        writeFileAtomic(this.registryPath, JSON.stringify(this.registry, null, 2), 0o600);
     }
 
     async createBranchReview(

@@ -931,3 +931,33 @@ test('resolver handles malformed authored spans, empty-line ambiguity, and multi
         ['reanchored', 1, 2]
     );
 });
+
+test('a failed review comments write leaves the previous file intact and no temporary behind', async () => {
+    const { workspace, review, storage } = await reviewFixture('branch');
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'kept', 'tester', 'line');
+    const commentsPath = path.join(
+        workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+    );
+    const before = fs.readFileSync(commentsPath);
+    const originalRename = fs.renameSync;
+    fs.renameSync = () => {
+        const error = new Error('simulated crash before publication');
+        error.code = 'EIO';
+        throw error;
+    };
+    try {
+        assert.throws(
+            () => storage.addThread(review.id, target, 'file.ts', 0, 0, 'lost', 'tester', 'line'),
+            /simulated crash/
+        );
+    } finally {
+        fs.renameSync = originalRename;
+    }
+    assert.deepEqual(fs.readFileSync(commentsPath), before);
+    assert.deepEqual(
+        fs.readdirSync(path.dirname(commentsPath)).filter(name => name.endsWith('.tmp')),
+        []
+    );
+    assert.equal(storage.isOwnWrite(commentsPath), true, 'the failed write did not replace the own-write record');
+});

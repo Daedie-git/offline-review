@@ -918,41 +918,37 @@ test('directory replacement around sensitive stages never changes the replacemen
     }
 });
 
-test('unsupported hard links reject a cold storage session before canonical displacement', () => {
+test('without hard-link support, storage publishes by rename and leaves no recovery entries', () => {
     const { workspace, resolver, storage } = fixture();
     write(workspace, 'src/no-links.ts', 'links\n');
     const thread = storage.addThread('src/no-links.ts', 0, 0, 'links', 'original', 'tester');
     const { WorkspaceCommentStorage } = built('workspaceComments/storage');
     const coldStorage = new WorkspaceCommentStorage(workspace, resolver);
-    const original = fs.readFileSync(storage.filePath);
     const originalLink = fs.linkSync;
-    const originalRename = fs.renameSync;
-    let canonicalDisplaced = false;
-    fs.linkSync = (existingPath, newPath) => {
-        if (String(newPath).endsWith('.link-probe.linked')) {
-            const error = new Error('hard links unsupported');
-            error.code = 'ENOTSUP';
-            throw error;
-        }
-        return originalLink(existingPath, newPath);
-    };
-    fs.renameSync = (oldPath, newPath) => {
-        if (oldPath === storage.filePath && String(newPath).endsWith('.backup')) {
-            canonicalDisplaced = true;
-        }
-        return originalRename(oldPath, newPath);
+    let linkAttempts = 0;
+    fs.linkSync = () => {
+        linkAttempts++;
+        const error = new Error('hard links unsupported');
+        error.code = 'EPERM';
+        throw error;
     };
     try {
-        assert.throws(
-            () => coldStorage.addReply(thread.id, 'must not move canonical', 'tester'),
-            /does not support safe hard-link publication/
-        );
+        coldStorage.addReply(thread.id, 'published by rename', 'tester');
+        coldStorage.addReply(thread.id, 'second write reuses the cached probe', 'tester');
     } finally {
         fs.linkSync = originalLink;
-        fs.renameSync = originalRename;
     }
-    assert.equal(canonicalDisplaced, false);
-    assert.deepEqual(fs.readFileSync(storage.filePath), original);
+    assert.equal(linkAttempts, 1, 'only the capability probe tries to link');
+    assert.deepEqual(
+        storage.load().threads[0].comments.map(comment => comment.body),
+        ['original', 'published by rename', 'second write reuses the cached probe']
+    );
+    assert.deepEqual(
+        fs.readdirSync(path.dirname(storage.filePath))
+            .filter(name => /\.(tmp|backup|link-probe|linked)$/.test(name)),
+        [],
+        'no temporary, backup or probe entries remain'
+    );
 });
 
 test('warm publication link failure preserves durable temporary and backup', () => {

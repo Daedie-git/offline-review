@@ -43,7 +43,8 @@ export class WorkspaceCommentStorage {
     readonly lockPath: string;
     private readonly ownWrites = new OwnWriteTracker();
     private readonly directorySyncCapabilities = new Set<string>();
-    private readonly hardLinkCapabilities = new Set<string>();
+    /** Per storage directory: whether hard links can publish without clobbering. */
+    private readonly hardLinkCapabilities = new Map<string, boolean>();
 
     constructor(
         _workspaceRoot: string,
@@ -406,7 +407,7 @@ export class WorkspaceCommentStorage {
         let temporaryCreated = false;
         let temporaryDurable = false;
         let recoveryEntriesRetired = false;
-        this.preflightHardLinks(directory);
+        const linkPublication = this.supportsHardLinks(directory);
         try {
             descriptor = this.guardedOperation(directory,
                 () => fs.openSync(temporaryPath, 'wx', 0o600));
@@ -430,20 +431,32 @@ export class WorkspaceCommentStorage {
                 syncDirectoryStrict(directory);
             }
 
-            try {
-                this.guardedOperation(directory, () => fs.linkSync(temporaryPath, storePath));
-            } catch (error: unknown) {
-                if (isAlreadyExists(error)) {
+            if (linkPublication) {
+                try {
+                    this.guardedOperation(directory, () => fs.linkSync(temporaryPath, storePath));
+                } catch (error: unknown) {
+                    if (isAlreadyExists(error)) {
+                        throw changedOutsideLockError();
+                    }
+                    throw error;
+                }
+            } else {
+                // Without hard links, rename publishes atomically but would replace a
+                // canonical file that a writer ignoring the lock created since the
+                // check; the window is the gap between these two calls.
+                if (pathEntryExists(storePath)) {
                     throw changedOutsideLockError();
                 }
-                throw error;
+                this.guardedOperation(directory, () => fs.renameSync(temporaryPath, storePath));
             }
             // Milestone 2: the newer canonical is durable before any recovery entry is retired.
             syncDirectoryStrict(directory);
             if (backupPath) {
                 this.guardedUnlink(backupPath, directory);
             }
-            this.guardedUnlink(temporaryPath, directory);
+            if (linkPublication) {
+                this.guardedUnlink(temporaryPath, directory);
+            }
             // Milestone 3: retirement of backup and temporary names is durable.
             syncDirectoryStrict(directory);
             recoveryEntriesRetired = true;
@@ -467,7 +480,6 @@ export class WorkspaceCommentStorage {
             this.assertExpectedFingerprint(expectedFingerprint, directory);
             return;
         }
-        this.preflightHardLinks(directory);
         const backupPath = this.displaceAndVerify(expectedFingerprint, directory);
         syncDirectoryStrict(directory);
         this.guardedUnlink(backupPath, directory);
@@ -676,13 +688,14 @@ export class WorkspaceCommentStorage {
         this.directorySyncCapabilities.add(identity);
     }
 
-    private preflightHardLinks(directory: StorageDirectory): void {
+    private supportsHardLinks(directory: StorageDirectory): boolean {
         const identity = directoryIdentity(directory);
-        if (this.hardLinkCapabilities.has(identity)) {
-            return;
+        let supported = this.hardLinkCapabilities.get(identity);
+        if (supported === undefined) {
+            supported = probeHardLinks(directory, () => this.verifyStorageDirectory(directory));
+            this.hardLinkCapabilities.set(identity, supported);
         }
-        preflightHardLinks(directory, () => this.verifyStorageDirectory(directory));
-        this.hardLinkCapabilities.add(identity);
+        return supported;
     }
 
 
@@ -850,10 +863,14 @@ function pathEntryExists(filePath: string): boolean {
     }
 }
 
-function preflightHardLinks(
+/**
+ * Probe whether the storage filesystem supports hard links (FAT/exFAT and some
+ * network mounts do not). Directory-identity failures still throw.
+ */
+function probeHardLinks(
     directory: StorageDirectory,
     verifyDirectory: () => void
-): void {
+): boolean {
     const probePath = path.join(
         directory.operationPath,
         `.workspace-comments.${process.pid}.${crypto.randomUUID()}.link-probe`
@@ -866,16 +883,19 @@ function preflightHardLinks(
         verifyDirectory();
         fs.closeSync(descriptor);
         descriptor = undefined;
-        fs.linkSync(probePath, linkedPath);
+        try {
+            fs.linkSync(probePath, linkedPath);
+        } catch {
+            return false;
+        }
         verifyDirectory();
-    } catch (error: unknown) {
-        throw new Error(`Workspace comments storage does not support safe hard-link publication: ${errorMessage(error)}`);
+        return true;
     } finally {
         if (descriptor !== undefined) {
             try {
                 fs.closeSync(descriptor);
             } catch {
-                // Preserve the preflight error.
+                // Preserve the probe error.
             }
         }
         unlinkIfExistsBestEffort(linkedPath);
