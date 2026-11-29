@@ -2577,3 +2577,52 @@ test('a worktree refresh superseded by a background refresh still retries', asyn
     await runScenario(true);
     assert.equal(opens, 1, 'a successful background refresh: no redundant retry');
 });
+
+test('a worktree switch waits through successive background refreshes and stops after dispose', async () => {
+    installVscodeMock('/tmp/offline-review-worktree-chain');
+    const { session, registry } = bugFixSession({
+        registry: { active: { id: 'u', mode: 'uncommitted', branch: 'feature' } },
+    });
+    registry.getActiveMode = () => 'uncommitted';
+    session.gitService.getSelectedWorktreeRoot = () => '/linked';
+    session.branchSelectorProvider.refresh = () => {};
+    let appliedRoot = '/local';
+    session.changedFilesProvider.getDiffPlan = () => ({ kind: 'worktree', worktreeRoot: appliedRoot });
+    let opens = 0;
+    session.reviewUncommitted = async () => {
+        opens++;
+        // Save 1 takes over; when it ends, save 2 is still running and applies /linked.
+        const second = new Promise(resolve => setTimeout(resolve, 10)).then(() => {
+            appliedRoot = '/linked';
+            session.pendingOpen = undefined;
+        });
+        const first = Promise.resolve().then(() => {
+            session.pendingOpen = { owner: 101, mode: 'uncommitted', quiet: true, done: second };
+        });
+        session.pendingOpen = { owner: 100, mode: 'uncommitted', quiet: true, done: first };
+        return 'superseded';
+    };
+    await session.handleWorktreeSelectionChanged();
+    assert.equal(opens, 1, 'no retry: the second refresh applied the selected root');
+
+    opens = 0;
+    appliedRoot = '/local';
+    let release;
+    session.reviewUncommitted = async () => {
+        opens++;
+        session.pendingOpen = {
+            owner: 102, mode: 'uncommitted', quiet: true,
+            done: new Promise(resolve => { release = resolve; }),
+        };
+        return 'superseded';
+    };
+    let cleared = 0;
+    session.clearReviewUi = async () => { cleared++; };
+    const switching = session.handleWorktreeSelectionChanged();
+    await new Promise(resolve => setImmediate(resolve));
+    session.dispose();
+    release();
+    await switching;
+    assert.equal(opens, 1, 'no new scan after dispose');
+    assert.equal(cleared, 0, 'nothing is cleared or deactivated after dispose');
+});

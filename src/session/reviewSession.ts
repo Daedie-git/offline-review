@@ -1177,15 +1177,16 @@ export class ReviewSession implements vscode.Disposable {
                 ? this.reviewUncommitted({ quiet: true })
                 : this.reviewActiveBranch({ quiet: true });
         let result = await applySelectedMode();
-        if (selectionGeneration !== this.worktreeSelectionGeneration) {
+        if (this.disposed || selectionGeneration !== this.worktreeSelectionGeneration) {
             return;
         }
 
-        if (result === 'superseded' && this.pendingOpen?.quiet) {
-            // A background refresh took over; it may well apply the selected
-            // checkout. Let it finish before deciding whether to retry.
+        // A background refresh (or a chain of them, say several saves) took
+        // over; it may well apply the selected checkout. Let them finish
+        // before deciding whether to retry.
+        while (result === 'superseded' && this.pendingOpen?.quiet && this.pendingOpen.done) {
             await this.pendingOpen.done;
-            if (selectionGeneration !== this.worktreeSelectionGeneration) {
+            if (this.disposed || selectionGeneration !== this.worktreeSelectionGeneration) {
                 return;
             }
         }
@@ -1201,7 +1202,7 @@ export class ReviewSession implements vscode.Disposable {
                 return;
             }
             result = await applySelectedMode();
-            if (selectionGeneration !== this.worktreeSelectionGeneration) {
+            if (this.disposed || selectionGeneration !== this.worktreeSelectionGeneration) {
                 return;
             }
         }
