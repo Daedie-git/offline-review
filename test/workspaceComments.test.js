@@ -69,7 +69,7 @@ test('workspace creation reuses exact open documents and validates cold fallback
     const textDocument = document(filePath, 'first\nsecond');
     const { AuthorIdentity } = built('authorIdentity');
     const { WorkspaceCommentController } = built('workspaceComments/controller');
-    const { addOrReplyWorkspaceComment } = built('extension');
+    const { addOrReplyWorkspaceComment } = built('commands/commentCommands');
     const controller = new WorkspaceCommentController(
         storage,
         resolver,

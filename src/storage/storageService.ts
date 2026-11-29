@@ -12,6 +12,7 @@ import {
     ReviewThreadTarget,
 } from '../types';
 import { LocalPrManager } from '../services/localPrManager';
+import { isFullObjectId, isRecord, isUuid } from '../util/guards';
 
 export type WatchEventClassification = 'exactOwnWrite' | 'suppressed' | 'external';
 
@@ -441,14 +442,6 @@ function validateThreadTarget(
     }
 }
 
-function isFullObjectId(value: string): boolean {
-    return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value);
-}
-
-function isUuid(value: string): boolean {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
-}
-
 function isCurrentCommentsFile(value: unknown): value is CommentsFile {
     if (!isRecord(value)
         || value.version !== 2
@@ -494,6 +487,3 @@ function isCurrentThreadTarget(value: unknown): value is ReviewThreadTarget {
             && isUuid(value.planId);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}

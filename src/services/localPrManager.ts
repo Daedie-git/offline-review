@@ -13,6 +13,7 @@ import {
 } from '../types';
 import { GitService } from '../git/gitService';
 import { withFileLock } from '../workspaceComments/fileLock';
+import { isRecord, isUuid } from '../util/guards';
 
 const EMPTY_REGISTRY = (): LocalPrRegistry => ({
     version: 2,
@@ -495,14 +496,7 @@ function isCurrentReview(value: unknown): value is LocalPr {
         : value.mode === 'uncommitted' && isNonEmptyString(value.branch);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function isNonEmptyString(value: unknown): value is string {
     return typeof value === 'string' && value.length > 0;
 }
 
-function isUuid(value: string): boolean {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
-}

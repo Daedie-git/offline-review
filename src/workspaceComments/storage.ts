@@ -13,6 +13,7 @@ import {
     WorkspaceCommentThread,
     WorkspaceThreadReport,
 } from './types';
+import { errorMessage, isAlreadyExists, isMissing, isUuid } from '../util/guards';
 
 interface LoadedSnapshot {
     readonly comments: WorkspaceCommentsFile;
@@ -815,7 +816,7 @@ function isTimestamp(value: unknown): value is string {
 
 function isUniqueUuid(value: unknown, ids: Set<string>): value is string {
     if (typeof value !== 'string'
-        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+        || !isUuid(value)
         || ids.has(value)) {
         return false;
     }
@@ -901,8 +902,7 @@ function pathEntryExists(filePath: string): boolean {
         fs.lstatSync(filePath);
         return true;
     } catch (error: unknown) {
-        if (error instanceof Error && 'code' in error
-            && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (isMissing(error)) {
             return false;
         }
         throw error;
@@ -957,16 +957,3 @@ function changedOutsideLockError(): Error {
     return new Error('Workspace comments changed outside the cooperating lock; reload before retrying');
 }
 
-function isAlreadyExists(error: unknown): boolean {
-    return error instanceof Error && 'code' in error
-        && (error as NodeJS.ErrnoException).code === 'EEXIST';
-}
-
-function isMissing(error: unknown): boolean {
-    return error instanceof Error && 'code' in error
-        && (error as NodeJS.ErrnoException).code === 'ENOENT';
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}

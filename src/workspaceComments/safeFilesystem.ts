@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { errorMessage } from '../util/guards';
 
 export function isContained(root: string, candidate: string): boolean {
     const relative = path.relative(root, candidate);
@@ -29,6 +30,3 @@ export function canonicalPath(pathToResolve: string): string {
     return fs.realpathSync.native(pathToResolve);
 }
 
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}

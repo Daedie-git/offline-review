@@ -11,6 +11,7 @@ import { FileDiffUris, GitService, parseDiffDocumentUri } from '../git/gitServic
 import { StorageService } from '../storage/storageService';
 import { LocalPrManager } from '../services/localPrManager';
 import { isEffectiveReviewProjection, ReviewAnchorResolver } from '../comments/reviewAnchorResolver';
+import { errorMessage } from '../util/guards';
 
 export type ChangedFileTreeItem = SectionItem | FolderItem | FileChangeItem | CommitItem | MessageItem;
 
@@ -231,8 +232,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
             this.preparedState = undefined;
             this.filesSection = undefined;
             this.commitsSection = undefined;
-            const message = error instanceof Error ? error.message : String(error);
-            vscode.window.showErrorMessage(`Failed to prepare review diff: ${message}`);
+            vscode.window.showErrorMessage(`Failed to prepare review diff: ${errorMessage(error)}`);
             this._onDidChangeTreeData.fire(undefined);
             return false;
         }

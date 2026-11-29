@@ -482,10 +482,8 @@ test('checkout events include same-commit detach and reattach transitions', () =
     service.trackBranchChanges();
 
     const checkouts = [];
-    const namedBranches = [];
     let headChanges = 0;
     const checkoutDisposable = service.onDidChangeCheckout(change => checkouts.push(change));
-    const branchDisposable = service.onDidChangeBranch(branch => namedBranches.push(branch));
     const headDisposable = service.onDidChangeHead(() => headChanges++);
 
     repository.state.HEAD = { name: undefined, commit: sameCommit };
@@ -497,11 +495,9 @@ test('checkout events include same-commit detach and reattach transitions', () =
         { previousBranch: 'main', branch: undefined },
         { previousBranch: undefined, branch: 'main' },
     ]);
-    assert.deepEqual(namedBranches, ['main']);
     assert.equal(headChanges, 0);
 
     checkoutDisposable.dispose();
-    branchDisposable.dispose();
     headDisposable.dispose();
     service.dispose();
 });
@@ -1561,7 +1557,7 @@ test('comment mutations stay UUID-owned while historical placement stays diagnos
 });
 
 test('save/cancel command args distinguish reply box from in-place edit', () => {
-    const { isCommentReply, commentBodyText } = built('extension');
+    const { isCommentReply, commentBodyText } = built('commands/commentCommands');
     const reply = {
         thread: { comments: [] },
         text: 'new reply body',

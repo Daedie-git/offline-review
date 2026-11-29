@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
+import { errorMessage, isAlreadyExists, isMissing, isUuid } from '../util/guards';
 
 const RETRY_MS = 25;
 const TIMEOUT_MS = 1000;
@@ -176,7 +177,7 @@ function readLockRecord(lockPath: string): LockRecord | undefined {
         || !Number.isFinite(candidate.createdAt)
         || candidate.createdAt < 0
         || typeof candidate.token !== 'string'
-        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(candidate.token)) {
+        || !isUuid(candidate.token)) {
         return undefined;
     }
     return candidate as unknown as LockRecord;
@@ -226,16 +227,3 @@ function unlinkBestEffort(filePath: string): void {
     }
 }
 
-function isAlreadyExists(error: unknown): boolean {
-    return error instanceof Error && 'code' in error
-        && (error as NodeJS.ErrnoException).code === 'EEXIST';
-}
-
-function isMissing(error: unknown): boolean {
-    return error instanceof Error && 'code' in error
-        && (error as NodeJS.ErrnoException).code === 'ENOENT';
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}

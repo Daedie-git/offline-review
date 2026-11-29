@@ -34,6 +34,14 @@ import {
     formatReviewLabel,
     LocalPr,
 } from './types';
+import { errorMessage } from './util/guards';
+import {
+    addOrReplyWorkspaceComment,
+    commentFilePath,
+    createReviewThread,
+    registerCommentCommands,
+} from './commands/commentCommands';
+import { findOpenDocument } from './util/editor';
 
 interface TransitionOptions {
     ensureCommentsFile?: boolean;
@@ -353,8 +361,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             ?? localPrManager.createBranchReview(baseBranch, targetBranch, false);
     };
 
-    const reviewUncommitted = async (
-        options: ReviewModeOptions = {}
+    /**
+     * Open (or create) a review for the checked-out branch. `findReview` returns
+     * the review, or a warning when none can be chosen; `describe` builds the
+     * success message.
+     */
+    const openReviewForCurrentBranch = async (
+        options: ReviewModeOptions,
+        failureLabel: string,
+        findReview: (branch: string, generation: number) =>
+            Promise<LocalPr | { warning: string } | undefined>,
+        describe: (review: LocalPr, branch: string, fileCount: number) => string
     ): Promise<ReviewAttempt> => {
         const generation = transitionCoordinator.beginTransition();
         const branch = await gitService.getCurrentBranch();
@@ -370,9 +387,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             return 'failed';
         }
         try {
-            const review = await getOrCreateUncommittedReview(branch);
+            const found = await findReview(branch, generation);
+            if (!transitionCoordinator.isCurrent(generation)) {
+                return 'superseded';
+            }
+            if (!found || 'warning' in found) {
+                if (found && !options.quiet) {
+                    vscode.window.showWarningMessage(found.warning);
+                }
+                return 'failed';
+            }
             const applied = await transitionToReview(
-                review,
+                found,
                 { showError: !options.quiet },
                 generation
             );
@@ -384,9 +410,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
             if (!options.quiet) {
                 const count = changedFilesProvider.getAllFilePaths().length;
-                vscode.window.showInformationMessage(
-                    `Uncommitted review on ${branch}: ${count} file${count === 1 ? '' : 's'}`
-                );
+                vscode.window.showInformationMessage(describe(found, branch, count));
             }
             return 'applied';
         } catch (error: unknown) {
@@ -395,12 +419,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
             if (!options.quiet) {
                 vscode.window.showErrorMessage(
-                    `Could not open uncommitted review: ${errorMessage(error)}`
+                    `Could not open ${failureLabel}: ${errorMessage(error)}`
                 );
             }
             return 'failed';
         }
     };
+
+    const fileCountLabel = (count: number): string =>
+        `${count} file${count === 1 ? '' : 's'}`;
+
+    const reviewUncommitted = (options: ReviewModeOptions = {}): Promise<ReviewAttempt> =>
+        openReviewForCurrentBranch(
+            options,
+            'uncommitted review',
+            branch => getOrCreateUncommittedReview(branch),
+            (_review, branch, count) =>
+                `Uncommitted review on ${branch}: ${fileCountLabel(count)}`
+        );
 
     const resolveBaseBranch = async (
         compareBranch: string,
@@ -438,70 +474,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return base;
     };
 
-    const reviewActiveBranch = async (
-        options: ReviewModeOptions = {}
-    ): Promise<ReviewAttempt> => {
-        const generation = transitionCoordinator.beginTransition();
-        const branch = await gitService.getCurrentBranch();
-        if (!transitionCoordinator.isCurrent(generation)) {
-            return 'superseded';
-        }
-        if (!branch) {
-            if (!options.quiet) {
-                vscode.window.showWarningMessage(
-                    'Offline Review: no current Git branch (detached HEAD?).'
-                );
-            }
-            return 'failed';
-        }
-
-        try {
-            const base = await resolveBaseBranch(branch, generation);
-            if (!transitionCoordinator.isCurrent(generation)) {
-                return 'superseded';
-            }
-            if (!base) {
-                if (!options.quiet) {
-                    vscode.window.showWarningMessage(
-                        'Offline Review: no primary/base branch found. Fetch remote metadata or select a base branch.'
-                    );
+    const reviewActiveBranch = (options: ReviewModeOptions = {}): Promise<ReviewAttempt> =>
+        openReviewForCurrentBranch(
+            options,
+            'branch review',
+            async (branch, generation) => {
+                const base = await resolveBaseBranch(branch, generation);
+                if (!transitionCoordinator.isCurrent(generation)) {
+                    return undefined;
                 }
-                return 'failed';
-            }
-            const review = await getOrCreateBranchReview(base, branch);
-            const applied = await transitionToReview(
-                review,
-                { showError: !options.quiet },
-                generation
-            );
-            if (applied === 'pending') {
-                return 'pending';
-            }
-            if (!applied) {
-                return transitionCoordinator.isCurrent(generation) ? 'failed' : 'superseded';
-            }
-            if (!options.quiet) {
-                const count = changedFilesProvider.getAllFilePaths().length;
-                const suffix = base === branch
+                if (!base) {
+                    return {
+                        warning: 'Offline Review: no primary/base branch found. '
+                            + 'Fetch remote metadata or select a base branch.',
+                    };
+                }
+                return getOrCreateBranchReview(base, branch);
+            },
+            (review, branch, count) => {
+                const suffix = review.mode === 'branch' && review.baseBranch === branch
                     ? ' (intentional primary-branch self-review)'
                     : '';
-                vscode.window.showInformationMessage(
-                    `Branch review: ${formatReviewLabel(review)} — ${count} file${count === 1 ? '' : 's'}${suffix}`
-                );
+                return `Branch review: ${formatReviewLabel(review)} — ${fileCountLabel(count)}${suffix}`;
             }
-            return 'applied';
-        } catch (error: unknown) {
-            if (!transitionCoordinator.isCurrent(generation)) {
-                return 'superseded';
-            }
-            if (!options.quiet) {
-                vscode.window.showErrorMessage(
-                    `Could not open branch review: ${errorMessage(error)}`
-                );
-            }
-            return 'failed';
-        }
-    };
+        );
 
     const activateReviewFromUi = async (review: LocalPr): Promise<void> => {
         const generation = transitionCoordinator.beginTransition();
@@ -1055,284 +1051,52 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         changedFilesProvider.fireChange();
     };
 
-    context.subscriptions.push(
-        vscode.commands.registerCommand(
-            'localPrReview.addComment',
-            async (reply: vscode.CommentReply) => {
-                try {
-                    await addOrReply(commentController, reply);
-                    refreshCommentUi();
-                } catch (error: unknown) {
-                    vscode.window.showErrorMessage(
-                        `Failed to add comment: ${errorMessage(error)}`
-                    );
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.replyComment',
-            async (reply: vscode.CommentReply) => {
-                try {
-                    await addOrReply(commentController, reply);
-                    refreshCommentUi();
-                } catch (error: unknown) {
-                    vscode.window.showErrorMessage(
-                        `Failed to reply: ${errorMessage(error)}`
-                    );
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.saveComment',
-            (comment: vscode.Comment) => {
-                try {
-                    // comments/comment/context: host unmarshals to the Comment
-                    // and already writes the editor text into comment.body.
-                    const thread = resolveReviewCommentThread(
-                        comment,
-                        commentController
-                    );
-                    if (!thread) {
-                        throw new Error('Could not find that comment thread to save');
-                    }
-                    commentController.saveEditedComment(
-                        thread,
-                        comment,
-                        commentBodyText(comment)
-                    );
-                    refreshCommentUi();
-                } catch (error: unknown) {
-                    vscode.window.showErrorMessage(
-                        `Failed to save comment: ${errorMessage(error)}`
-                    );
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.cancelComment',
-            (arg: vscode.CommentReply | vscode.Comment) => {
-                // Empty-thread draft cancel receives CommentReply.
-                // In-place edit cancel receives the Comment (body may already
-                // hold the discarded draft — reload from storage).
-                if (isCommentReply(arg)) {
-                    if (arg.thread.comments.length === 0) {
-                        arg.thread.dispose();
-                    }
-                    return;
-                }
-                const thread = resolveReviewCommentThread(arg, commentController);
-                if (thread) {
-                    commentController.discardCommentEdits(thread);
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.resolveThread',
-            (thread: vscode.CommentThread) => {
-                if (thread.state === vscode.CommentThreadState.Unresolved) {
-                    commentController.resolveThread(thread);
-                } else {
-                    commentController.unresolveThread(thread);
-                }
-                refreshCommentUi();
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.unresolveThread',
-            (thread: vscode.CommentThread) => {
-                commentController.unresolveThread(thread);
-                refreshCommentUi();
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.editComment',
-            (comment: vscode.Comment & { thread?: vscode.CommentThread; parent?: vscode.CommentThread }) => {
-                const thread = comment.thread
-                    ?? comment.parent
-                    ?? commentController.findThreadForComment(comment);
-                if (!thread) {
-                    return;
-                }
-                for (const candidate of thread.comments) {
-                    // Preserve the rendered comment object: the controller keeps
-                    // its stable persisted UUID identity in a WeakMap.
-                    candidate.mode = candidate === comment
-                        ? vscode.CommentMode.Editing
-                        : vscode.CommentMode.Preview;
-                }
-                thread.comments = [...thread.comments];
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.deleteComment',
-            async (comment: vscode.Comment & { thread?: vscode.CommentThread; parent?: vscode.CommentThread }) => {
-                const thread = comment.thread
-                    ?? comment.parent
-                    ?? commentController.findThreadForComment(comment);
-                if (!thread) {
-                    vscode.window.showWarningMessage(
-                        'Could not find that comment thread to delete.'
-                    );
-                    return;
-                }
-                const answer = await vscode.window.showWarningMessage(
-                    'Delete this comment?',
-                    { modal: true },
-                    'Delete'
-                );
-                if (answer === 'Delete') {
-                    commentController.deleteComment(thread, comment);
-                    refreshCommentUi();
-                }
-            }
-        )
-    );
+    context.subscriptions.push(...registerCommentCommands({
+        commandIds: {
+            add: 'localPrReview.addComment',
+            reply: 'localPrReview.replyComment',
+            save: 'localPrReview.saveComment',
+            cancel: 'localPrReview.cancelComment',
+            resolve: 'localPrReview.resolveThread',
+            unresolve: 'localPrReview.unresolveThread',
+            edit: 'localPrReview.editComment',
+            delete: 'localPrReview.deleteComment',
+        },
+        controller: commentController,
+        createThread: reply => createReviewThread(commentController, reply),
+        deletePrompt: 'Delete this comment?',
+        onDidChange: refreshCommentUi,
+        onFailure: (operation, error) => {
+            vscode.window.showErrorMessage(
+                `Failed to ${operation} comment: ${errorMessage(error)}`
+            );
+        },
+    }));
 
-    const refreshWorkspaceCommentUi = (): void => {
-        workspaceCommentsProvider.refresh();
-    };
     const reportWorkspaceCommentFailure = (operation: string, error: unknown): void => {
         vscode.window.showErrorMessage(
             `Failed to ${operation} workspace code comment: ${errorMessage(error)}`
         );
         reloadWorkspaceComments();
     };
+    context.subscriptions.push(...registerCommentCommands({
+        commandIds: {
+            add: 'localPrReview.addCodeComment',
+            reply: 'localPrReview.replyCodeComment',
+            save: 'localPrReview.saveCodeComment',
+            cancel: 'localPrReview.cancelCodeComment',
+            resolve: 'localPrReview.resolveCodeComment',
+            unresolve: 'localPrReview.unresolveCodeComment',
+            edit: 'localPrReview.editCodeComment',
+            delete: 'localPrReview.deleteCodeComment',
+        },
+        controller: workspaceCommentController,
+        createThread: reply => addOrReplyWorkspaceComment(workspaceCommentController, reply),
+        deletePrompt: 'Delete this workspace code comment?',
+        onDidChange: () => workspaceCommentsProvider.refresh(),
+        onFailure: reportWorkspaceCommentFailure,
+    }));
     context.subscriptions.push(
-        vscode.commands.registerCommand(
-            'localPrReview.addCodeComment',
-            async (reply: vscode.CommentReply) => {
-                try {
-                    await addOrReplyWorkspaceComment(workspaceCommentController, reply);
-                    refreshWorkspaceCommentUi();
-                } catch (error: unknown) {
-                    reportWorkspaceCommentFailure('add', error);
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.replyCodeComment',
-            async (reply: vscode.CommentReply) => {
-                try {
-                    await addOrReplyWorkspaceComment(workspaceCommentController, reply);
-                    refreshWorkspaceCommentUi();
-                } catch (error: unknown) {
-                    reportWorkspaceCommentFailure('reply', error);
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.saveCodeComment',
-            (comment: vscode.Comment) => {
-                try {
-                    // comments/comment/context: host unmarshals to the Comment
-                    // and already writes the editor text into comment.body.
-                    const thread = resolveWorkspaceCommentThread(
-                        comment,
-                        workspaceCommentController
-                    );
-                    if (!thread) {
-                        throw new Error('The comment is stale or no longer available');
-                    }
-                    workspaceCommentController.saveEditedComment(
-                        thread,
-                        comment,
-                        commentBodyText(comment)
-                    );
-                    refreshWorkspaceCommentUi();
-                } catch (error: unknown) {
-                    reportWorkspaceCommentFailure('save', error);
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.cancelCodeComment',
-            (arg: vscode.CommentReply | vscode.Comment) => {
-                if (isCommentReply(arg)) {
-                    if (arg.thread.comments.length === 0) {
-                        arg.thread.dispose();
-                    }
-                    return;
-                }
-                const thread = resolveWorkspaceCommentThread(
-                    arg,
-                    workspaceCommentController
-                );
-                if (thread) {
-                    workspaceCommentController.discardCommentEdits(thread);
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.resolveCodeComment',
-            (thread: vscode.CommentThread) => {
-                try {
-                    workspaceCommentController.resolveThread(thread);
-                    refreshWorkspaceCommentUi();
-                } catch (error: unknown) {
-                    reportWorkspaceCommentFailure('resolve', error);
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.unresolveCodeComment',
-            (thread: vscode.CommentThread) => {
-                try {
-                    workspaceCommentController.unresolveThread(thread);
-                    refreshWorkspaceCommentUi();
-                } catch (error: unknown) {
-                    reportWorkspaceCommentFailure('unresolve', error);
-                }
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.editCodeComment',
-            (comment: vscode.Comment & { thread?: vscode.CommentThread; parent?: vscode.CommentThread }) => {
-                const thread = comment.thread
-                    ?? comment.parent
-                    ?? workspaceCommentController.findThreadForComment(comment);
-                if (!thread) {
-                    reportWorkspaceCommentFailure(
-                        'edit',
-                        new Error('The comment is stale or no longer available')
-                    );
-                    return;
-                }
-                for (const candidate of thread.comments) {
-                    candidate.mode = candidate === comment
-                        ? vscode.CommentMode.Editing
-                        : vscode.CommentMode.Preview;
-                }
-                thread.comments = [...thread.comments];
-            }
-        ),
-        vscode.commands.registerCommand(
-            'localPrReview.deleteCodeComment',
-            async (comment: vscode.Comment & { thread?: vscode.CommentThread; parent?: vscode.CommentThread }) => {
-                const thread = comment.thread
-                    ?? comment.parent
-                    ?? workspaceCommentController.findThreadForComment(comment);
-                if (!thread) {
-                    reportWorkspaceCommentFailure(
-                        'delete',
-                        new Error('The comment is stale or no longer available')
-                    );
-                    return;
-                }
-                const answer = await vscode.window.showWarningMessage(
-                    'Delete this workspace code comment?',
-                    { modal: true },
-                    'Delete'
-                );
-                if (answer === 'Delete') {
-                    try {
-                        workspaceCommentController.deleteComment(thread, comment);
-                        refreshWorkspaceCommentUi();
-                    } catch (error: unknown) {
-                        reportWorkspaceCommentFailure('delete', error);
-                    }
-                }
-            }
-        ),
         vscode.commands.registerCommand('localPrReview.refreshCodeComments', () => {
             reloadWorkspaceComments();
         }),
@@ -1403,7 +1167,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         );
                         return;
                     }
-                    const filePath = extractFilePath(reply.thread.uri);
+                    const filePath = commentFilePath(reply.thread.uri);
                     const pendingReviewId = reply.thread.comments.length === 0
                         ? commentController.captureNewThreadReviewId(reply.thread.uri, filePath)
                         : undefined;
@@ -1505,98 +1269,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ));
 }
 
-async function addOrReply(
-    controller: ReviewCommentController,
-    reply: vscode.CommentReply
-): Promise<void> {
-    const thread = reply.thread;
-    const filePath = extractFilePath(thread.uri);
-    const range = thread.range ?? new vscode.Range(0, 0, 0, 0);
-    if (!filePath) {
-        throw new Error('Could not resolve the comment file path');
-    }
-    if (thread.comments.length === 0) {
-        await controller.createThread(
-            thread.uri,
-            range,
-            reply.text ?? '',
-            filePath,
-            thread
-        );
-    } else {
-        controller.addReply(thread, reply.text ?? '');
-    }
-}
-
-/** True when the command arg is the thread reply box, not an in-place edit. */
-export function isCommentReply(arg: unknown): arg is vscode.CommentReply {
-    return Boolean(
-        arg
-        && typeof arg === 'object'
-        && 'text' in arg
-        && 'thread' in arg
-        && !('mode' in arg)
-    );
-}
-
-export function commentBodyText(comment: vscode.Comment): string {
-    return typeof comment.body === 'string' ? comment.body : comment.body.value;
-}
-
-function resolveReviewCommentThread(
-    comment: vscode.Comment & { thread?: vscode.CommentThread; parent?: vscode.CommentThread },
-    controller: ReviewCommentController
-): vscode.CommentThread | undefined {
-    return comment.thread
-        ?? comment.parent
-        ?? controller.findThreadForComment(comment);
-}
-
-function resolveWorkspaceCommentThread(
-    comment: vscode.Comment & { thread?: vscode.CommentThread; parent?: vscode.CommentThread },
-    controller: WorkspaceCommentController
-): vscode.CommentThread | undefined {
-    return comment.thread
-        ?? comment.parent
-        ?? controller.findThreadForComment(comment);
-}
-
-export async function addOrReplyWorkspaceComment(
-    controller: WorkspaceCommentController,
-    reply: vscode.CommentReply
-): Promise<void> {
-    if (reply.thread.comments.length > 0) {
-        controller.addReply(reply.thread, reply.text ?? '');
-        return;
-    }
-    const expectedUri = reply.thread.uri.toString();
-    const document = findOpenDocument(reply.thread.uri)
-        ?? await vscode.workspace.openTextDocument(reply.thread.uri);
-    if (document.uri.toString() !== expectedUri) {
-        throw new Error('The workspace comment document changed while it was opening');
-    }
-    controller.createThread(
-        document,
-        reply.thread.range ?? new vscode.Range(0, 0, 0, 0),
-        reply.text ?? '',
-        reply.thread
-    );
-}
-
-function findOpenDocument(uri: vscode.Uri): vscode.TextDocument | undefined {
-    const target = uri.toString();
-    return vscode.workspace.textDocuments.find(document =>
-        document.uri.toString() === target
-    );
-}
-
-function extractFilePath(uri: vscode.Uri): string {
-    if (uri.scheme === 'file') {
-        return vscode.workspace.asRelativePath(uri, false);
-    }
-    return uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
-}
-
 function relativePathInRoot(filePath: string, root: string): string | undefined {
     const relative = path.relative(root, filePath);
     if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`)
@@ -1604,10 +1276,6 @@ function relativePathInRoot(filePath: string, root: string): string | undefined 
         return undefined;
     }
     return relative.split(path.sep).join('/');
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 export function deactivate(): void {}

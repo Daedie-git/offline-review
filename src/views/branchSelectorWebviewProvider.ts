@@ -3,6 +3,7 @@ import { GitService } from '../git/gitService';
 import { LocalPrManager } from '../services/localPrManager';
 import { GitWorktreeInfo, LocalPr, ReviewMode } from '../types';
 import { getNonce } from './webviewNonce';
+import { errorMessage } from '../util/guards';
 
 interface BranchSelection {
     base: string;
@@ -305,6 +306,3 @@ function isWebviewMessage(value: unknown): value is WebviewMessage {
         && typeof (value as { type?: unknown }).type === 'string';
 }
 
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}

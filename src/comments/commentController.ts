@@ -11,6 +11,7 @@ import {
 } from '../types';
 import { getDiffDocumentUri } from '../git/gitService';
 import { isEffectiveReviewProjection, ReviewAnchorResolver } from './reviewAnchorResolver';
+import { commentBodyText, findOpenDocument } from '../util/editor';
 
 interface ThreadData {
     readonly reviewId: string;
@@ -632,7 +633,7 @@ export class ReviewCommentController {
         }
         for (const thread of this.threads.values()) {
             if (thread.comments.some(candidate =>
-                commentBody(candidate) === commentBody(comment)
+                commentBodyText(candidate) === commentBodyText(comment)
                 && candidate.author.name === comment.author.name
             )) {
                 return thread;
@@ -658,19 +659,8 @@ function threadKey(threadId: string, uri: vscode.Uri): string {
     return `${threadId}::${uri.toString()}`;
 }
 
-function findOpenDocument(uri: vscode.Uri): vscode.TextDocument | undefined {
-    const target = uri.toString();
-    return vscode.workspace.textDocuments.find(document =>
-        document.uri.toString() === target
-    );
-}
-
 function uriFilePath(uri: vscode.Uri): string {
     return uri.path.startsWith('/') ? uri.path.slice(1) : uri.path;
-}
-
-function commentBody(comment: vscode.Comment): string {
-    return typeof comment.body === 'string' ? comment.body : comment.body.value;
 }
 
 function targetFromPlan(

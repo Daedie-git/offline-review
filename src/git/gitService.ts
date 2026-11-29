@@ -17,6 +17,7 @@ import {
     WorktreeDiffDocument,
     WorktreeDiffPlan,
 } from '../types';
+import { isFullObjectId, isUuid } from '../util/guards';
 
 const MAX_GIT_OUTPUT = 10 * 1024 * 1024;
 const DEFAULT_GIT_TIMEOUT = 30_000;
@@ -185,9 +186,6 @@ export class GitService {
     private readonly _onDidChangeWorktreeSelection = new vscode.EventEmitter<GitWorktreeInfo>();
     readonly onDidChangeWorktreeSelection = this._onDidChangeWorktreeSelection.event;
 
-    /** Compatibility event for named-branch checkouts. */
-    private readonly _onDidChangeBranch = new vscode.EventEmitter<string>();
-    readonly onDidChangeBranch = this._onDidChangeBranch.event;
     private readonly _onDidChangeCheckout = new vscode.EventEmitter<GitCheckoutChange>();
     readonly onDidChangeCheckout = this._onDidChangeCheckout.event;
     private readonly _onDidChangeHead = new vscode.EventEmitter<void>();
@@ -197,7 +195,6 @@ export class GitService {
 
     private readonly disposables: vscode.Disposable[] = [
         this._onDidChangeWorktreeSelection,
-        this._onDidChangeBranch,
         this._onDidChangeCheckout,
         this._onDidChangeHead,
     ];
@@ -289,9 +286,6 @@ export class GitService {
                 this._lastBranch = currentBranch;
                 this._lastCommit = currentCommit;
                 this._onDidChangeCheckout.fire({ previousBranch, branch: currentBranch });
-                if (currentBranch !== undefined) {
-                    this._onDidChangeBranch.fire(currentBranch);
-                }
             } else if (currentCommit !== this._lastCommit) {
                 this._lastCommit = currentCommit;
                 this._onDidChangeHead.fire();
@@ -1116,14 +1110,6 @@ function isPathInside(root: string, candidate: string, allowEqual: boolean = fal
     return relative !== '..'
         && !relative.startsWith(`..${path.sep}`)
         && !path.isAbsolute(relative);
-}
-
-function isFullObjectId(value: string): boolean {
-    return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value);
-}
-
-function isUuid(value: string): boolean {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
 function assertFullObjectId(value: string, label: string): void {
