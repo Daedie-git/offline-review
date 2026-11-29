@@ -2256,7 +2256,11 @@ test('a HEAD notice that the applied plan already reflects does not rebuild it',
             getCurrentBranch: async () => 'feature',
             isCheckoutAt: async (root, branch, head) => root === '/r' && branch === 'feature' && head === 'c'.repeat(40),
         },
-        changedFilesProvider: { getDiffPlan: () => plan },
+        changedFilesProvider: {
+            getDiffPlan: () => plan,
+            getPreparedState: () => ({ plan, files: [] }),
+            prepareRefresh: async () => ({ plan: { ...plan }, files: [] }),
+        },
     });
     await session.handleHeadChanged();
     assert.deepEqual(calls, [], 'an open diff on the current plan stays usable');
@@ -2286,4 +2290,44 @@ test('a superseded lookup failure leaves the newer review alone', async () => {
     failLookup();
     assert.equal(await older, 'superseded');
     session.dispose();
+});
+
+test('a HEAD check that a switch overtook during its last Git read does not republish', async () => {
+    installVscodeMock('/tmp/offline-review-head-last-await');
+    const reviewA = { id: 'a', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const plan = { kind: 'branch', reviewId: 'a', targetBranch: 'feature', targetCommit: 'b'.repeat(40) };
+    let answer;
+    const { session, calls, registry } = bugFixSession({
+        registry: { active: reviewA },
+        gitService: {
+            isLocalWorktreeSelected: () => true,
+            getCurrentBranch: async () => 'feature',
+            getCommitHash: () => new Promise(resolve => { answer = () => resolve('c'.repeat(40)); }),
+        },
+        changedFilesProvider: { getDiffPlan: () => plan },
+    });
+    const handling = session.handleHeadChanged();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    session.transitionCoordinator.beginTransition(); // switch to B starts and wins
+    registry.active = { id: 'b', mode: 'uncommitted', branch: 'feature' };
+    answer();
+    await handling;
+    assert.deepEqual(calls, []);
+});
+
+test('a worktree plan with the same HEAD but different files is rebuilt on a HEAD change', async () => {
+    installVscodeMock('/tmp/offline-review-head-roundtrip');
+    const uncommitted = { id: 'u', mode: 'uncommitted', branch: 'feature' };
+    const plan = { kind: 'worktree', reviewId: 'u', worktreeRoot: '/r', branch: 'feature', headCommit: 'c'.repeat(40) };
+    const { session, calls } = bugFixSession({
+        registry: { active: uncommitted },
+        gitService: { isLocalWorktreeSelected: () => true, getCurrentBranch: async () => 'feature', isCheckoutAt: async () => true },
+        changedFilesProvider: {
+            getDiffPlan: () => plan,
+            getPreparedState: () => ({ plan, files: [{ status: 'modified', filePath: 'x.ts' }] }),
+            prepareRefresh: async () => ({ plan: { ...plan }, files: [] }), // the reset discarded x.ts
+        },
+    });
+    await session.handleHeadChanged();
+    assert.deepEqual(calls, [['transition', 'u', { persistSelection: false }]]);
 });

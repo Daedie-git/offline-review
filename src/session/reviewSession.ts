@@ -749,16 +749,18 @@ export class ReviewSession implements vscode.Disposable {
     private async worktreeComparisonUnchanged(
         active: Review,
         plan: WorktreeDiffPlan,
-        files: PreparedDiffState['files']
+        files: PreparedDiffState['files'],
+        { trustCheckoutOnScanFailure = true }: { trustCheckoutOnScanFailure?: boolean } = {}
     ): Promise<boolean> {
         let fresh: PreparedDiffState;
         try {
             fresh = await this.changedFilesProvider.prepareRefresh(active);
         } catch {
             // The file list cannot be checked right now (say, a locked Git
-            // index). Show the comment change for the known files, but only
-            // while the checkout still is the one the plan shows.
-            return this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
+            // index). A comment reload may still use the known files while
+            // the checkout is unchanged; other callers assume a change.
+            return trustCheckoutOnScanFailure
+                && this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
         }
         // JSON keeps paths containing separators distinct.
         const key = (list: PreparedDiffState['files']): string => JSON.stringify(list
@@ -1113,11 +1115,19 @@ export class ReviewSession implements vscode.Disposable {
         }
     }
 
-    /** Whether the applied plan already reflects the checkout's current HEAD. */
-    private async planShowsCurrentHead(plan: DiffPlan | undefined): Promise<boolean> {
+    /**
+     * Whether the applied plan already reflects the checkout: for an
+     * uncommitted review the same HEAD is not enough (a reset away and back
+     * discards edits), so the changed files are rescanned too.
+     */
+    private async planShowsCurrentHead(active: Review, plan: DiffPlan | undefined): Promise<boolean> {
         try {
             if (plan?.kind === 'worktree') {
-                return await this.gitService.isCheckoutAt(plan.worktreeRoot, plan.branch, plan.headCommit);
+                const prepared = this.changedFilesProvider.getPreparedState();
+                return prepared?.plan === plan
+                    && await this.worktreeComparisonUnchanged(active, plan, prepared.files, {
+                        trustCheckoutOnScanFailure: false,
+                    });
             }
             if (plan?.kind === 'branch') {
                 return await this.gitService.getCommitHash(plan.targetBranch) === plan.targetCommit;
@@ -1177,8 +1187,25 @@ export class ReviewSession implements vscode.Disposable {
             await this.clearReviewUi();
             return;
         }
-        if (await this.planShowsCurrentHead(plan)) {
+        if (await this.planShowsCurrentHead(active, plan)) {
             return; // e.g. the transition this notice waited for already applied it
+        }
+        // That check awaited Git too: re-verify ownership before rebuilding.
+        if (this.disposed
+            || !this.transitionCoordinator.isCurrent(generation)
+            || !this.isIdle()
+            || this.reviewRegistry.getActiveReview()?.id !== active.id
+            || this.changedFilesProvider.getDiffPlan() !== plan) {
+            if (!this.disposed
+                && this.reviewRegistry.getActiveReview()?.id === active.id
+                && this.changedFilesProvider.getDiffPlan() === plan) {
+                this.headCheckDeferred = true; // same review: keep the notice
+                if (this.isIdle()) {
+                    this.headCheckDeferred = false;
+                    void this.handleHeadChanged();
+                }
+            }
+            return;
         }
         // Same review, new commit: refresh without re-recording the selection.
         await this.transitionToReview(active, { persistSelection: false });
