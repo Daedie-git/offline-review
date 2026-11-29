@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerAll } from './registerAll';
 import { WorkspaceCommentStorage } from '../workspaceComments/storage';
 import { CodeCommentThreadItem } from '../workspaceComments/provider';
 import { WorkspaceCommentOpener } from '../workspaceComments/wiring';
@@ -17,11 +18,11 @@ export function registerWorkspaceCommentViewCommands({
     reloadWorkspaceComments,
     reportWorkspaceCommentFailure,
 }: WorkspaceCommentCommandDependencies): vscode.Disposable[] {
-    return [
-        vscode.commands.registerCommand('localPrReview.refreshCodeComments', () => {
+    return registerAll(register => {
+        register('localPrReview.refreshCodeComments', () => {
             reloadWorkspaceComments();
-        }),
-        vscode.commands.registerCommand('localPrReview.clearCodeComments', async () => {
+        });
+        register('localPrReview.clearCodeComments', async () => {
             try {
                 if (workspaceCommentStorage.load().threads.length === 0) {
                     vscode.window.showInformationMessage('No workspace code comments to clear.');
@@ -39,8 +40,8 @@ export function registerWorkspaceCommentViewCommands({
             } catch (error: unknown) {
                 reportWorkspaceCommentFailure('clear', error);
             }
-        }),
-        vscode.commands.registerCommand(
+        });
+        register(
             'localPrReview.openCodeComment',
             async (item: CodeCommentThreadItem) => {
                 try {
@@ -68,5 +69,5 @@ export function registerWorkspaceCommentViewCommands({
                 }
             }
         )
-    ];
+    });
 }

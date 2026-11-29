@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerAll } from './registerAll';
 import { ReviewCommentController } from '../comments/commentController';
 import { ReviewFileDecorationProvider } from '../decorations/fileDecorationProvider';
 import { GitFileContentProvider } from '../git/gitFileContentProvider';
@@ -51,21 +52,21 @@ export function registerReviewCommands({
     fileDecorationProvider,
     gitFileContentProvider,
 }: ReviewCommandDependencies): vscode.Disposable[] {
-    return [
-        vscode.commands.registerCommand('localPrReview.createReview', async () => {
+    return registerAll(register => {
+        register('localPrReview.createReview', async () => {
             if (branchSelectorProvider.getMode() === 'uncommitted') {
                 await session.reviewUncommitted();
             } else {
                 await session.reviewActiveBranch();
             }
-        }),
-        vscode.commands.registerCommand('localPrReview.reviewUncommitted', async () => {
+        });
+        register('localPrReview.reviewUncommitted', async () => {
             await session.reviewUncommitted();
-        }),
-        vscode.commands.registerCommand('localPrReview.reviewActiveBranch', async () => {
+        });
+        register('localPrReview.reviewActiveBranch', async () => {
             await session.reviewActiveBranch();
-        }),
-        vscode.commands.registerCommand(
+        });
+        register(
             'localPrReview.activateReview',
             async (item: LocalPrItem | LocalPr | string | undefined) => {
                 const reviewId = item instanceof LocalPrItem
@@ -80,8 +81,8 @@ export function registerReviewCommands({
                     await session.activateReviewFromUi(review);
                 }
             }
-        ),
-        vscode.commands.registerCommand(
+        );
+        register(
             'localPrReview.deleteReview',
             async (item?: LocalPrItem | string) => {
                 const reviewId = typeof item === 'string' ? item : item?.review.id;
@@ -112,8 +113,8 @@ export function registerReviewCommands({
                     fileDecorationProvider.refresh();
                 }
             }
-        ),
-        vscode.commands.registerCommand('localPrReview.clearActiveReview', async () => {
+        );
+        register('localPrReview.clearActiveReview', async () => {
             const active = localPrManager.getActiveReview();
             if (!active) {
                 vscode.window.showInformationMessage('No active review to clear.');
@@ -137,8 +138,8 @@ export function registerReviewCommands({
             localPrManager.deleteReview(active.id);
             await session.clearReviewUi(generation, true);
             vscode.window.showInformationMessage('Active review cleared.');
-        }),
-        vscode.commands.registerCommand('localPrReview.clearAllReviews', async () => {
+        });
+        register('localPrReview.clearAllReviews', async () => {
             const count = localPrManager.listReviews().length;
             if (count === 0) {
                 vscode.window.showInformationMessage('No reviews to clear.');
@@ -156,8 +157,8 @@ export function registerReviewCommands({
             localPrManager.clearAllReviews();
             await session.clearReviewUi(generation, true);
             vscode.window.showInformationMessage('All reviews and comments cleared.');
-        }),
-        vscode.commands.registerCommand('localPrReview.refreshFiles', async () => {
+        });
+        register('localPrReview.refreshFiles', async () => {
             const plan = changedFilesProvider.getDiffPlan();
             if (plan?.kind === 'worktree') {
                 gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
@@ -194,8 +195,8 @@ export function registerReviewCommands({
             } else {
                 await session.reviewActiveBranch({ quiet: true });
             }
-        }),
-        vscode.commands.registerCommand('localPrReview.expandAll', async () => {
+        });
+        register('localPrReview.expandAll', async () => {
             for (const item of changedFilesProvider.getAllExpandableItems()) {
                 try {
                     await changedFilesTreeView.reveal(item, {
@@ -207,8 +208,8 @@ export function registerReviewCommands({
                     // Tree contents may have changed while expanding.
                 }
             }
-        }),
-        vscode.commands.registerCommand(
+        });
+        register(
             'localPrReview.goToFileComment',
             async (argument?: FileChangeItem | vscode.Uri) => {
                 const uri = argument instanceof vscode.Uri
@@ -235,8 +236,8 @@ export function registerReviewCommands({
                 editor.selection = new vscode.Selection(thread.range.start, thread.range.start);
                 editor.revealRange(thread.range, vscode.TextEditorRevealType.InCenter);
             }
-        ),
-        vscode.commands.registerCommand(
+        );
+        register(
             'localPrReview.openFile',
             async (item: FileChangeItem) => {
                 await vscode.window.showTextDocument(vscode.Uri.joinPath(
@@ -244,8 +245,8 @@ export function registerReviewCommands({
                     item.fileChange.filePath
                 ));
             }
-        ),
-        vscode.commands.registerCommand(
+        );
+        register(
             'localPrReview.openDiff',
             async (item: FileChangeItem) => {
                 const review = localPrManager.getReviewById(item.diffPlan.reviewId);
@@ -264,8 +265,8 @@ export function registerReviewCommands({
                     item.diffPlan
                 );
             }
-        ),
-        vscode.commands.registerCommand('localPrReview.openAllDiffs', async () => {
+        );
+        register('localPrReview.openAllDiffs', async () => {
             const files = changedFilesProvider.getAllFileItems();
             if (files.length === 0) {
                 vscode.window.showInformationMessage('No changed files to show.');
@@ -289,14 +290,14 @@ export function registerReviewCommands({
                     `Multi-diff editor failed: ${errorMessage(error)}`
                 );
             }
-        }),
-        vscode.commands.registerCommand('localPrReview.refreshPrs', () => {
+        });
+        register('localPrReview.refreshPrs', () => {
             localPrsProvider.refresh();
-        }),
-        vscode.commands.registerCommand('localPrReview.refreshComments', () => {
+        });
+        register('localPrReview.refreshComments', () => {
             session.reloadCommentsFromDisk();
-        }),
-        vscode.commands.registerCommand(
+        });
+        register(
             'localPrReview.suggestChange',
             async (reply: vscode.CommentReply) => {
                 try {
@@ -353,8 +354,8 @@ export function registerReviewCommands({
                     );
                 }
             }
-        ),
-        vscode.commands.registerCommand(
+        );
+        register(
             'localPrReview.deleteCommentsFile',
             async (item: CommentFileItem | string) => {
                 const reviewId = typeof item === 'string' ? item : item.reviewId;
@@ -380,6 +381,6 @@ export function registerReviewCommands({
                     localCommentsProvider.refresh();
                 }
             }
-        ),
-    ];
+        );
+    });
 }

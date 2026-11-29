@@ -1766,3 +1766,26 @@ test('ReviewSession is testable in isolation: a detached checkout clears an unco
         session.dispose();
     }
 });
+
+test('a failed command registration disposes the commands its group already registered', () => {
+    installVscodeMock('/tmp/offline-review-register-all');
+    const { registerAll } = built('commands/registerAll');
+    const originalRegister = vscode.commands.registerCommand;
+    const disposed = [];
+    vscode.commands.registerCommand = command => {
+        if (command === 'third') {
+            throw new Error('command already exists');
+        }
+        return { dispose: () => disposed.push(command) };
+    };
+    try {
+        assert.throws(() => registerAll(register => {
+            register('first', () => {});
+            register('second', () => {});
+            register('third', () => {});
+        }), /already exists/);
+    } finally {
+        vscode.commands.registerCommand = originalRegister;
+    }
+    assert.deepEqual(disposed, ['first', 'second']);
+});

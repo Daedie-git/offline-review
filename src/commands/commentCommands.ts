@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerAll } from './registerAll';
 import type { ReviewCommentController } from '../comments/commentController';
 import type { WorkspaceCommentController } from '../workspaceComments/controller';
 import { commentBodyText, findOpenDocument } from '../util/editor';
@@ -71,14 +72,14 @@ export function registerCommentCommands(spec: CommentCommandSpec): vscode.Dispos
         }
     };
 
-    return [
-        vscode.commands.registerCommand(ids.add,
-            (reply: vscode.CommentReply) => addOrReply('add', reply)),
-        vscode.commands.registerCommand(ids.reply,
-            (reply: vscode.CommentReply) => addOrReply('reply to', reply)),
+    return registerAll(register => {
+        register(ids.add,
+            (reply: vscode.CommentReply) => addOrReply('add', reply));
+        register(ids.reply,
+            (reply: vscode.CommentReply) => addOrReply('reply to', reply));
         // comments/comment/context: the host passes the Comment and has already
         // written the editor text into comment.body.
-        vscode.commands.registerCommand(ids.save, (comment: HostComment) => {
+        register(ids.save, (comment: HostComment) => {
             mutate('save', () => {
                 const thread = resolveThread(comment);
                 if (!thread) {
@@ -86,10 +87,10 @@ export function registerCommentCommands(spec: CommentCommandSpec): vscode.Dispos
                 }
                 controller.saveEditedComment(thread, comment, commentBodyText(comment));
             });
-        }),
+        });
         // An empty draft's cancel receives the CommentReply; an in-place edit's
         // cancel receives the Comment, whose body may hold the discarded draft.
-        vscode.commands.registerCommand(ids.cancel, (arg: vscode.CommentReply | HostComment) => {
+        register(ids.cancel, (arg: vscode.CommentReply | HostComment) => {
             if (isCommentReply(arg)) {
                 if (arg.thread.comments.length === 0) {
                     arg.thread.dispose();
@@ -100,14 +101,14 @@ export function registerCommentCommands(spec: CommentCommandSpec): vscode.Dispos
             if (thread) {
                 controller.discardCommentEdits(thread);
             }
-        }),
-        vscode.commands.registerCommand(ids.resolve, (thread: vscode.CommentThread) => {
+        });
+        register(ids.resolve, (thread: vscode.CommentThread) => {
             mutate('resolve', () => controller.resolveThread(thread));
-        }),
-        vscode.commands.registerCommand(ids.unresolve, (thread: vscode.CommentThread) => {
+        });
+        register(ids.unresolve, (thread: vscode.CommentThread) => {
             mutate('unresolve', () => controller.unresolveThread(thread));
-        }),
-        vscode.commands.registerCommand(ids.edit, (comment: HostComment) => {
+        });
+        register(ids.edit, (comment: HostComment) => {
             const thread = resolveThread(comment);
             if (!thread) {
                 spec.onFailure('edit', new Error(STALE_COMMENT));
@@ -121,8 +122,8 @@ export function registerCommentCommands(spec: CommentCommandSpec): vscode.Dispos
                     : vscode.CommentMode.Preview;
             }
             thread.comments = [...thread.comments];
-        }),
-        vscode.commands.registerCommand(ids.delete, async (comment: HostComment) => {
+        });
+        register(ids.delete, async (comment: HostComment) => {
             const thread = resolveThread(comment);
             if (!thread) {
                 spec.onFailure('delete', new Error(STALE_COMMENT));
@@ -136,8 +137,8 @@ export function registerCommentCommands(spec: CommentCommandSpec): vscode.Dispos
             if (answer === 'Delete') {
                 mutate('delete', () => controller.deleteComment(thread, comment));
             }
-        }),
-    ];
+        });
+    });
 }
 
 /** Create the first comment of a review (diff) thread. */
