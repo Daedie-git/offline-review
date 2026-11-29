@@ -1625,3 +1625,44 @@ test('package contributes distinct thread vs in-place edit comment menus', () =>
         'Save must appear on the in-place edit form'
     );
 });
+
+test('disposing GitService while it waits for the repository abandons discovery', async () => {
+    const repository = temporaryDirectory('offline-review-dispose-wait-');
+    git(repository, 'init', '-b', 'main');
+    installVscodeMock(repository);
+    let listener;
+    let listenerDisposed = false;
+    const api = {
+        repositories: [],
+        onDidOpenRepository(callback) {
+            listener = callback;
+            return { dispose: () => { listenerDisposed = true; } };
+        },
+    };
+    const originalGetExtension = vscode.extensions.getExtension;
+    vscode.extensions.getExtension = () => ({
+        isActive: true,
+        exports: { getAPI: () => api },
+    });
+    try {
+        const { GitService } = built('git/gitService');
+        const service = new GitService(repository);
+        const initializing = service.initialize();
+        for (let attempt = 0; attempt < 100 && !listener; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.ok(listener, 'initialize() is waiting for the repository to open');
+        service.dispose();
+        assert.equal(await initializing, false);
+        assert.equal(listenerDisposed, true);
+
+        let stateListeners = 0;
+        listener({
+            rootUri: vscode.Uri.file(repository),
+            state: { HEAD: undefined, onDidChange: () => { stateListeners++; return { dispose() {} }; } },
+        });
+        assert.equal(stateListeners, 0, 'a late repository never gains a state listener');
+    } finally {
+        vscode.extensions.getExtension = originalGetExtension;
+    }
+});

@@ -206,7 +206,10 @@ export class GitService {
         this.selectedWorktreeRoot = this.localWorkspaceRoot;
     }
 
+    private disposed = false;
+
     dispose(): void {
+        this.disposed = true;
         for (const disposable of this.disposables.splice(0)) {
             disposable.dispose();
         }
@@ -229,6 +232,9 @@ export class GitService {
         } catch {
             return false;
         }
+        if (this.disposed) {
+            return false;
+        }
 
         const matchingRepository = api.repositories.find(repo =>
             sameRoot(repo.rootUri.fsPath, this.localWorktreeRoot)
@@ -240,21 +246,29 @@ export class GitService {
         }
 
         return new Promise<boolean>((resolve) => {
-            const timeout = setTimeout(() => {
-                disposable.dispose();
-                resolve(false);
-            }, 10_000);
-
-            const disposable = api.onDidOpenRepository((repo: GitRepository) => {
-                if (!sameRoot(repo.rootUri.fsPath, this.localWorktreeRoot)) {
-                    return;
-                }
+            // Disposal while waiting abandons discovery rather than attaching
+            // a listener to an already torn-down service.
+            const finish = (repo: GitRepository | undefined): void => {
                 clearTimeout(timeout);
-                disposable.dispose();
-                this.repo = repo;
-                this.trackBranchChanges();
-                resolve(true);
+                listener.dispose();
+                const index = this.disposables.indexOf(cancel);
+                if (index >= 0) {
+                    this.disposables.splice(index, 1);
+                }
+                if (repo) {
+                    this.repo = repo;
+                    this.trackBranchChanges();
+                }
+                resolve(Boolean(repo));
+            };
+            const timeout = setTimeout(() => finish(undefined), 10_000);
+            const listener = api.onDidOpenRepository((repo: GitRepository) => {
+                if (sameRoot(repo.rootUri.fsPath, this.localWorktreeRoot)) {
+                    finish(repo);
+                }
             });
+            const cancel = { dispose: () => finish(undefined) };
+            this.disposables.push(cancel);
         });
     }
 
@@ -272,7 +286,7 @@ export class GitService {
     }
 
     private trackBranchChanges(): void {
-        if (!this.repo) {
+        if (!this.repo || this.disposed) {
             return;
         }
 
