@@ -230,11 +230,37 @@ each move of that ownership stranded a case. Contract:
    notice during it re-checks once, so a checkout change during recovery
    is not published as healthy.
 
+Plan-review additions (rev 6b):
+7. Serviced notices: each full read records, at its start, the newest
+   notice number it services. A completion may demand a full read only for
+   a notice newer than the newest serviced one; an older read's completion
+   never spends the same notice again.
+8. Verification is tracked independently of which read clears a failure.
+   A checkout value from a read that started before the latest notice is
+   unverified: publish it, but demand one verification full read; the
+   selector reports healthy only once a checkout read started after the
+   latest notice has succeeded. Tests assert it is never posted as healthy
+   with the pre-notice checkout, not only the final state.
+9. A review publication (setReviewState) counts as a notice, healthy or not.
+10. Manual Retry queues behind a running full read; the read it starts
+    satisfies pending automatic demand.
+11. Components distinguish not loaded, failed and successful (possibly
+    empty). Display-base inference reruns when checkout arrives after
+    branches, never runs from a failed or not-loaded list, and is
+    discarded if its inputs or review state changed.
+12. getBranches exposes local and remote outcomes separately (not
+    attempted, failed, successful). On remote failure, cached remotes stay
+    omitted, as today.
+
 Costs (agreed trade-offs; findings that contradict them are rejected):
 - Healthy, steady status traffic: zero selector reads from recovery, plus
   at most one re-check at the recovery transition.
-- Persistent outage: one coalesced full read per notice burst (one in
-  flight, one pending), no timer; manual Retry always reads.
+- Persistent outage: one full read per batch of notices that arrived
+  after the last serviced one (one in flight, one pending), no timer; a
+  finite burst inside one failing read costs one follow-up. Manual Retry
+  always reads.
+- Measured by tests with gated reads, counting full-read starts, peak
+  concurrency and Git calls.
 
 Case table (all four rounds; each becomes a test):
 | # | Case | Rule |
