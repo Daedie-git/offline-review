@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { GitService, RemoteBranchesUnavailableError } from '../git/gitService';
+import { BranchOutcomes, GitService, RemoteBranchesUnavailableError } from '../git/gitService';
 import { ReviewRegistry } from '../services/reviewRegistry';
 import { DiffPlan, GitWorktreeInfo, Review, ReviewMode } from '../types';
 import { errorMessage } from '../util/guards';
@@ -18,24 +18,36 @@ interface ReviewViewState {
     mode?: ReviewMode;
 }
 
-interface BranchList {
-    branches: string[];
-    remotesUnavailable: boolean;
-}
+type Outcome<T> = { status: 'success'; value: T } | { status: 'failed'; error: unknown };
 
-type ReadScope = 'full' | 'branches' | 'worktrees';
+type Component<T> = {
+    ticket: number;
+    status: 'not-loaded' | 'success' | 'failed';
+    value?: T;
+};
 
-interface SelectorRead {
-    readonly scope: ReadScope;
-    readonly followUp: boolean;
-    noticed: boolean;
+function component<T>(): Component<T> { return { ticket: 0, status: 'not-loaded' }; }
+
+function accept<T>(component: Component<T>, ticket: number, outcome: Outcome<T>): boolean {
+    if (component.ticket !== ticket) return false;
+    component.status = outcome.status;
+    if (outcome.status === 'success') component.value = outcome.value;
+    return true;
 }
 
 export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider {
     /** Lists whose refresh failure has been reported since they last succeeded. */
     private readonly refreshFailuresReported = new Set<'branches' | 'worktrees'>();
-    private readonly gitFailures = new Set<'checkout' | 'branches' | 'worktrees'>();
-    private remotesUnavailable = false;
+    private readonly checkout = component<{ branch: string; notice: number }>();
+    private readonly localBranches = component<string[]>();
+    private readonly remoteBranches = component<string[]>();
+    private readonly worktrees = component<GitWorktreeInfo[]>();
+    private notice = 0;
+    private servicedNotice = 0;
+    private verificationNotice = 0;
+    private fullRead: Promise<void> | undefined;
+    private manualRetry: { promise: Promise<void>; resolve: () => void } | undefined;
+    private readonly listReads = new Set<symbol>();
 
     public static readonly viewType = 'localPrReview.branchSelector';
 
@@ -49,12 +61,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     private inferredBase = false;
     private compareBranch = '';
     private mode: ReviewMode;
-    private currentBranch = '';
-    private checkoutKnown = false;
-    private branches: string[] = [];
-    private worktrees: GitWorktreeInfo[] = [];
-    // The full ticket also owns each list until a newer read of that list starts.
-    private readonly reads = new Map<ReadScope, SelectorRead>();
+    private reviewBranch: string | undefined;
     private reviewRevision = 0;
 
     constructor(
@@ -73,7 +80,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         _context: vscode.WebviewViewResolveContext,
         _token: vscode.CancellationToken
     ): void {
-        this.reads.clear();
+        this.invalidateComponents();
         this.view = webviewView;
         webviewView.webview.options = {
             enableScripts: true,
@@ -88,7 +95,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             }
             switch (message.type) {
                 case 'requestState':
-                    await this.pushFullState().catch(() => undefined);
+                    await this.requestFullState().catch(() => undefined);
                     break;
                 case 'selectWorktree':
                     if (typeof message.root === 'string' && message.root) {
@@ -97,13 +104,12 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     break;
                 case 'selectBase':
                     if (typeof message.branch === 'string' && message.branch) {
-                        const interrupted = this.advance();
+                        this.reviewRevision++;
                         this._onDidSelectBranches.fire({
                             base: message.branch,
                             compare: this.compareBranch,
                         });
                         this.updateWebview();
-                        if (interrupted) this.refreshIfUnavailable();
                     }
                     break;
                 case 'reviewUncommitted':
@@ -143,97 +149,78 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
     }
 
-    private advance(): boolean {
-        // Full state includes the displayed review; raw list reads do not.
-        this.reviewRevision++;
-        const full = this.reads.get('full');
-        if (full) this.releaseRead(full);
-        return full !== undefined;
+    private invalidateComponents(): void {
+        for (const part of [this.checkout, this.localBranches, this.remoteBranches, this.worktrees]) part.ticket++;
+        this.listReads.clear();
     }
 
-    private beginRead(scope: ReadScope, followUp = false): SelectorRead {
-        const read = { scope, followUp, noticed: false };
-        if (scope === 'full') {
-            this.reads.clear();
-            this.reads.set('branches', read);
-            this.reads.set('worktrees', read);
-        } else {
-            const previous = this.reads.get(scope);
-            if (previous?.scope === scope) read.noticed = previous.noticed;
+    private get checkoutUnverified(): boolean {
+        return (this.checkout.value?.notice ?? 0) < this.verificationNotice;
+    }
+
+    private get gitUnavailable(): boolean {
+        return this.checkoutUnverified || [this.checkout, this.localBranches, this.worktrees].some(part => part.status === 'failed');
+    }
+
+    private requestFullState(): Promise<void> {
+        if (!this.fullRead) return this.startFullRead();
+        if (!this.manualRetry) {
+            let resolve!: () => void;
+            const promise = new Promise<void>(done => { resolve = done; });
+            this.manualRetry = { promise, resolve };
         }
-        this.reads.set(scope, read);
+        return this.manualRetry.promise;
+    }
+
+    private startFullRead(): Promise<void> {
+        this.servicedNotice = this.notice;
+        const read = this.pushFullState();
+        this.fullRead = read;
+        const finish = () => {
+            this.fullRead = undefined;
+            const manual = this.manualRetry;
+            this.manualRetry = undefined;
+            if (manual && this.view) void this.startFullRead().then(manual.resolve, manual.resolve);
+            else this.recoverSince(this.servicedNotice);
+        };
+        void read.then(finish, finish);
         return read;
     }
 
-    private releaseRead(read: SelectorRead): void {
-        for (const [scope, owner] of this.reads) if (owner === read) this.reads.delete(scope);
-    }
-
-    private finishRead(read: SelectorRead): void {
-        if (this.reads.get(read.scope) !== read) return;
-        this.releaseRead(read);
-        // A notice can invalidate a successful recovery snapshot too. Only a
-        // full read spends the follow-up budget; a list read just hands it off.
-        if (read.noticed && !read.followUp) {
-            void this.pushFullState(read.scope === 'full').catch(() => undefined);
+    private recoverSince(started: number): void {
+        if (!this.view || this.fullRead || this.notice <= this.servicedNotice) return;
+        if (this.checkoutUnverified || (this.notice > started && (this.gitUnavailable || this.remoteBranches.status === 'failed'))) {
+            void this.startFullRead().catch(() => undefined);
         }
     }
 
-    private async pushFullState(followUp = false): Promise<void> {
-        const read = this.beginRead('full', followUp);
-        try {
-            const [branches, currentBranch, worktrees] = await Promise.allSettled([
-                this.readBranches(),
-                this.gitService.getCurrentBranch(),
-                this.gitService.listWorktrees(),
-            ]);
-            if (this.reads.get('full') !== read) return;
-            const shown = this.displayedPlan?.();
-            const saved = shown ? undefined : this.reviewRegistry.getActiveReview();
-            this.setGitAvailability('checkout', currentBranch.status === 'fulfilled');
-            this.setGitAvailability('worktrees', worktrees.status === 'fulfilled');
-            if (this.reads.get('worktrees') === read) this.worktrees = worktrees.status === 'fulfilled' ? worktrees.value : [];
-            this.checkoutKnown = currentBranch.status === 'fulfilled';
-            this.currentBranch = currentBranch.status === 'fulfilled' ? currentBranch.value ?? '' : '';
-            if (shown?.kind === 'branch') {
-                this.mode = 'branch';
-                this.baseBranch = shown.baseBranch;
-                this.inferredBase = false;
-                this.compareBranch = shown.targetBranch;
-            } else if (shown) {
-                this.mode = 'uncommitted';
-                this.compareBranch = shown.branch;
-            } else if (saved) {
-                this.applyReview(saved);
-            }
-            this.setGitAvailability('branches', branches.status === 'fulfilled');
-            this.remotesUnavailable = branches.status === 'fulfilled' && branches.value.remotesUnavailable;
-            const ownsBranches = this.reads.get('branches') === read;
-            if (ownsBranches) this.branches = branches.status === 'fulfilled' ? branches.value.branches : [];
-            this.updateWebview();
-            await Promise.all([
-                ownsBranches && this.publishBranches(read, branches.status === 'fulfilled' && !branches.value.remotesUnavailable),
-                this.publishWorktrees(read, worktrees.status === 'fulfilled'),
-                this.inferDisplayedBase(read),
-            ]);
-        } finally {
-            this.finishRead(read);
+    private async pushFullState(): Promise<void> {
+        const checkoutTicket = ++this.checkout.ticket;
+        // Read the checkout after the lists, including any fallback to Local.
+        // Notices during a slow list query are covered by this checkout read.
+        await Promise.allSettled([this.postBranches(false), this.postWorktrees(undefined, false)]);
+        if (checkoutTicket !== this.checkout.ticket) return;
+        const started = this.notice;
+        const [current] = await Promise.allSettled([this.gitService.getCurrentBranch()]);
+        if (!accept(this.checkout, checkoutTicket, current.status === 'fulfilled'
+            ? { status: 'success', value: { branch: current.value ?? '', notice: started } }
+            : { status: 'failed', error: current.reason })) return;
+        if (current.status === 'fulfilled') {
+            if (started < this.notice) this.verificationNotice = this.notice;
+            else this.reviewBranch = undefined;
         }
+        this.updateWebview();
+        await this.inferDisplayedBase();
     }
 
-    private setGitAvailability(part: 'checkout' | 'branches' | 'worktrees', available: boolean): void {
-        if (available) this.gitFailures.delete(part);
-        else this.gitFailures.add(part);
-    }
-
-    private async readBranches(): Promise<BranchList> {
+    private async readBranches(): Promise<BranchOutcomes> {
         try {
-            return { branches: await this.gitService.getBranches(true), remotesUnavailable: false };
+            return await this.gitService.getBranches(true, { outcomes: true });
         } catch (error: unknown) {
             if (error instanceof RemoteBranchesUnavailableError) {
-                return { branches: error.localBranches, remotesUnavailable: true };
+                return { local: { status: 'success', value: error.localBranches }, remote: { status: 'failed', error: error.cause } };
             }
-            throw error;
+            return { local: { status: 'failed', error }, remote: { status: 'not-attempted' } };
         }
     }
 
@@ -254,64 +241,64 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         }
     }
 
-    private async publishBranches(read: SelectorRead, available: boolean): Promise<void> {
-        if (this.reads.get('branches') !== read) return;
-        const posted = await this.view?.webview.postMessage({ type: 'branches', branches: this.branches });
-        if (this.reads.get('branches') === read && available) this.notePublished('branches', posted);
+    private get branches(): string[] {
+        const remote = this.remoteBranches.status === 'success' ? this.remoteBranches.value ?? [] : [];
+        return [...new Set([...(this.localBranches.value ?? []), ...remote])];
     }
 
-    private async postBranches(): Promise<void> {
-        const read = this.beginRead('branches');
+    private async withListRead(action: () => Promise<void>): Promise<void> {
+        const started = this.notice;
+        const read = Symbol();
+        this.listReads.add(read);
         try {
-            const [result] = await Promise.allSettled([this.readBranches()]);
-            if (this.reads.get('branches') !== read) return;
-            if (result.status === 'rejected') {
-                this.reportRefreshFailure('branches', result.reason);
-                return;
-            }
-            this.branches = result.value.branches;
-            await Promise.all([this.publishBranches(read, !result.value.remotesUnavailable), this.inferDisplayedBase(read)]);
+            await action();
         } finally {
-            this.finishRead(read);
+            this.listReads.delete(read);
+            this.recoverSince(started);
         }
     }
 
-    private async postWorktrees(signal?: AbortSignal): Promise<void> {
-        const read = this.beginRead('worktrees');
-        try {
-            const [result] = await Promise.allSettled([this.gitService.listWorktrees()]);
-            if (signal?.aborted || this.reads.get('worktrees') !== read) return;
-            if (result.status === 'rejected') {
-                this.reportRefreshFailure('worktrees', result.reason);
-                return;
-            }
-            this.worktrees = result.value;
-            await this.publishWorktrees(read, true, signal);
-        } finally {
-            this.finishRead(read);
-        }
-    }
-
-    private async publishWorktrees(read: SelectorRead, available: boolean, signal?: AbortSignal): Promise<void> {
-        if (signal?.aborted || this.reads.get('worktrees') !== read) return;
-        let selectedRoot = this.gitService.getSelectedWorktreeRoot();
-        if (!this.worktrees.some(worktree => worktree.root === selectedRoot)) {
-            const local = this.worktrees.find(worktree => worktree.isLocal);
-            if (local) {
-                vscode.window.showErrorMessage(
-                    `The selected Git worktree is no longer linked: ${selectedRoot}. Returning to Local.`
-                );
-                await this.gitService.selectWorktree(local.root, signal);
-                selectedRoot = this.gitService.getSelectedWorktreeRoot();
-            }
-        }
-        if (signal?.aborted || this.reads.get('worktrees') !== read) return;
-        const posted = await this.view?.webview.postMessage({
-            type: 'worktrees',
-            worktrees: this.worktrees,
-            selectedRoot,
+    private postBranches(partial = true): Promise<void> {
+        return this.withListRead(async () => {
+            const localTicket = ++this.localBranches.ticket;
+            const remoteTicket = ++this.remoteBranches.ticket;
+            const { local, remote } = await this.readBranches();
+            const acceptedLocal = accept(this.localBranches, localTicket, local);
+            const acceptedRemote = remote.status !== 'not-attempted' && accept(this.remoteBranches, remoteTicket, remote);
+            if (!acceptedLocal && !acceptedRemote) return;
+            if (partial && local.status === 'failed') this.reportRefreshFailure('branches', local.error);
+            this.updateWebview();
+            const posted = await this.view?.webview.postMessage({ type: 'branches', branches: this.branches });
+            if (localTicket === this.localBranches.ticket && remoteTicket === this.remoteBranches.ticket
+                && local.status === 'success' && remote.status === 'success') this.notePublished('branches', posted);
+            if (partial) await this.inferDisplayedBase();
         });
-        if (this.reads.get('worktrees') === read && available) this.notePublished('worktrees', posted);
+    }
+
+    private postWorktrees(signal?: AbortSignal, partial = true): Promise<void> {
+        return this.withListRead(async () => {
+            const ticket = ++this.worktrees.ticket;
+            const [result] = await Promise.allSettled([this.gitService.listWorktrees()]);
+            if (signal?.aborted || !accept(this.worktrees, ticket, result.status === 'fulfilled'
+                ? { status: 'success', value: result.value } : { status: 'failed', error: result.reason })) return;
+            if (partial && result.status === 'rejected') this.reportRefreshFailure('worktrees', result.reason);
+            this.updateWebview();
+            const worktrees = this.worktrees.value ?? [];
+            let selectedRoot = this.gitService.getSelectedWorktreeRoot();
+            if (result.status === 'fulfilled' && !worktrees.some(worktree => worktree.root === selectedRoot)) {
+                const local = worktrees.find(worktree => worktree.isLocal);
+                if (local) {
+                    vscode.window.showErrorMessage(
+                        `The selected Git worktree is no longer linked: ${selectedRoot}. Returning to Local.`
+                    );
+                    await this.gitService.selectWorktree(local.root, signal);
+                    selectedRoot = this.gitService.getSelectedWorktreeRoot();
+                }
+            }
+            if (signal?.aborted || this.worktrees.ticket !== ticket) return;
+            const posted = await this.view?.webview.postMessage({ type: 'worktrees', worktrees, selectedRoot });
+            if (this.worktrees.ticket === ticket && result.status === 'fulfilled') this.notePublished('worktrees', posted);
+        });
     }
 
     private inferBase(branches: string[], current: string, shown?: DiffPlan, saved?: Review): Promise<string | undefined> | undefined {
@@ -322,14 +309,16 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         return this.defaultBase(branches, current).then(inferred => inferred ?? '', () => '');
     }
 
-    private async inferDisplayedBase(read: SelectorRead): Promise<void> {
-        if (!this.checkoutKnown) return;
+    private async inferDisplayedBase(): Promise<void> {
+        const parts = [this.checkout, this.localBranches, this.remoteBranches];
+        if (this.checkoutUnverified || parts.some(part => part.status !== 'success')) return;
+        const values = parts.map(part => part.value);
         const revision = this.reviewRevision;
-        const { branches, currentBranch } = this;
         const shown = this.displayedPlan?.();
-        const base = await this.inferBase(branches, currentBranch, shown, shown ? undefined : this.reviewRegistry.getActiveReview());
-        if (base === undefined || this.reads.get(read.scope) !== read
-            || revision !== this.reviewRevision || branches !== this.branches || currentBranch !== this.currentBranch) return;
+        const base = await this.inferBase(this.branches, this.checkout.value?.branch ?? '', shown,
+            shown ? undefined : this.reviewRegistry.getActiveReview());
+        if (base === undefined || !this.view || this.checkoutUnverified || revision !== this.reviewRevision
+            || parts.some((part, index) => part.value !== values[index] || part.status !== 'success')) return;
         this.baseBranch = base;
         this.inferredBase = true;
         this.updateWebview();
@@ -351,7 +340,8 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         // As in the review session: a local base yields to the upstream it
         // tracks when that ref is local, so opening the sidebar cannot save a
         // stale local main as the preferred base.
-        const sole = await this.gitService.getSoleLocalBranch(current);
+        const alternatives = this.localBranches.value?.filter(branch => branch !== current) ?? [];
+        const sole = alternatives.length === 1 ? alternatives[0] : undefined;
         const upstream = sole ? await this.gitService.getUpstreamBranch(sole).catch(() => undefined) : undefined;
         return upstream && upstream !== current && branches.includes(upstream) ? upstream : sole;
     }
@@ -362,9 +352,9 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             base: this.baseBranch,
             compare: this.compareBranch,
             mode: this.mode,
-            currentBranch: this.gitFailures.has('checkout') ? '' : this.currentBranch,
-            gitUnavailable: this.gitFailures.size > 0,
-            remotesUnavailable: this.remotesUnavailable,
+            currentBranch: this.checkout.status === 'failed' ? '' : this.reviewBranch ?? this.checkout.value?.branch ?? '',
+            gitUnavailable: this.gitUnavailable,
+            remotesUnavailable: this.remoteBranches.status === 'failed',
             selectedWorktreeRoot: this.gitService.getSelectedWorktreeRoot(),
         });
     }
@@ -374,21 +364,19 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     getMode(): ReviewMode { return this.mode; }
 
     setTargetBranch(branch: string): void {
-        const interrupted = this.advance();
+        this.reviewRevision++;
         this.compareBranch = branch;
         this.updateWebview();
-        if (interrupted) this.refreshIfUnavailable();
     }
 
     setMode(mode: ReviewMode): void {
-        const interrupted = this.advance();
+        this.reviewRevision++;
         this.mode = mode;
         this.updateWebview();
-        if (interrupted) this.refreshIfUnavailable();
     }
 
     setReviewState(state: ReviewViewState): void {
-        this.advance();
+        this.reviewRevision++;
         if (state.review) {
             this.applyReview(state.review);
         }
@@ -403,21 +391,23 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             this.mode = state.mode;
         }
         if (state.currentBranch !== undefined) {
-            this.currentBranch = state.currentBranch;
+            this.reviewBranch = state.currentBranch;
         }
-        this.updateWebview();
         this.refreshIfUnavailable();
+        this.updateWebview();
     }
 
     refresh(): void {
-        this.pushFullState().catch(() => undefined);
+        void this.requestFullState().catch(() => undefined);
     }
 
     refreshIfUnavailable(): void {
-        if (!this.view || (!this.gitFailures.size && !this.remotesUnavailable)) return;
-        const read = this.reads.get('full') ?? this.reads.get('branches') ?? this.reads.get('worktrees');
-        if (read) read.noticed = true;
-        else this.refresh();
+        this.notice++;
+        if (this.fullRead || this.gitUnavailable || this.remoteBranches.status === 'failed') {
+            this.verificationNotice = this.notice;
+            if (this.checkout.status === 'success') this.updateWebview();
+        }
+        if (!this.listReads.size) this.recoverSince(this.notice - 1);
     }
 
     private applyReview(review: Review | undefined): void {
@@ -440,8 +430,10 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     }
 
     dispose(): void {
-        this.reads.clear();
+        this.invalidateComponents();
         this.view = undefined;
+        this.manualRetry?.resolve();
+        this.manualRetry = undefined;
         this.worktreePick?.abort();
         this.messages?.dispose();
         this._onDidSelectBranches.dispose();

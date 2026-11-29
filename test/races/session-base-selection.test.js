@@ -236,7 +236,7 @@ test('a state request during a Git outage does not describe the old checkout as 
     await ui.message({ type: 'requestState' });
     assert.equal(ui.state.currentBranch, 'main');
     assert.equal(ui.state.gitUnavailable, true);
-    assert.deepEqual(ui.branches, []);
+    assert.deepEqual(ui.branches, ['feature', 'main'], 'a failed list retains its last good local branches');
 });
 
 for (const empty of [false, true]) {
@@ -337,7 +337,8 @@ test('Active branch resolves the advertised primary instead of persisting the of
 });
 
 for (const interruptedBy of ['another notice', 'a newer mode']) {
-    test(`automatic selector recovery retries after ${interruptedBy} interrupts it`, async t => {
+    test(interruptedBy === 'another notice' ? 'a notice during a failing retry starts a follow-up'
+        : 'a newer mode does not cancel in-flight selector recovery', async t => {
         const ui = editor(t, repository(t));
         const restored = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
         await ui.activate();
@@ -366,8 +367,9 @@ for (const interruptedBy of ['another notice', 'a newer mode']) {
         pending.release();
         await retries.mock.calls[0].result;
         await new Promise(resolve => setImmediate(resolve));
-        assert.equal(retries.mock.callCount(), 2);
-        await retries.mock.calls[1].result;
+        assert.equal(retries.mock.callCount(), interruptedBy === 'another notice' ? 2 : 1);
+        if (interruptedBy === 'another notice') await retries.mock.calls[1].result;
+        else assert.equal(ui.state.mode, 'uncommitted');
         assert.equal(ui.state.gitUnavailable, false);
         assert.deepEqual(ui.branches, ['feature', 'main']);
     });
@@ -472,9 +474,11 @@ test('late repository discovery refreshes the unavailable selector before restor
     assert.equal(ui.provider.getDiffPlan().targetBranch, 'feature');
 });
 
-test('an old dropdown failure cannot mark a successful review open unavailable', async t => {
+test('review publication recovers a dropdown failure that completes after the review opens', async t => {
     const ui = editor(t, repository(t));
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
     await ui.activate();
+    const selector = (await restoring).receiver.branchSelectorProvider;
     await ui.message({ type: 'requestState' });
     const git = built('git/gitService').GitService.prototype;
     const list = git.getBranches;
@@ -493,9 +497,22 @@ test('an old dropdown failure cannot mark a successful review open unavailable',
         pending.release();
     }
     await dropdown;
+    if (ui.state.gitUnavailable) await selector.fullRead;
     assert.equal(ui.state.gitUnavailable, false);
     assert.deepEqual(ui.branches, ['feature', 'main']);
 });
+
+function measureSelectorReads(t, selector) {
+    const full = selector.pushFullState;
+    let active = 0;
+    let peak = 0;
+    const reads = t.mock.method(selector, 'pushFullState', async function (...args) {
+        peak = Math.max(peak, ++active);
+        try { return await full.apply(this, args); } finally { active--; }
+    });
+    const git = ['getCurrentBranch', 'getBranches', 'listWorktrees'].map(method => t.mock.method(selector.gitService, method));
+    return { reads, counts: () => ({ starts: reads.mock.callCount(), peak, git: git.map(method => method.mock.callCount()) }) };
+}
 
 async function startSelectorOutage(t) {
     const ui = editor(t, repository(t));
@@ -517,11 +534,11 @@ async function startSelectorOutage(t) {
     return { ui, selector, control };
 }
 
-test('a superseded automatic retry cannot replace a manual Retry', async t => {
+test('manual Retry joins the full-read queue and services the pending notice', async t => {
     const { ui, selector, control } = await startSelectorOutage(t);
     const automatic = gate();
     const manual = gate();
-    const reads = t.mock.method(selector, 'pushFullState');
+    const cost = measureSelectorReads(t, selector);
     control.read = async list => {
         if (control.reads === 1) { await automatic.wait(); throw new Error('old outage'); }
         if (control.reads === 2) await manual.wait();
@@ -529,13 +546,17 @@ test('a superseded automatic retry cannot replace a manual Retry', async t => {
     };
     ui.notifyGit();
     await automatic.entered;
+    ui.notifyGit();
     const retry = ui.message({ type: 'requestState' });
+    try {
+        assert.equal(cost.reads.mock.callCount(), 1);
+    } finally {
+        automatic.release();
+    }
     await manual.entered;
-    automatic.release();
-    await reads.mock.calls[0].result;
-    await new Promise(resolve => setImmediate(resolve));
     manual.release();
     await retry;
+    assert.deepEqual(cost.counts(), { starts: 2, peak: 1, git: [2, 2, 4] });
     assert.equal(control.reads, 2);
     assert.equal(ui.state.gitUnavailable, false);
     assert.deepEqual(ui.branches, ['feature', 'main']);
@@ -543,21 +564,25 @@ test('a superseded automatic retry cannot replace a manual Retry', async t => {
 
 test('steady status notices cause at most one follow-up after a healthy recovery read', async t => {
     const { ui, selector, control } = await startSelectorOutage(t);
-    const pauses = [gate(), gate()];
-    control.read = async list => {
-        await pauses[control.reads - 1]?.wait();
-        return list();
-    };
-    const reads = t.mock.method(selector, 'pushFullState');
+    const pending = gate();
+    const git = selector.gitService;
+    const branch = git.getCurrentBranch;
+    let first = true;
+    t.mock.method(git, 'getCurrentBranch', async function (...args) {
+        const value = await branch.apply(this, args);
+        if (first) { first = false; await pending.wait(); }
+        return value;
+    });
+    const cost = measureSelectorReads(t, selector);
     ui.notifyGit();
-    for (const pause of pauses) {
-        await pause.entered;
-        for (let index = 0; index < 8; index++) ui.notifyGit();
-        pause.release();
-    }
-    await reads.mock.calls[1].result;
-    ui.notifyGit();
+    await pending.entered;
+    for (let index = 0; index < 8; index++) ui.notifyGit();
+    pending.release();
+    await cost.reads.mock.calls[0].result;
+    await cost.reads.mock.calls[1].result;
+    for (let index = 0; index < 8; index++) ui.notifyGit();
     assert.equal(control.reads, 2);
+    assert.deepEqual(cost.counts(), { starts: 2, peak: 1, git: [2, 2, 4] });
     assert.equal(ui.state.gitUnavailable, false);
 });
 
@@ -682,6 +707,12 @@ test('a checkout notice during successful recovery verifies the newer linked HEA
     await ui.message({ type: 'requestState' });
     assert.equal(ui.state.gitUnavailable, true);
     down = false;
+    const publications = [];
+    const publish = selector.updateWebview;
+    t.mock.method(selector, 'updateWebview', function (...args) {
+        publish.apply(this, args);
+        publications.push(ui.state);
+    });
     const reads = t.mock.method(selector, 'pushFullState');
     ui.notifyGit();
     await pending.entered;
@@ -694,6 +725,7 @@ test('a checkout notice during successful recovery verifies the newer linked HEA
     assert.equal(ui.state.currentBranch, 'later');
     assert.equal(ui.state.gitUnavailable, false);
     assert.equal(ui.worktreeState.worktrees.find(worktree => worktree.root === linked).branch, 'later');
+    assert.ok(!publications.some(state => !state.gitUnavailable && state.currentBranch !== 'later'));
 });
 
 test('review-state changes do not discard an in-flight branch list', async t => {
@@ -721,6 +753,160 @@ test('review-state changes do not discard an in-flight branch list', async t => 
     await dropdown;
     assert.ok(ui.branches.includes('created-meanwhile'));
     assert.equal(ui.state.mode, 'uncommitted');
+});
+
+for (const part of ['local', 'remote', 'worktrees']) {
+    test(`a ${part} focus failure exposes Retry and preserves the valid list data`, async t => {
+        const repo = repository(t);
+        repo.trackMain();
+        const ui = editor(t, repo);
+        const restore = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+        await ui.activate();
+        await ui.message({ type: 'requestState' });
+        const git = (await restore).receiver.gitService;
+        if (part === 'worktrees') {
+            const list = t.mock.method(git, 'listWorktrees', async () => { throw new Error('worktrees unavailable'); });
+            const previous = ui.worktreeState.worktrees;
+            await ui.message({ type: 'refreshWorktrees' });
+            assert.deepEqual(ui.worktreeState.worktrees, previous);
+            list.mock.restore();
+        } else {
+            const previous = ui.branches;
+            const list = git.repo.getBranches;
+            const mock = t.mock.method(git.repo, 'getBranches', async query => {
+                if ((part === 'local') === !query.remote) throw new Error(`${part} unavailable`);
+                return list(query);
+            });
+            await ui.message({ type: 'refreshBranches' });
+            assert.deepEqual(ui.branches, part === 'remote' ? ['feature', 'main'] : previous);
+            mock.mock.restore();
+        }
+        assert.equal(ui.state.gitUnavailable, part !== 'remote');
+        assert.equal(ui.state.remotesUnavailable, part === 'remote');
+        const sidebar = renderSelector();
+        sidebar.render(ui.state);
+        assert.equal(sidebar.retry.hidden, false);
+    });
+}
+
+test('a notice during the first failing full read schedules its recovery', async t => {
+    const ui = editor(t, repository(t));
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const selector = (await restoring).receiver.branchSelectorProvider;
+    const pending = gate();
+    const git = selector.gitService;
+    const branch = git.getCurrentBranch;
+    let first = true;
+    t.mock.method(git, 'getCurrentBranch', async function (...args) {
+        if (first) { first = false; await pending.wait(); throw new Error('first failure'); }
+        return branch.apply(this, args);
+    });
+    const cost = measureSelectorReads(t, selector);
+    const reading = ui.message({ type: 'requestState' });
+    await pending.entered;
+    ui.notifyGit();
+    pending.release();
+    await reading;
+    assert.equal(cost.reads.mock.callCount(), 2);
+    await cost.reads.mock.calls[1].result;
+    assert.deepEqual(cost.counts(), { starts: 2, peak: 1, git: [2, 2, 3] });
+    assert.equal(ui.state.gitUnavailable, false);
+});
+
+test('notices during a failing follow-up demand exactly one more full read', async t => {
+    const { ui, selector, control } = await startSelectorOutage(t);
+    const pauses = [gate(), gate()];
+    control.read = async list => {
+        const pause = pauses[control.reads - 1];
+        if (pause) { await pause.wait(); throw new Error('still unavailable'); }
+        return list();
+    };
+    const cost = measureSelectorReads(t, selector);
+    ui.notifyGit();
+    for (const pause of pauses) {
+        await pause.entered;
+        for (let index = 0; index < 8; index++) ui.notifyGit();
+        pause.release();
+    }
+    await cost.reads.mock.calls[1].result;
+    assert.equal(cost.reads.mock.callCount(), 3);
+    await cost.reads.mock.calls[2].result;
+    assert.deepEqual(cost.counts(), { starts: 3, peak: 1, git: [3, 3, 6] });
+    assert.equal(ui.state.gitUnavailable, false);
+});
+
+test('a newer successful branch list suppresses an older full read’s branch failure', async t => {
+    const ui = editor(t, repository(t));
+    await ui.activate();
+    await ui.message({ type: 'requestState' });
+    const git = built('git/gitService').GitService.prototype;
+    const list = git.getBranches;
+    const pending = gate();
+    let first = true;
+    t.mock.method(git, 'getBranches', async function (...args) {
+        if (first) { first = false; await pending.wait(); throw new Error('older branch-list failure'); }
+        return list.apply(this, args);
+    });
+    const full = ui.message({ type: 'requestState' });
+    await pending.entered;
+    await ui.message({ type: 'refreshBranches' });
+    pending.release();
+    await full;
+    assert.equal(ui.state.gitUnavailable, false);
+    assert.deepEqual(ui.branches, ['feature', 'main']);
+});
+
+test('a failed list does not blank or persist over the preferred base', async t => {
+    const repo = repository(t);
+    const ui = editor(t, repo);
+    const { registry } = seedRegistry(t, repo);
+    registry.setPreferredBaseBranch('main');
+    await registry.createUncommittedReview('feature');
+    await ui.activate();
+    await ui.message({ type: 'requestState' });
+    assert.equal(ui.state.base, 'main');
+    t.mock.method(built('git/gitService').GitService.prototype, 'getBranches', async () => { throw new Error('branch list failed'); });
+    await ui.message({ type: 'refreshBranches' });
+    assert.equal(ui.state.gitUnavailable, true);
+    assert.equal(ui.state.base, 'main');
+    assert.equal(repo.registry().preferredBaseBranch, 'main');
+});
+
+test('healthy idle notices make no selector Git calls', async t => {
+    const ui = editor(t, repository(t));
+    const restoring = observe(t, 'session/reviewSession', 'ReviewSession', 'restore')();
+    await ui.activate();
+    const selector = (await restoring).receiver.branchSelectorProvider;
+    await ui.message({ type: 'requestState' });
+    const cost = measureSelectorReads(t, selector);
+    for (let index = 0; index < 8; index++) ui.notifyGit();
+    assert.deepEqual(cost.counts(), { starts: 0, peak: 0, git: [0, 0, 0] });
+});
+
+test('a finite burst spends one recovery read even when an older list finishes late', async t => {
+    const { ui, selector, control } = await startSelectorOutage(t);
+    const oldList = gate();
+    const failing = gate();
+    control.read = async list => {
+        if (control.reads === 1) await oldList.wait();
+        if (control.reads === 2) { await failing.wait(); throw new Error('full read failed'); }
+        return list();
+    };
+    const partial = ui.message({ type: 'refreshBranches' });
+    await oldList.entered;
+    const cost = measureSelectorReads(t, selector);
+    const full = ui.message({ type: 'requestState' });
+    await failing.entered;
+    for (let index = 0; index < 8; index++) ui.notifyGit();
+    failing.release();
+    await full;
+    assert.equal(cost.reads.mock.callCount(), 2);
+    await cost.reads.mock.calls[1].result;
+    oldList.release();
+    await partial;
+    assert.deepEqual(cost.counts(), { starts: 2, peak: 1, git: [2, 2, 4] });
+    assert.equal(ui.state.gitUnavailable, false);
 });
 
 test('an unavailable upstream lookup is distinguishable from no upstream', async t => {
@@ -754,6 +940,10 @@ test('a remote query failure keeps local branches and marks remotes unavailable'
     unavailable = true;
     const { RemoteBranchesUnavailableError } = built('git/gitService');
     await assert.rejects(git.getBranches(true), RemoteBranchesUnavailableError);
+    const partial = await git.getBranches(true, { outcomes: true });
+    assert.deepEqual(partial.local, { status: 'success', value: ['feature', 'main'] });
+    assert.equal(partial.remote.status, 'failed');
+    assert.deepEqual((await git.getBranches(false, { outcomes: true })).remote, { status: 'not-attempted' });
     await ui.message({ type: 'requestState' });
     const sidebar = renderSelector();
     sidebar.render(ui.state);

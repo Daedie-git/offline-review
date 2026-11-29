@@ -112,7 +112,7 @@ test('WV-06: branch and worktree failures are reported per list, once per outage
     let handler;
     const local = { root: '/tmp/offline-review-wv06-lists', isLocal: true, branch: 'main' };
     const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
-        getBranches: async () => ['main'],
+        getBranches: async () => ({ local: { status: 'success', value: ['main'] }, remote: { status: 'success', value: [] } }),
         listWorktrees: async () => {
             if (!worktreesUp) { throw new Error('git unavailable'); }
             return [local];
@@ -155,7 +155,10 @@ test('WV-06: a dropped post does not count as recovery', async () => {
     let branchesUp = false;
     let handler;
     const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
-        getBranches: async () => { if (!branchesUp) { throw new Error('git unavailable'); } return ['main']; },
+        getBranches: async () => {
+            if (!branchesUp) throw new Error('git unavailable');
+            return { local: { status: 'success', value: ['main'] }, remote: { status: 'success', value: [] } };
+        },
         getSelectedWorktreeRoot: () => '/tmp/offline-review-wv06-dropped',
     }, { getPreferredBaseBranch: () => undefined, getActiveMode: () => 'branch', getActiveReview: () => undefined });
     provider.resolveWebviewView({
@@ -183,7 +186,9 @@ test('the selector infers and persists no default base while the current branch 
     const persisted = [];
     let handler;
     const provider = new BranchSelectorWebviewProvider(vscode.Uri.file(projectRoot), {
-        getBranches: async () => ['feature', 'origin/feature'],
+        getBranches: async () => ({
+            local: { status: 'success', value: ['feature'] }, remote: { status: 'success', value: ['origin/feature'] },
+        }),
         getCurrentBranch: async () => { throw new Error('symbolic-ref failed'); },
         listWorktrees: async () => [],
         getSelectedWorktreeRoot: () => '/tmp/offline-review-label-unavailable',

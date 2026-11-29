@@ -40,6 +40,13 @@ export class RemoteBranchesUnavailableError extends Error {
     }
 }
 
+export type BranchOutcome = { status: 'success'; value: string[] } | { status: 'failed'; error: unknown };
+
+export interface BranchOutcomes {
+    local: BranchOutcome;
+    remote: BranchOutcome | { status: 'not-attempted' };
+}
+
 export type GitFileContentResult =
     | { readonly status: 'available'; readonly content: string }
     | { readonly status: 'unavailable' };
@@ -481,27 +488,26 @@ export class GitService {
         throw new Error(`Git worktree is no longer linked to this repository: ${root}`);
     }
 
-    async getBranches(includeRemote: boolean = false): Promise<string[]> {
-        if (!this.repo) throw new Error('Git repository unavailable');
-
-        const localBranches = await this.repo.getBranches({ remote: false });
-        const localNames = localBranches
-            .map(branch => branch.name)
-            .filter((name): name is string => Boolean(name));
-        if (!includeRemote) {
-            return localNames;
-        }
-
-        try {
-            const remoteBranches = await this.repo.getBranches({ remote: true });
-            const remoteNames = remoteBranches
-                .map(branch => branch.name)
-                .filter((name): name is string => Boolean(name));
-            const localSet = new Set(localNames);
-            return [...localNames, ...remoteNames.filter(name => !localSet.has(name))];
-        } catch (error: unknown) {
-            throw new RemoteBranchesUnavailableError(localNames, error);
-        }
+    async getBranches(includeRemote?: boolean): Promise<string[]>;
+    async getBranches(includeRemote: boolean, options: { outcomes: true }): Promise<BranchOutcomes>;
+    async getBranches(includeRemote = false, options?: { outcomes: true }): Promise<string[] | BranchOutcomes> {
+        const read = async (remote: boolean): Promise<BranchOutcome> => {
+            try {
+                if (!this.repo) throw new Error('Git repository unavailable');
+                const branches = await this.repo.getBranches({ remote });
+                return { status: 'success', value: branches.map(branch => branch.name).filter((name): name is string => Boolean(name)) };
+            } catch (error: unknown) {
+                return { status: 'failed', error };
+            }
+        };
+        const local = await read(false);
+        const remote = includeRemote && local.status === 'success' ? await read(true) : { status: 'not-attempted' } as const;
+        if (options) return { local, remote };
+        if (local.status === 'failed') throw local.error;
+        if (remote.status === 'failed') throw new RemoteBranchesUnavailableError(local.value, remote.error);
+        if (remote.status === 'not-attempted') return local.value;
+        const localSet = new Set(local.value);
+        return [...local.value, ...remote.value.filter(name => !localSet.has(name))];
     }
 
     /** Whether `worktreeRoot` still has `branch` checked out at `headCommit`. */
