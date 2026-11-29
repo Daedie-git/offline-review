@@ -1027,23 +1027,65 @@ test('rewriting review comments keeps the existing file mode', async (t) => {
     assert.equal(fs.statSync(commentsPath).mode & 0o777, 0o600);
 });
 
-test('deleting review comments also removes temporaries a killed writer left', async () => {
-    const { spawnSync } = require('node:child_process');
+test('deleting review comments removes abandoned temporaries but not a live writer\'s', async () => {
     const { workspace, review, storage } = await reviewFixture('branch');
     const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
     storage.addThread(review.id, target, 'file.ts', 0, 0, 'kept', 'tester', 'line');
     const commentsPath = path.join(
         workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
     );
-    const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
-    const orphan = path.join(
-        path.dirname(commentsPath),
-        `.comments.json.${deadPid}.33333333-3333-4333-8333-333333333333.tmp`
-    );
-    fs.writeFileSync(orphan, 'secret comment text');
+    const directory = path.dirname(commentsPath);
+    // Another host's PID cannot be checked, so only age marks a temporary abandoned.
+    const otherPid = process.pid + 1;
+    const abandoned = path.join(directory,
+        `.comments.json.${otherPid}.33333333-3333-4333-8333-333333333333.tmp`);
+    const live = path.join(directory,
+        `.comments.json.${otherPid}.44444444-4444-4444-8444-444444444444.tmp`);
+    const notOurs = path.join(directory, `.comments.json.${process.pid}.${'a'.repeat(36)}.tmp`);
+    for (const file of [abandoned, live, notOurs]) {
+        fs.writeFileSync(file, 'comment text');
+    }
+    const elevenMinutesAgo = new Date(Date.now() - 11 * 60 * 1000);
+    fs.utimesSync(abandoned, elevenMinutesAgo, elevenMinutesAgo);
+
     assert.equal(storage.deleteCommentsForReview(review.id), true);
-    assert.equal(fs.existsSync(orphan), false);
-    assert.equal(fs.existsSync(path.dirname(commentsPath)), false, 'the empty review directory is removed');
+    assert.equal(fs.existsSync(abandoned), false, 'an old temporary is removed');
+    assert.equal(fs.existsSync(live), true, 'a fresh temporary of another process is kept');
+    assert.equal(fs.existsSync(notOurs), true, 'a name no writer generates is kept');
+});
+
+test('the registry stays 0600 and comment rewrites skip a needless chmod', async (t) => {
+    if (process.platform === 'win32') {
+        t.skip('POSIX permission bits');
+        return;
+    }
+    const { workspace, manager, review, storage } = await reviewFixture('branch');
+    const registryPath = path.join(workspace, '.vscode/offline-reviews/registry.json');
+    fs.chmodSync(registryPath, 0o644);
+    manager.setPreferredBaseBranch('release');
+    assert.equal(JSON.parse(fs.readFileSync(registryPath, 'utf8')).preferredBaseBranch, 'release');
+    assert.equal(fs.statSync(registryPath).mode & 0o777, 0o600);
+
+    const target = { kind: 'git', ref: 'a'.repeat(40), filePath: 'file.ts' };
+    storage.addThread(review.id, target, 'file.ts', 0, 0, 'one', 'tester', 'line');
+    const originalChmod = fs.fchmodSync;
+    fs.fchmodSync = () => {
+        const error = new Error('chmod unsupported');
+        error.code = 'EOPNOTSUPP';
+        throw error;
+    };
+    const previousUmask = process.umask(0o022);
+    try {
+        const commentsPath = path.join(
+            workspace, '.vscode/offline-reviews/reviews', review.id, 'comments.json'
+        );
+        fs.chmodSync(commentsPath, 0o644);
+        storage.addThread(review.id, target, 'file.ts', 0, 0, 'two', 'tester', 'line');
+        assert.equal(fs.statSync(commentsPath).mode & 0o777, 0o644);
+    } finally {
+        fs.fchmodSync = originalChmod;
+        process.umask(previousUmask);
+    }
 });
 
 test('a debounced review reload yields to a transition that began after the event', async () => {

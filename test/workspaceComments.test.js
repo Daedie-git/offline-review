@@ -1463,3 +1463,39 @@ test('a workspace load that finds the storage directory missing gives up ownersh
     fs.renameSync(aside, directory);
     assert.equal(storage.isOwnWrite(storage.filePath), false);
 });
+
+test('recovery restores a backup even when the hard-link probe could not create its entries', () => {
+    const { workspace, resolver, storage } = fixture();
+    write(workspace, 'src/space.ts', 'space\n');
+    const thread = storage.addThread('src/space.ts', 0, 0, 'space', 'original', 'tester');
+    const { WorkspaceCommentStorage } = built('workspaceComments/storage');
+    const originalLink = fs.linkSync;
+    fs.linkSync = (existingPath, newPath) => {
+        if (path.basename(String(newPath)) === path.basename(storage.filePath)) {
+            const error = new Error('simulated crash at publication');
+            error.code = 'EIO';
+            throw error;
+        }
+        return originalLink(existingPath, newPath);
+    };
+    try {
+        assert.throws(() => storage.addReply(thread.id, 'interrupted', 'tester'), /simulated crash/);
+    } finally {
+        fs.linkSync = originalLink;
+    }
+    const originalOpen = fs.openSync;
+    fs.openSync = (file, ...rest) => {
+        if (String(file).endsWith('.link-probe')) {
+            const error = new Error('no space left on device');
+            error.code = 'ENOSPC';
+            throw error;
+        }
+        return originalOpen(file, ...rest);
+    };
+    try {
+        const cold = new WorkspaceCommentStorage(workspace, resolver);
+        assert.deepEqual(cold.load().threads[0].comments.map(comment => comment.body), ['original']);
+    } finally {
+        fs.openSync = originalOpen;
+    }
+});

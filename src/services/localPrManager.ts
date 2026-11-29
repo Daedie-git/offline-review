@@ -98,7 +98,7 @@ export class LocalPrManager {
 
     private saveRegistry(): void {
         fs.mkdirSync(this.storageDir, { recursive: true });
-        writeFileAtomic(this.registryPath, JSON.stringify(this.registry, null, 2), 0o600);
+        writeFileAtomic(this.registryPath, JSON.stringify(this.registry, null, 2), { mode: 0o600 });
     }
 
     async createBranchReview(

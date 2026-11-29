@@ -1,32 +1,45 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { isMissing, isProcessDead } from './guards';
+import { isMissing, isUuid } from './guards';
+
+/**
+ * A writer holds its temporary for milliseconds. One this old was left by a
+ * killed writer, whatever host or PID namespace it ran in.
+ */
+const ABANDONED_TEMPORARY_AGE_MS = 10 * 60 * 1000;
+
+export interface AtomicWriteOptions {
+    /**
+     * Permission bits for the file. Without it, an existing file keeps its
+     * bits and a new one is created with 0o666 narrowed by the umask.
+     */
+    readonly mode?: number;
+}
 
 /**
  * Replace `filePath` so readers and crash recovery see either the old or the
  * new contents, never a truncated file: write a sibling temporary, fsync it,
  * rename it over the target, then fsync the directory where supported.
- *
- * An existing file keeps its permission bits; `newFileMode` applies only when
- * the file is created (and is narrowed by the umask, like any new file).
  */
 export function writeFileAtomic(
     filePath: string,
     contents: string,
-    newFileMode: number = 0o666
+    options: AtomicWriteOptions = {}
 ): void {
     const directory = path.dirname(filePath);
     const tempPath = path.join(
         directory,
         `${temporaryPrefix(filePath)}${process.pid}.${crypto.randomUUID()}.tmp`
     );
-    const existingMode = currentMode(filePath);
+    const mode = options.mode ?? currentMode(filePath);
     let descriptor: number | undefined;
     try {
-        descriptor = fs.openSync(tempPath, 'wx', existingMode ?? newFileMode);
-        if (existingMode !== undefined) {
-            fs.fchmodSync(descriptor, existingMode);
+        descriptor = fs.openSync(tempPath, 'wx', mode ?? 0o666);
+        // The umask may have narrowed the requested bits; set them exactly,
+        // but only when needed, since some filesystems reject chmod.
+        if (mode !== undefined && (fs.fstatSync(descriptor).mode & 0o7777) !== mode) {
+            fs.fchmodSync(descriptor, mode);
         }
         fs.writeFileSync(descriptor, contents, 'utf8');
         fs.fsyncSync(descriptor);
@@ -52,9 +65,10 @@ export function writeFileAtomic(
 }
 
 /**
- * Remove temporaries that a killed writer left beside `filePath`. A temporary
- * belongs to its writer's process ID; it is abandoned when that process is
- * gone, or is this process (whose writes are synchronous, so none is live).
+ * Remove temporaries that a killed writer left beside `filePath`. This
+ * process's own are never live (its writes are synchronous). Another
+ * process's count as abandoned only by age: its process ID may belong to a
+ * different host or PID namespace, so it cannot be checked for liveness.
  */
 export function removeAbandonedTemporaries(filePath: string): void {
     const directory = path.dirname(filePath);
@@ -70,19 +84,20 @@ export function removeAbandonedTemporaries(filePath: string): void {
     }
     for (const name of names) {
         const match = name.startsWith(prefix)
-            ? /^(\d+)\.[0-9a-f-]{36}\.tmp$/i.exec(name.slice(prefix.length))
+            ? /^(\d+)\.([^.]+)\.tmp$/.exec(name.slice(prefix.length))
             : null;
-        if (!match) {
+        if (!match || !isUuid(match[2])) {
             continue;
         }
-        const pid = Number(match[1]);
-        if (pid === process.pid || isProcessDead(pid)) {
-            try {
-                fs.unlinkSync(path.join(directory, name));
-            } catch (error: unknown) {
-                if (!isMissing(error)) {
-                    throw error;
-                }
+        const entryPath = path.join(directory, name);
+        try {
+            if (Number(match[1]) === process.pid
+                || Date.now() - fs.lstatSync(entryPath).mtimeMs >= ABANDONED_TEMPORARY_AGE_MS) {
+                fs.unlinkSync(entryPath);
+            }
+        } catch (error: unknown) {
+            if (!isMissing(error)) {
+                throw error;
             }
         }
     }

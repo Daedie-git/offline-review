@@ -707,9 +707,21 @@ export class WorkspaceCommentStorage {
         storePath: string,
         directory: StorageDirectory
     ): 'linked' | 'renamed' {
-        if (this.supportsHardLinks(directory)) {
-            this.guardedOperation(directory, () => fs.linkSync(sourcePath, storePath));
-            return 'linked';
+        const identity = directoryIdentity(directory);
+        const known = this.hardLinkCapabilities.get(identity);
+        if (known !== false) {
+            try {
+                this.guardedOperation(directory, () => fs.linkSync(sourcePath, storePath));
+                this.hardLinkCapabilities.set(identity, true);
+                return 'linked';
+            } catch (error: unknown) {
+                // Recovery may run without a prior probe (which needs spare
+                // entries); an unsupported-link error here is the probe result.
+                if (known === true || !isHardLinkUnsupported(error)) {
+                    throw error;
+                }
+                this.hardLinkCapabilities.set(identity, false);
+            }
         }
         if (pathEntryExists(storePath)) {
             const error = new Error('The canonical workspace comments file already exists');
@@ -902,6 +914,10 @@ function pathEntryExists(filePath: string): boolean {
  */
 const HARD_LINKS_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EISDIR']);
 
+function isHardLinkUnsupported(error: unknown): boolean {
+    return HARD_LINKS_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? '');
+}
+
 /**
  * Probe whether the storage filesystem supports hard links (FAT/exFAT and some
  * network mounts do not). Directory-identity failures still throw.
@@ -925,7 +941,7 @@ function probeHardLinks(
         try {
             fs.linkSync(probePath, linkedPath);
         } catch (error: unknown) {
-            if (HARD_LINKS_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? '')) {
+            if (isHardLinkUnsupported(error)) {
                 return false;
             }
             throw new Error(`Workspace comments storage could not probe hard-link support: ${errorMessage(error)}`);
