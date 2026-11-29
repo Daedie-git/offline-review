@@ -252,10 +252,12 @@ Plan-review additions (rev 6b):
    never spends the same notice again.
 8. Verification is tracked independently of which read clears a failure.
    A checkout value from a read that started before the latest notice is
-   unverified: publish it, but demand one verification full read; the
-   selector reports healthy only once a checkout read started after the
-   latest notice has succeeded. Tests assert it is never posted as healthy
-   with the pre-notice checkout, not only the final state.
+   unverified: publish it, but demand one verification full read. While
+   recovering from a failure, the selector reports healthy only once a
+   checkout read started after the latest notice has succeeded (tests
+   assert it is never posted as healthy with the pre-notice checkout). In
+   a healthy repository the view keeps showing the last value during the
+   re-check, per the correctness levels.
 9. A review publication (setReviewState) counts as a notice, healthy or not.
 10. Manual Retry queues behind a running full read; the read it starts
     satisfies pending automatic demand.
