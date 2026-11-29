@@ -29,6 +29,8 @@ export class ReviewRegistry {
     private readonly storageDir: string;
     private readonly reviewsDir: string;
     private readonly registryExistedAtLoad: boolean;
+    /** Any registry change (create, select, clear) ends first use. */
+    private registryChangedThisSession = false;
     private readonly registryPath: string;
     private readonly pendingReviewCreations = new Map<string, Promise<Review>>();
     /** Destructive operations invalidate older in-flight review creations. */
@@ -93,6 +95,7 @@ export class ReviewRegistry {
             }
         });
         if (changed || previousActive !== this.activeReviewId) {
+            this.registryChangedThisSession = true;
             this._onDidChange.fire();
         }
         return result;
@@ -390,7 +393,9 @@ export class ReviewRegistry {
 
     /** No registry existed when the workspace opened and no review was made since. */
     isFirstUse(): boolean {
-        return !this.registryExistedAtLoad && this.listReviews().length === 0;
+        return !this.registryExistedAtLoad
+            && !this.registryChangedThisSession
+            && this.listReviews().length === 0;
     }
 
     getActiveReview(): Review | undefined {

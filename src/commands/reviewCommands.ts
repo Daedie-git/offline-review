@@ -163,6 +163,9 @@ export function registerReviewCommands({
             if (plan?.kind === 'worktree') {
                 gitFileContentProvider.refreshAllWorkingTree(plan.worktreeRoot);
             }
+            if (await session.retryActiveReview()) {
+                return; // e.g. after a failed restore: retry the saved review itself
+            }
             const active = reviewRegistry.getActiveReview();
             if (!active) {
                 const comparisonReview = session.getComparisonReview();

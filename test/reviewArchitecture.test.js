@@ -1941,3 +1941,81 @@ test('the default base prefers the remote-tracking primary over a local copy', a
         service.dispose();
     }
 });
+
+test('changing the base keeps the saved branch review\'s target', async () => {
+    installVscodeMock('/tmp/offline-review-base-target');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const created = { id: 'created', mode: 'branch', baseBranch: 'origin/main', targetBranch: 'feature' };
+    const { session, calls } = bugFixSession({ registry: { active: saved } });
+    session.branchSelectorProvider.getSourceBranch = () => 'origin/main';
+    session.getOrCreateBranchReview = async (base, target) => {
+        calls.push(['create', base, target]);
+        return created;
+    };
+    await session.handleBaseSelected();
+    assert.deepEqual(calls, [['create', 'origin/main', 'feature'], ['transition', 'created', {}]]);
+});
+
+test('a ref check waits while a user request is unsettled, and survives a deleted endpoint', async () => {
+    installVscodeMock('/tmp/offline-review-refs-idle');
+    const review = { id: 'r', mode: 'branch', baseBranch: 'origin/main', targetBranch: 'gone' };
+    const plan = {
+        kind: 'branch', reviewId: 'r', baseBranch: 'origin/main', targetBranch: 'gone',
+        baseCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40),
+    };
+    const { session, calls } = bugFixSession({
+        registry: { active: review },
+        gitService: {
+            getCommitHash: async ref => {
+                if (ref === 'gone') { throw new Error('unknown revision'); }
+                return 'c'.repeat(40); // origin/main was fetched
+            },
+        },
+        changedFilesProvider: { getDiffPlan: () => plan },
+    });
+    const coordinator = session.transitionCoordinator;
+    coordinator.beginTransition(); // e.g. the user clicked Uncommitted
+    session.handleRepositoryStateChanged();
+    await new Promise(resolve => setTimeout(resolve, 560));
+    assert.deepEqual(calls, [], 'no generation is reserved over the pending request');
+    session.settle(coordinator.currentGeneration);
+    await new Promise(resolve => setTimeout(resolve, 560));
+    assert.deepEqual(calls, [['transition', 'r', { showError: false }]],
+        'the surviving endpoint is followed even though the other was deleted');
+    session.dispose();
+});
+
+test('a superseded restore does not clear the review that superseded it', async () => {
+    installVscodeMock('/tmp/offline-review-restore-superseded');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const { session, calls } = bugFixSession({ registry: { active: saved } });
+    session.transitionToReview = async () => {
+        session.transitionCoordinator.beginTransition(); // the user switched meanwhile
+        return false;
+    };
+    let cleared = 0;
+    session.clearReviewUi = async () => { cleared++; };
+    await session.restore();
+    assert.equal(cleared, 0);
+    assert.ok(!calls.includes('deactivate'));
+});
+
+test('Refresh retries the saved review when no comparison is applied', async () => {
+    installVscodeMock('/tmp/offline-review-refresh-retry');
+    const saved = { id: 'saved', mode: 'branch', baseBranch: 'main', targetBranch: 'feature' };
+    const { session, calls } = bugFixSession({ registry: { active: saved } });
+    assert.equal(await session.retryActiveReview(), true);
+    assert.deepEqual(calls, [['transition', 'saved', undefined]]);
+});
+
+test('first use ends with the first registry change, so a cleared review is not recreated', async () => {
+    const workspace = temporaryDirectory('offline-review-first-use-consumed-');
+    installVscodeMock(workspace);
+    const { ReviewRegistry } = built('services/reviewRegistry');
+    const registry = new ReviewRegistry({ async getCommitHash() { return 'a'.repeat(40); } }, workspace);
+    assert.equal(registry.isFirstUse(), true);
+    const review = await registry.createUncommittedReview('feature', false);
+    registry.deleteReview(review.id);
+    assert.equal(registry.listReviews().length, 0);
+    assert.equal(registry.isFirstUse(), false);
+});

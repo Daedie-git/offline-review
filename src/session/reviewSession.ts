@@ -142,11 +142,17 @@ export class ReviewSession implements vscode.Disposable {
             await this.clearReviewUi();
             return;
         }
-        const restored = active.mode === 'uncommitted'
+        if (active.mode === 'uncommitted') {
             // Local is the default worktree; never auto-checkout a saved branch.
-            ? await this.reviewUncommitted({ quiet: true }) !== 'failed'
-            : await this.transitionToReview(active, { showError: false });
-        if (!restored) {
+            if (await this.reviewUncommitted({ quiet: true }) === 'failed') {
+                await this.clearReviewUi(undefined, false, { keepActiveReview: true });
+            }
+            return;
+        }
+        const generation = this.transitionCoordinator.beginTransition();
+        const restored = await this.transitionToReview(active, { showError: false }, generation);
+        // Superseded means a newer request (perhaps the user's) owns the view.
+        if (!restored && this.transitionCoordinator.isCurrent(generation)) {
             await this.clearReviewUi(undefined, false, { keepActiveReview: true });
         }
     }
@@ -669,10 +675,46 @@ export class ReviewSession implements vscode.Disposable {
      * against it now; the selector would otherwise describe a comparison the
      * Changed Files view is not showing.
      */
-    handleBaseSelected(): void {
-        if (this.reviewRegistry.getActiveMode() === 'branch') {
-            void this.reviewActiveBranch();
+    async handleBaseSelected(): Promise<void> {
+        if (this.reviewRegistry.getActiveMode() !== 'branch') {
+            return;
         }
+        const active = this.reviewRegistry.getActiveReview();
+        if (active?.mode !== 'branch') {
+            // No branch review yet: compare the checkout against the base.
+            await this.reviewActiveBranch();
+            return;
+        }
+        // Change one endpoint only: keep the saved review's target even when
+        // another branch is checked out.
+        const base = this.branchSelectorProvider.getSourceBranch();
+        if (!base || base === active.baseBranch) {
+            return;
+        }
+        const generation = this.transitionCoordinator.beginTransition();
+        try {
+            const review = await this.getOrCreateBranchReview(base, active.targetBranch);
+            await this.transitionToReview(review, {}, generation);
+        } catch (error: unknown) {
+            this.settle(generation);
+            vscode.window.showErrorMessage(
+                `Could not compare against ${base}: ${errorMessage(error)}`
+            );
+        }
+    }
+
+    /** Retry the active review when no comparison is applied (after a failed restore). */
+    async retryActiveReview(): Promise<boolean> {
+        const active = this.reviewRegistry.getActiveReview();
+        if (!active || this.changedFilesProvider.getDiffPlan()) {
+            return false;
+        }
+        if (active.mode === 'uncommitted') {
+            await this.reviewUncommitted();
+        } else {
+            await this.transitionToReview(active);
+        }
+        return true;
     }
 
     /**
@@ -693,23 +735,31 @@ export class ReviewSession implements vscode.Disposable {
     }
 
     private async refreshMovedBranchReview(): Promise<void> {
-        const active = this.reviewRegistry.getActiveReview();
-        const plan = this.changedFilesProvider.getDiffPlan();
-        if (this.disposed || active?.mode !== 'branch'
-            || plan?.kind !== 'branch' || plan.reviewId !== active.id) {
+        if (this.disposed) {
             return;
         }
-        let baseCommit: string;
-        let targetCommit: string;
-        try {
-            [baseCommit, targetCommit] = await Promise.all([
-                this.gitService.getCommitHash(plan.baseBranch),
-                this.gitService.getCommitHash(plan.targetBranch),
-            ]);
-        } catch {
-            return; // A missing ref surfaces on the next explicit refresh.
+        if (!this.isIdle()) {
+            // A request is still preparing; check its result once it settles.
+            this.handleRepositoryStateChanged();
+            return;
         }
+        const active = this.reviewRegistry.getActiveReview();
+        const plan = this.changedFilesProvider.getDiffPlan();
+        if (active?.mode !== 'branch' || plan?.kind !== 'branch' || plan.reviewId !== active.id) {
+            return;
+        }
+        const generation = this.transitionCoordinator.currentGeneration;
+        // A deleted endpoint keeps its applied commit, like the plan's own
+        // fallback, so the surviving endpoint can still be followed.
+        const resolve = (ref: string, applied: string): Promise<string> =>
+            this.gitService.getCommitHash(ref).catch(() => applied);
+        const [baseCommit, targetCommit] = await Promise.all([
+            resolve(plan.baseBranch, plan.baseCommit),
+            resolve(plan.targetBranch, plan.targetCommit),
+        ]);
         if (!this.disposed
+            && this.transitionCoordinator.isCurrent(generation)
+            && this.isIdle()
             && this.changedFilesProvider.getDiffPlan() === plan
             && (baseCommit !== plan.baseCommit || targetCommit !== plan.targetCommit)) {
             await this.transitionToReview(active, { showError: false });

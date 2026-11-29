@@ -211,7 +211,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         fileDecorationProvider,
         gitFileContentProvider,
     });
-    context.subscriptions.push(session);
+    context.subscriptions.push(
+        session,
+        // Before restore, so a fetch during the restore is not missed; the
+        // check waits until the restore settles.
+        gitService.onDidChangeRepositoryState(() => session.handleRepositoryStateChanged())
+    );
     if (initialized) {
         await session.restore();
     }
@@ -236,11 +241,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         gitService.onDidChangeHead(() => {
             void session.handleHeadChanged();
         }),
-        gitService.onDidChangeRepositoryState(() => session.handleRepositoryStateChanged()),
         gitService.onDidOpenRepositoryLate(() => {
             void session.restore();
         }),
-        branchSelectorProvider.onDidSelectBranches(() => session.handleBaseSelected()),
+        branchSelectorProvider.onDidSelectBranches(() => {
+            void session.handleBaseSelected();
+        }),
         changedFilesProvider.onDidChangeTreeData(() => {
             changedFilesTreeView.message = changedFilesMessage();
         })
