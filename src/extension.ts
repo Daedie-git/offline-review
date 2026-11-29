@@ -363,14 +363,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     /**
      * Open (or create) a review for the checked-out branch. `findReview` returns
-     * the review, or a warning when none can be chosen; `describe` builds the
-     * success message.
+     * the review, a warning when none can be chosen, or undefined when
+     * superseded; `describe` builds the success message.
      */
     const openReviewForCurrentBranch = async (
         options: ReviewModeOptions,
         failureLabel: string,
         findReview: (branch: string, generation: number) =>
-            Promise<LocalPr | { warning: string } | undefined>,
+            Promise<{ review: LocalPr } | { warning: string } | undefined>,
         describe: (review: LocalPr, branch: string, fileCount: number) => string
     ): Promise<ReviewAttempt> => {
         const generation = transitionCoordinator.beginTransition();
@@ -397,8 +397,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 }
                 return 'failed';
             }
+            const { review } = found;
             const applied = await transitionToReview(
-                found,
+                review,
                 { showError: !options.quiet },
                 generation
             );
@@ -410,7 +411,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
             if (!options.quiet) {
                 const count = changedFilesProvider.getAllFilePaths().length;
-                vscode.window.showInformationMessage(describe(found, branch, count));
+                vscode.window.showInformationMessage(describe(review, branch, count));
             }
             return 'applied';
         } catch (error: unknown) {
@@ -433,7 +434,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         openReviewForCurrentBranch(
             options,
             'uncommitted review',
-            branch => getOrCreateUncommittedReview(branch),
+            async branch => ({ review: await getOrCreateUncommittedReview(branch) }),
             (_review, branch, count) =>
                 `Uncommitted review on ${branch}: ${fileCountLabel(count)}`
         );
@@ -489,7 +490,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                             + 'Fetch remote metadata or select a base branch.',
                     };
                 }
-                return getOrCreateBranchReview(base, branch);
+                return { review: await getOrCreateBranchReview(base, branch) };
             },
             (review, branch, count) => {
                 const suffix = review.mode === 'branch' && review.baseBranch === branch

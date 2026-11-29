@@ -1632,10 +1632,13 @@ test('disposing GitService while it waits for the repository abandons discovery'
     installVscodeMock(repository);
     let listener;
     let listenerDisposed = false;
+    let listenerRegistered;
+    const registered = new Promise(resolve => { listenerRegistered = resolve; });
     const api = {
         repositories: [],
         onDidOpenRepository(callback) {
             listener = callback;
+            listenerRegistered();
             return { dispose: () => { listenerDisposed = true; } };
         },
     };
@@ -1644,14 +1647,11 @@ test('disposing GitService while it waits for the repository abandons discovery'
         isActive: true,
         exports: { getAPI: () => api },
     });
+    const { GitService } = built('git/gitService');
+    const service = new GitService(repository);
     try {
-        const { GitService } = built('git/gitService');
-        const service = new GitService(repository);
         const initializing = service.initialize();
-        for (let attempt = 0; attempt < 100 && !listener; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        assert.ok(listener, 'initialize() is waiting for the repository to open');
+        await registered;
         service.dispose();
         assert.equal(await initializing, false);
         assert.equal(listenerDisposed, true);
@@ -1663,6 +1663,57 @@ test('disposing GitService while it waits for the repository abandons discovery'
         });
         assert.equal(stateListeners, 0, 'a late repository never gains a state listener');
     } finally {
+        service.dispose();
         vscode.extensions.getExtension = originalGetExtension;
     }
+});
+
+test('review comment mutations on a stale thread throw instead of silently doing nothing', async () => {
+    const workspace = temporaryDirectory('offline-review-stale-mutations-');
+    installVscodeMock(workspace);
+    const head = 'a'.repeat(40);
+    const planId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const { LocalPrManager } = built('services/localPrManager');
+    const { StorageService } = built('storage/storageService');
+    const { ReviewCommentController } = built('comments/commentController');
+    const { ReviewAnchorResolver } = built('comments/reviewAnchorResolver');
+    const { getDiffDocumentUri } = built('git/gitService');
+    const manager = new LocalPrManager({ async getCommitHash() { return head; } }, workspace);
+    const review = await manager.createUncommittedReview('feature', false);
+    manager.setActiveReview(review.id);
+    const storage = new StorageService(manager);
+    const anchorResolver = new ReviewAnchorResolver({
+        async getFileContentResult() { return { status: 'available', content: 'line\n' }; },
+    }, storage);
+    const controller = new ReviewCommentController(storage, anchorResolver);
+    const plan = {
+        kind: 'worktree', reviewId: review.id, worktreeRoot: workspace, branch: 'feature',
+        headCommit: head, planId, left: { kind: 'git', ref: head },
+        right: { kind: 'worktree', reviewId: review.id, headCommit: head, planId, worktreeRoot: workspace },
+    };
+    anchorResolver.applyPreparedState(await anchorResolver.prepare(plan, [{
+        status: 'modified', filePath: 'file.txt',
+    }]));
+    controller.setReviewableFiles(['file.txt']);
+    controller.loadAllThreads(plan);
+    vscode.workspace.openTextDocument = async uri => ({
+        uri, lineCount: 1,
+        lineAt() { return { text: 'line', range: { end: { character: 4 } } }; },
+    });
+    const uri = getDiffDocumentUri(plan.right, 'file.txt', 'modified', review.id, workspace);
+    await controller.createThread(uri, new vscode.Range(0, 0, 0, 0), 'body', 'file.txt');
+    const thread = vscode.__createdCommentThreads.at(-1);
+    const [comment] = thread.comments;
+
+    // Another window removes the stored comments before this one refreshes.
+    storage.deleteCommentsForReview(review.id);
+    for (const [name, action] of [
+        ['resolve', () => controller.resolveThread(thread)],
+        ['unresolve', () => controller.unresolveThread(thread)],
+        ['reply', () => controller.addReply(thread, 'late reply')],
+        ['delete', () => controller.deleteComment(thread, comment)],
+    ]) {
+        assert.throws(action, /stale or no longer available/, name);
+    }
+    assert.throws(() => controller.resolveThread({}), /stale/, 'an unmanaged thread is stale');
 });

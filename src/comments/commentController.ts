@@ -42,6 +42,8 @@ interface IdentifiedComment extends vscode.Comment {
     __offlineCommentId?: string;
 }
 
+const STALE_COMMENT = 'The comment is stale or no longer available';
+
 export class ReviewCommentController {
     private readonly controller: vscode.CommentController;
     private readonly threads = new Map<string, ManagedCommentThread>();
@@ -437,48 +439,46 @@ export class ReviewCommentController {
 
     resolveThread(thread: vscode.CommentThread): void {
         const managed = thread as ManagedCommentThread;
-        if (!managed.__threadData) {
-            return;
-        }
-        if (this.storageService.resolveThread(
-            managed.__threadData.reviewId,
-            managed.__threadData.threadId
-        )) {
-            this.anchorResolver?.updateThread(
+        if (!managed.__threadData
+            || !this.storageService.resolveThread(
                 managed.__threadData.reviewId,
-                managed.__threadData.threadId,
-                saved => ({ ...saved, state: 'resolved' })
-            );
-            thread.state = vscode.CommentThreadState.Resolved;
-            thread.label = 'Resolved';
-            thread.contextValue = 'resolved';
+                managed.__threadData.threadId
+            )) {
+            throw new Error(STALE_COMMENT);
         }
+        this.anchorResolver?.updateThread(
+            managed.__threadData.reviewId,
+            managed.__threadData.threadId,
+            saved => ({ ...saved, state: 'resolved' })
+        );
+        thread.state = vscode.CommentThreadState.Resolved;
+        thread.label = 'Resolved';
+        thread.contextValue = 'resolved';
     }
 
     unresolveThread(thread: vscode.CommentThread): void {
         const managed = thread as ManagedCommentThread;
-        if (!managed.__threadData) {
-            return;
-        }
-        if (this.storageService.unresolveThread(
-            managed.__threadData.reviewId,
-            managed.__threadData.threadId
-        )) {
-            this.anchorResolver?.updateThread(
+        if (!managed.__threadData
+            || !this.storageService.unresolveThread(
                 managed.__threadData.reviewId,
-                managed.__threadData.threadId,
-                saved => ({ ...saved, state: 'unresolved' })
-            );
-            thread.state = vscode.CommentThreadState.Unresolved;
-            thread.label = undefined;
-            thread.contextValue = 'unresolved';
+                managed.__threadData.threadId
+            )) {
+            throw new Error(STALE_COMMENT);
         }
+        this.anchorResolver?.updateThread(
+            managed.__threadData.reviewId,
+            managed.__threadData.threadId,
+            saved => ({ ...saved, state: 'unresolved' })
+        );
+        thread.state = vscode.CommentThreadState.Unresolved;
+        thread.label = undefined;
+        thread.contextValue = 'unresolved';
     }
 
     addReply(thread: vscode.CommentThread, text: string): void {
         const managed = thread as ManagedCommentThread;
         if (!managed.__threadData) {
-            return;
+            throw new Error(STALE_COMMENT);
         }
         const comment = this.storageService.addReplyToThread(
             managed.__threadData.reviewId,
@@ -486,21 +486,22 @@ export class ReviewCommentController {
             text,
             this.authorIdentity.get()
         );
-        if (comment) {
-            this.anchorResolver?.updateThread(
+        if (!comment) {
+            throw new Error(STALE_COMMENT);
+        }
+        this.anchorResolver?.updateThread(
+            managed.__threadData.reviewId,
+            managed.__threadData.threadId,
+            saved => ({ ...saved, comments: [...saved.comments, comment] })
+        );
+        thread.comments = [
+            ...thread.comments,
+            this.toVscodeComment(
                 managed.__threadData.reviewId,
                 managed.__threadData.threadId,
-                saved => ({ ...saved, comments: [...saved.comments, comment] })
-            );
-            thread.comments = [
-                ...thread.comments,
-                this.toVscodeComment(
-                    managed.__threadData.reviewId,
-                    managed.__threadData.threadId,
-                    comment
-                ),
-            ];
-        }
+                comment
+            ),
+        ];
     }
 
     saveEditedComment(thread: vscode.CommentThread, comment: vscode.Comment, newBody: string): void {
@@ -552,7 +553,7 @@ export class ReviewCommentController {
         const threadData = managed.__threadData;
         const identity = this.resolveCommentIdentity(comment, threadData);
         if (!threadData || !identity) {
-            return;
+            throw new Error(STALE_COMMENT);
         }
 
         const storedThread = this.storageService
@@ -560,7 +561,7 @@ export class ReviewCommentController {
             .find(candidate => candidate.id === identity.threadId);
         if (!storedThread
             || !storedThread.comments.some(candidate => candidate.id === identity.commentId)) {
-            return;
+            throw new Error(STALE_COMMENT);
         }
 
         const removingLast = storedThread.comments.length === 1;
@@ -569,7 +570,7 @@ export class ReviewCommentController {
             identity.threadId,
             identity.commentId
         )) {
-            return;
+            throw new Error(STALE_COMMENT);
         }
         if (removingLast) {
             this.anchorResolver?.updateThread(
