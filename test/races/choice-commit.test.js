@@ -2,16 +2,18 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const { test } = require('node:test');
 const { built, editor, gate, observe, repository, seedRegistry } = require('../helpers/raceFixtures');
 
-async function savedPair(t) {
+async function savedPair(t, nextTarget = 'feature') {
     const repo = repository(t);
     repo.trackMain();
     const ui = editor(t, repo);
     const { registry, review } = seedRegistry(t, repo);
     const before = await review();
-    const next = await registry.createBranchReview('origin/main', 'feature', false);
+    if (nextTarget !== 'feature') repo.git('branch', nextTarget);
+    const next = await registry.createBranchReview('origin/main', nextTarget, false);
     await ui.activate();
     return { repo, ui, registry, before, next };
 }
@@ -273,4 +275,98 @@ test('deleting a saved worktree review during its confirmation prevents checkout
     dialog.release();
     assert.equal(await picking, 'failed');
     assert.equal(repo.git('branch', '--show-current'), 'feature');
+});
+
+test('a failed checkout publication clears the previous comparison and keeps the saved choice', async t => {
+    const { repo, ui } = await savedPair(t);
+    failPublication(t, ui, plan => plan.targetBranch === 'other');
+    const publishing = observe(t, 'session/reviewSession', 'ReviewSession', 'prepareAndApply')();
+    repo.git('switch', '-c', 'other');
+    ui.notifyGit();
+    await (await publishing).result;
+    const disk = repo.registry();
+    assert.equal(disk.reviews.find(review => review.id === disk.activeReviewId).targetBranch, 'other');
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+    assert.match(ui.treeMessage, /Could not load .*other.* Use Refresh to retry\./);
+});
+
+test('Refresh on a moved worktree preserves another window’s saved selection', async t => {
+    const { repo, ui, registry, next } = await savedPair(t);
+    failPublication(t, ui, plan => plan.kind === 'worktree');
+    assert.equal(await ui.command('reviewUncommitted'), 'failed');
+    repo.git('switch', 'main');
+    assert.equal(registry.setActiveReview(next.id), true);
+    assert.equal(await ui.command('refreshFiles'), 'applied');
+    assert.equal(ui.provider.getDiffPlan().branch, 'main');
+    assert.equal(repo.registry().activeReviewId, next.id);
+});
+
+test('Suggest Change does not write after the original thread has been disposed', async t => {
+    const { repo, ui, registry, before, next } = await savedPair(t);
+    const { StorageService } = built('storage/storageService');
+    const storage = new StorageService(registry);
+    storage.addThread(before.id, { kind: 'git', ref: repo.feature, filePath: 'feature.txt', side: 'modified' },
+        'feature.txt', 0, 0, 'original', 'Reviewer', 'feature.txt');
+    await ui.command('refreshComments');
+    const thread = ui.vscode.__createdCommentThreads.find(thread => !thread.disposed);
+    assert.ok(thread);
+    await ui.openVirtualDocument(thread.uri);
+    const dialog = gate();
+    t.mock.method(built('views/suggestChangePanel').SuggestChangePanel, 'show', async () => {
+        await dialog.wait();
+        return 'late suggestion';
+    });
+    const suggesting = ui.command('suggestChange', { thread, text: '' });
+    await dialog.entered;
+    assert.equal(await ui.command('activateReview', next.id), 'applied');
+    assert.equal(thread.disposed, true);
+    dialog.release();
+    await suggesting;
+    assert.deepEqual(storage.loadCommentsForReview(before.id).threads[0].comments.map(comment => comment.body), ['original']);
+    assert.match(ui.notices.at(-1), /Failed to add suggestion: .*no longer displayed/);
+});
+
+test('a delayed checkbox event cannot mark a file in another comparison', async t => {
+    const { repo, ui, next } = await savedPair(t);
+    const oldItem = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'feature.txt');
+    assert.ok(oldItem);
+    assert.equal(await ui.command('activateReview', next.id), 'applied');
+    ui.check(oldItem);
+    const reviewed = () => repo.registry().reviews.find(review => review.id === next.id).reviewedFiles ?? [];
+    assert.deepEqual(reviewed(), []);
+    ui.check(ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'feature.txt'));
+    assert.deepEqual(reviewed(), ['feature.txt']);
+});
+
+test('a source save does not recreate deleted comments while the display is blank', async t => {
+    const { repo, ui, registry } = await savedPair(t);
+    assert.equal(await ui.command('reviewUncommitted'), 'applied');
+    const id = ui.provider.getDiffPlan().reviewId;
+    registry.reloadFromDisk();
+    const comments = registry.getCommentsFilePath(registry.getReviewById(id));
+    assert.ok(fs.existsSync(comments));
+    failPublication(t, ui);
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    assert.equal(await ui.command('deleteCommentsFile', id), 'failed');
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+    assert.equal(fs.existsSync(comments), false);
+    const refreshing = observe(t, 'session/reviewSession', 'ReviewSession', 'prepareAndApply')();
+    repo.write('feature.txt', 'saved\n');
+    ui.save(path.join(repo.root, 'feature.txt'));
+    assert.equal(await (await refreshing).result, 'applied');
+    assert.equal(ui.provider.getDiffPlan().reviewId, id);
+    assert.equal(fs.existsSync(comments), false);
+});
+
+test('Refresh Comments clears both empty-state labels when the saved review was deleted', async t => {
+    const { ui, registry, next } = await savedPair(t, 'other');
+    failPublication(t, ui);
+    assert.equal(await ui.command('activateReview', next.id), 'failed');
+    assert.match(ui.treeMessage, /Could not load .*other.* Use Refresh to retry\./);
+    assert.equal(ui.state.compare, 'other');
+    registry.deleteReview(next.id);
+    assert.equal(await ui.command('refreshComments'), 'applied');
+    assert.equal(ui.provider.getDiffPlan(), undefined);
+    assert.match(ui.treeMessage, /No review is open/);
+    assert.equal(ui.state.compare, 'feature');
 });

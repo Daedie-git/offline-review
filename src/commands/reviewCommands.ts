@@ -253,7 +253,8 @@ export function registerReviewCommands({
                         return;
                     }
                     const filePath = commentFilePath(reply.thread.uri);
-                    const pendingReviewId = reply.thread.comments.length === 0
+                    const draft = reply.thread.comments.length === 0;
+                    const pendingReviewId = draft
                         ? commentController.captureNewThreadReviewId(reply.thread.uri, filePath)
                         : undefined;
                     const document = findOpenDocument(reply.thread.uri)
@@ -273,12 +274,15 @@ export function registerReviewCommands({
                         filePath
                     );
                     if (body === undefined) {
-                        if (reply.thread.comments.length === 0) {
+                        if (draft) {
                             reply.thread.dispose();
                         }
                         return;
                     }
-                    if (reply.thread.comments.length === 0) {
+                    if (!draft && !commentController.isLiveThread(reply.thread, changedFilesProvider.getDiffPlan()?.reviewId)) {
+                        throw new Error('the comment thread is no longer displayed');
+                    }
+                    if (draft) {
                         await commentController.createThread(
                             reply.thread.uri,
                             range,

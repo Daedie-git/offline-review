@@ -475,6 +475,12 @@ export class ReviewCommentController {
         thread.contextValue = 'unresolved';
     }
 
+    isLiveThread(thread: vscode.CommentThread, reviewId: string | undefined): boolean {
+        const data = (thread as ManagedCommentThread).__threadData;
+        return data !== undefined && data.reviewId === reviewId
+            && this.threads.get(threadKey(data.threadId, thread.uri)) === thread;
+    }
+
     addReply(thread: vscode.CommentThread, text: string): void {
         const managed = thread as ManagedCommentThread;
         if (!managed.__threadData) {

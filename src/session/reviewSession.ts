@@ -377,7 +377,7 @@ export class ReviewSession implements vscode.Disposable {
             if (publishing) {
                 // The choice is already committed. Leave the failed-restore UI,
                 // not an interactive comparison belonging to the old review.
-                this.scheduler.discard(CHECKOUT);
+                if (work.intent?.kind !== 'checkout') this.scheduler.discard(CHECKOUT);
                 await this.clearReviewUi(work, false, { keepActiveReview: true });
                 if (!work.current) return 'superseded';
             }
@@ -629,6 +629,7 @@ export class ReviewSession implements vscode.Disposable {
             if (active) return plan
                 ? this.prepareAndApply(active, { ensureCommentsFile: false, showError: false }, work)
                 : this.retryActiveReview(active, work);
+            if (!plan) return this.clearReviewUi(work);
             this.reviewCommentsProvider.refresh();
             return 'applied';
         });
@@ -749,7 +750,7 @@ export class ReviewSession implements vscode.Disposable {
         if (review.mode === 'uncommitted') {
             const branch = await this.gitService.getCurrentBranch();
             if (!work.current) return 'superseded';
-            if (branch !== review.branch) return this.openMode('uncommitted', {}, work);
+            if (branch !== review.branch) return this.openMode('uncommitted', {}, work, review.id);
         }
         return this.prepareAndApply(review, { ensureCommentsFile: false, persistSelection: false }, work);
     }
@@ -947,7 +948,7 @@ export class ReviewSession implements vscode.Disposable {
         // decided next.
         this.expireExclusions(selectedWorktreeRoot, branch);
         if (current.mode === 'uncommitted' && branch === current.branch) {
-            return this.prepareAndApply(current, { showError: false, persistSelection: false }, work);
+            return this.prepareAndApply(current, { ensureCommentsFile: false, showError: false, persistSelection: false }, work);
         }
         // The exclusion stops *recreating* a deleted review; a review another
         // window created since is adopted.
