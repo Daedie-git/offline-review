@@ -89,6 +89,7 @@ function editor(t, repo, { late = false } = {}) {
     const head = new vscode.EventEmitter();
     const discovery = new vscode.EventEmitter();
     const opens = new vscode.EventEmitter();
+    const saves = new vscode.EventEmitter();
     const watchers = [];
     const commands = new Map();
     const notices = [];
@@ -99,6 +100,7 @@ function editor(t, repo, { late = false } = {}) {
     let receive;
     let state;
     let branches;
+    let worktreeState;
     const changes = () => ({
         name: repo.git('branch', '--show-current') || undefined,
         commit: repo.git('rev-parse', 'HEAD'),
@@ -144,7 +146,7 @@ function editor(t, repo, { late = false } = {}) {
     };
     vscode.window.registerWebviewViewProvider = (_, view) => { selector = view; return disposable(); };
     vscode.workspace.registerTextDocumentContentProvider = (_, value) => { content = value; return disposable(); };
-    vscode.workspace.onDidSaveTextDocument = disposable;
+    vscode.workspace.onDidSaveTextDocument = saves.event;
     vscode.workspace.onDidOpenTextDocument = opens.event;
     vscode.workspace.createFileSystemWatcher = () => {
         const event = new vscode.EventEmitter();
@@ -165,6 +167,7 @@ function editor(t, repo, { late = false } = {}) {
             async postMessage(message) {
                 if (message.type === 'setState') state = message;
                 if (message.type === 'branches') branches = message.branches;
+                if (message.type === 'worktrees') worktreeState = message;
             },
         } });
     }
@@ -173,6 +176,7 @@ function editor(t, repo, { late = false } = {}) {
         get provider() { return provider; },
         get state() { return state; },
         get branches() { return branches; },
+        get worktreeState() { return worktreeState; },
         async activate() {
             if (late) t.mock.timers.enable({ apis: ['setTimeout'] });
             const opening = built('extension').activate({ subscriptions, extensionUri: vscode.Uri.file(projectRoot) });
@@ -208,6 +212,7 @@ function editor(t, repo, { late = false } = {}) {
             opens.fire(document);
             return document;
         },
+        save(file) { saves.fire({ uri: vscode.Uri.file(file) }); },
         notifyComments(file) { watchers[0].fire(vscode.Uri.file(file)); },
         check(item) { checkbox({ items: [[item, vscode.TreeItemCheckboxState.Checked]] }); },
     };

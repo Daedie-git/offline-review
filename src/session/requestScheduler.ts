@@ -35,7 +35,6 @@ interface Refresh<T> {
     readonly task: RefreshTask<T>;
     readonly intent?: T;
     readonly complete: (result: RefreshResult) => void;
-    readonly requeueOnPreempt: boolean;
     timer?: ReturnType<typeof setTimeout>;
     ready: boolean;
     woken?: boolean;
@@ -62,18 +61,17 @@ export class RequestScheduler<T> {
         return accepted === true ? this.run(undefined, task) : 'failed';
     }
 
-    run(intent: T | undefined, task: (work: Ownership<T>) => Promise<RequestResult>): Promise<RequestResult> {
+    run(intent: T | undefined, task: (work: Ownership<T>) => Promise<RequestResult>, replaces?: string): Promise<RequestResult> {
         if (this.closed) return Promise.resolve('superseded');
         this.requests.abort();
         this.requests = new AbortController();
         this.active?.revoke();
-        this.preemptRefresh();
-        for (const [key, refresh] of this.queued) {
-            if (!refresh.requeueOnPreempt) {
-                clearTimeout(refresh.timer);
-                refresh.complete('superseded');
-                this.queued.delete(key);
-            }
+        this.preemptRefresh(!this.running || this.running.refresh.key !== replaces);
+        if (replaces !== undefined) {
+            const replaced = this.queued.get(replaces);
+            clearTimeout(replaced?.timer);
+            replaced?.complete('superseded');
+            this.queued.delete(replaces);
         }
         const work = new Ownership(intent);
         this.active = work;
@@ -101,29 +99,27 @@ export class RequestScheduler<T> {
     enqueue(
         key: string,
         task: RefreshTask<T>,
-        { delay = 0, intent, requeueOnPreempt = true }: { delay?: number; intent?: T; requeueOnPreempt?: boolean } = {}
+        { delay = 0, intent, replacementDelay = delay }: { delay?: number; intent?: T; replacementDelay?: number } = {}
     ): Promise<RefreshResult> {
         if (this.closed) return Promise.resolve('superseded');
         const previous = this.queued.get(key);
+        const running = this.running?.refresh.key === key ? this.running : undefined;
+        const wait = running || previous?.timer ? replacementDelay : delay;
         clearTimeout(previous?.timer);
         previous?.complete('superseded');
-        if (this.running?.refresh.key === key) {
-            this.running.work.revoke();
-            this.running.refresh.complete('superseded');
-            this.running = undefined;
-        }
+        if (running) this.preemptRefresh(false);
         let complete!: Refresh<T>['complete'];
         const result = new Promise<RefreshResult>(resolve => { complete = resolve; });
         const refresh: Refresh<T> = {
-            key, revision: ++this.revision, task, intent, complete, requeueOnPreempt, ready: !delay,
+            key, revision: ++this.revision, task, intent, complete, ready: !wait,
         };
         this.queued.set(key, refresh);
-        if (delay) {
+        if (wait) {
             refresh.timer = setTimeout(() => {
                 refresh.timer = undefined;
                 refresh.ready = true;
                 this.drain();
-            }, delay);
+            }, wait);
         }
         this.drain();
         return result;
@@ -169,7 +165,7 @@ export class RequestScheduler<T> {
         this.running = undefined;
         work.revoke();
         refresh.complete('superseded');
-        if (requeue && refresh.requeueOnPreempt) this.queued.set(refresh.key, refresh);
+        if (requeue) this.queued.set(refresh.key, refresh);
     }
 
     private drain(): void {

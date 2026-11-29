@@ -370,15 +370,17 @@ export class ReviewRegistry {
         return true;
     }
 
-    clearAllReviews(): void {
+    clearAllReviews(confirmedIds?: ReadonlySet<string>): void {
         this.invalidatePendingCreations();
         this.mutateRegistry(() => {
-            for (const review of this.registry.reviews) {
+            const remove = (id: string): boolean => !confirmedIds || confirmedIds.has(id);
+            this.registry.reviews = this.registry.reviews.filter(review => {
+                if (!remove(review.id)) return true;
                 fs.rmSync(this.getReviewDir(review), { recursive: true, force: true });
-            }
-            this.registry.reviews = [];
-            this.registry.activeReviewId = undefined;
-            this.activeReviewId = undefined;
+                return false;
+            });
+            if (this.registry.activeReviewId && remove(this.registry.activeReviewId)) this.registry.activeReviewId = undefined;
+            if (this.activeReviewId && remove(this.activeReviewId)) this.activeReviewId = undefined;
         });
     }
 

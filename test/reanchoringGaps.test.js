@@ -1332,16 +1332,18 @@ test('a failed stale read keeps a newer notice that arrived while it ran', async
     installVscodeMock('/tmp/offline-review-stale-reload');
     const { session, state } = staleReloadSession({ id: 'review-a' });
     let fail;
-    state.nextPrepare = () => new Promise((_resolve, reject) => { fail = () => reject(new Error('EIO')); });
+    const failingRead = new Promise((_resolve, reject) => { fail = () => reject(new Error('EIO')); });
+    // Any read started before the transient failure clears sees the same error.
+    state.nextPrepare = () => failingRead;
     session.markCommentsStale('review-a');
     await ticks();
     state.revision++; // a second external reply bumps the comments revision
+    const latest = session.markCommentsStale('review-a');
     state.nextPrepare = undefined;
-    session.markCommentsStale('review-a');
     fail();
-    await new Promise(resolve => setTimeout(resolve, 230));
+    assert.equal(await latest, 'applied');
     assert.equal(state.prepares, 2);
-    assert.equal(state.applied.length, 1);
+    assert.equal(state.applied.length, 1, 'the newer notice survived the failed older read');
     session.dispose();
 });
 

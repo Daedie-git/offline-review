@@ -639,15 +639,18 @@ export class GitService {
         return (await this.getCurrentBranch()) === branch;
     }
 
-    async checkoutBranch(branch: string, signal?: AbortSignal): Promise<void> {
+    async checkoutBranch(branch: string, signal?: AbortSignal, worktreeRoot = this.selectedWorktreeRoot): Promise<void> {
         signal?.throwIfAborted();
         if (!branch) {
             throw new Error('Cannot switch to an empty branch name');
         }
-        const worktreeRoot = this.selectedWorktreeRoot;
         await this.requireLinkedWorktreeRoot(worktreeRoot);
         signal?.throwIfAborted();
-        await this.execGit(['checkout', branch], DEFAULT_GIT_TIMEOUT, worktreeRoot, signal);
+        if (!sameRoot(worktreeRoot, this.selectedWorktreeRoot)) {
+            throw new Error('The selected worktree changed before checkout');
+        }
+        // Once started, let Git finish changing the worktree even if the review is revoked.
+        await this.execGit(['checkout', branch], DEFAULT_GIT_TIMEOUT, worktreeRoot);
     }
 
     /** Resolve a persisted review into one explicit, immutable diff strategy. */
@@ -998,8 +1001,7 @@ export class GitService {
     private execGit(
         args: readonly string[],
         timeout: number = DEFAULT_GIT_TIMEOUT,
-        worktreeRoot: string = this.selectedWorktreeRoot,
-        signal?: AbortSignal
+        worktreeRoot: string = this.selectedWorktreeRoot
     ): Promise<string> {
         if (this.disposed) {
             return Promise.reject(new Error('Git service has been disposed'));
@@ -1014,7 +1016,6 @@ export class GitService {
                 encoding: 'utf8',
                 maxBuffer: MAX_GIT_OUTPUT,
                 timeout,
-                signal,
                 env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
             }, (error, stdout, stderr) => {
                 if (error) {

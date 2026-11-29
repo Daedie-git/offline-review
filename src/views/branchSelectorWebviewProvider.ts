@@ -25,6 +25,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
 
     private view: vscode.WebviewView | undefined;
     private messages: vscode.Disposable | undefined;
+    private worktreePick: AbortController | undefined;
     private readonly _onDidSelectBranches = new vscode.EventEmitter<BranchSelection>();
     readonly onDidSelectBranches = this._onDidSelectBranches.event;
 
@@ -58,6 +59,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
         };
         webviewView.webview.html = this.getHtml(webviewView.webview);
         this.messages?.dispose();
+        this.worktreePick?.abort();
         this.messages = webviewView.webview.onDidReceiveMessage(async (message: unknown) => {
             if (!isWebviewMessage(message)) {
                 return;
@@ -69,7 +71,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     break;
                 case 'selectWorktree':
                     if (typeof message.root === 'string' && message.root) {
-                        await vscode.commands.executeCommand('localPrReview.selectWorktree', message.root);
+                        await this.selectWorktree(message.root);
                     }
                     break;
                 case 'selectBase':
@@ -98,6 +100,23 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                     break;
             }
         });
+    }
+
+    private async selectWorktree(root: string): Promise<void> {
+        this.worktreePick?.abort();
+        const pick = new AbortController();
+        this.worktreePick = pick;
+        try {
+            const result = await vscode.commands.executeCommand('localPrReview.selectWorktree', root);
+            if (!pick.signal.aborted && result !== 'applied') await this.postWorktrees(true, pick.signal);
+        } catch (error: unknown) {
+            if (!pick.signal.aborted) {
+                this.reportRefreshFailure('worktrees', error);
+                this.updateWebview();
+            }
+        } finally {
+            if (this.worktreePick === pick) this.worktreePick = undefined;
+        }
     }
 
     private async pushFullState(): Promise<void> {
@@ -160,11 +179,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
             await this.view?.webview.postMessage({ type: 'branches', branches: this.branches }));
     }
 
-    private async postWorktrees(refresh: boolean = true): Promise<void> {
+    private async postWorktrees(refresh: boolean = true, signal?: AbortSignal): Promise<void> {
         if (refresh) {
-            const generation = ++this.stateGeneration;
+            const generation = signal ? undefined : ++this.stateGeneration;
             const worktrees = await this.gitService.listWorktrees();
-            if (generation !== this.stateGeneration) {
+            if (signal?.aborted || (generation !== undefined && generation !== this.stateGeneration)) {
                 return;
             }
             this.worktrees = worktrees;
@@ -176,10 +195,11 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
                 vscode.window.showErrorMessage(
                     `The selected Git worktree is no longer linked: ${selectedRoot}. Returning to Local.`
                 );
-                await this.gitService.selectWorktree(local.root);
+                await this.gitService.selectWorktree(local.root, signal);
                 selectedRoot = this.gitService.getSelectedWorktreeRoot();
             }
         }
+        if (signal?.aborted) return;
         this.notePublished('worktrees', await this.view?.webview.postMessage({
             type: 'worktrees',
             worktrees: this.worktrees,
@@ -284,6 +304,7 @@ export class BranchSelectorWebviewProvider implements vscode.WebviewViewProvider
     dispose(): void {
         this.stateGeneration++;
         this.view = undefined;
+        this.worktreePick?.abort();
         this.messages?.dispose();
         this._onDidSelectBranches.dispose();
     }

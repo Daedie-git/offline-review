@@ -2223,7 +2223,10 @@ test('a mode switch whose first Git lookup fails does not leave the session busy
     const { ReviewSession } = built('session/reviewSession');
     const { ReviewTransitionCoordinator } = built('services/reviewTransitionCoordinator');
     const session = new ReviewSession({
-        gitService: { getCurrentBranch: async () => { throw new Error('repository unavailable'); } },
+        gitService: {
+            getCurrentBranch: async () => { throw new Error('repository unavailable'); },
+            getSelectedWorktreeRoot: () => '/r',
+        },
         reviewRegistry: { getActiveReview: () => undefined },
         storageService: {},
         transitionCoordinator: new ReviewTransitionCoordinator({ getReviewRevision: () => 0 }),

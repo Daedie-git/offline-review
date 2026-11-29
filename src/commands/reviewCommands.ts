@@ -128,14 +128,9 @@ export function registerReviewCommands({
             }
             return session.confirmChange(
                 `Clear all ${count} offline review${count === 1 ? '' : 's'} and their comments?`, 'Clear all', async work => {
-                    reviewRegistry.reloadFromDisk();
-                    if (reviewRegistry.listReviews().some(review => !targets.has(review.id))) {
-                        vscode.window.showInformationMessage('Saved reviews changed; nothing was cleared.');
-                        return 'failed';
-                    }
-                    if (!mutate(() => reviewRegistry.clearAllReviews())) return 'failed';
+                    if (!mutate(() => reviewRegistry.clearAllReviews(targets))) return 'failed';
                     const result = await session.clearReviewUi(work, true);
-                    if (work.current) vscode.window.showInformationMessage('All reviews and comments cleared.');
+                    if (work.current) vscode.window.showInformationMessage('Confirmed reviews and their comments cleared.');
                     return result;
                 }
             );
