@@ -486,3 +486,65 @@ test('a deletion exclusion does not refuse a replacement created by another wind
     await pause(2500);
     assert.equal(ui.provider.getDiffPlan()?.reviewId, replacement.id);
 });
+
+test('a confirmed Delete is not abandoned by a newer request', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const next = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit(); // a follow is pending, so the premise is read
+    const branchRead = gitPrototype().getCurrentBranch;
+    t.mock.method(gitPrototype(), 'getCurrentBranch', async function (...args) {
+        await pause(50);
+        return branchRead.apply(this, args);
+    });
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    const deleting = ui.command('deleteReview', next.id);
+    await pause(10);
+    void ui.command('refreshComments'); // a quick newer click
+    await deleting;
+    assert.equal(repo.registry().reviews.some(review => review.id === next.id), false, 'it was deleted');
+});
+
+test('a transient read at deletion still keeps a pending follow from recreating the review', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    const next = await registry.createUncommittedReview('next', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();
+    const branchRead = gitPrototype().getCurrentBranch;
+    let failOnce = true;
+    t.mock.method(gitPrototype(), 'getCurrentBranch', async function (...args) {
+        if (failOnce) { failOnce = false; throw new Error('index.lock'); }
+        return branchRead.apply(this, args);
+    });
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', next.id);
+    await pause(2000);
+    const recreated = repo.registry().reviews.filter(r => r.mode === 'uncommitted' && r.branch === 'next').length;
+    assert.equal(recreated, 0);
+});
+
+test('a round trip through a branch with an existing review ends a deletion exclusion', async t => {
+    const { repo, ui, registry, session, linked } = await linkedReviewSetup(t);
+    repo.git('branch', 'next', 'feature');
+    repo.git('branch', 'third', 'feature');
+    const next = await registry.createUncommittedReview('next', false);
+    await registry.createUncommittedReview('third', false);
+    session.reviewRegistry.reloadFromDisk();
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();
+    ui.vscode.window.showWarningMessage = async () => 'Delete';
+    await ui.command('deleteReview', next.id);
+    await pause(1500);
+    repo.git('-C', linked, 'switch', 'third'); // a saved review exists for third
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'third');
+    repo.git('-C', linked, 'switch', 'next');
+    ui.notifyGit();
+    await pause(2500);
+    assert.equal(ui.provider.getDiffPlan()?.branch, 'next', 'the round trip was a new premise');
+});

@@ -90,11 +90,12 @@ export function registerReviewCommands({
                         if (!reviewRegistry.getReviewById(review.id)) return 'failed';
                         work.targetReviewId = review.id;
                         const wasActive = reviewRegistry.getActiveReview()?.id === review.id;
-                        const premise = wasActive ? undefined : await session.deletionPremise(review);
-                        if (!work.current) return 'superseded';
+                        // Delete first: a confirmed deletion always happens. The
+                        // premise read after it sees the same checkout, since no
+                        // follow can run while this request owns the session.
                         if (!mutate(() => reviewRegistry.deleteReview(review.id))) return 'failed';
                         if (wasActive) return session.clearReviewUi(work, true);
-                        session.reviewDeleted(review, premise);
+                        session.reviewDeleted(review, await session.deletionPremise(review));
                         reviewsProvider.refresh();
                         reviewCommentsProvider.refresh();
                         fileDecorationProvider.refresh();

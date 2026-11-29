@@ -42,7 +42,7 @@ export interface ReviewModeOptions {
 
 type ModeIntent = { kind: 'mode'; mode: ReviewMode; options: ReviewModeOptions };
 /** The checkout a deletion was made against: worktree, branch and HEAD. */
-type DeletionPremise = { root: string; branch: string; head: string };
+type DeletionPremise = { root: string; branch: string; head?: string };
 type CheckoutIntent = { kind: 'checkout'; inherited?: ModeIntent; excluded: Set<string> };
 type Intent = ModeIntent | CheckoutIntent | { kind: 'saved-branch' } | { kind: 'saved-worktree'; root: string; switchingTo?: string };
 type Work = Ownership<Intent>;
@@ -157,12 +157,19 @@ export class ReviewSession implements vscode.Disposable {
         if (review.mode !== 'uncommitted'
             || !(this.scheduler.hasPending('save:') || this.scheduler.hasPending('refs'))) return undefined;
         const root = this.gitService.getSelectedWorktreeRoot();
+        let branch: string | undefined;
         try {
-            const branch = await this.gitService.getCurrentBranch();
-            if (branch !== review.branch) return undefined;
+            branch = await this.gitService.getCurrentBranch();
+        } catch {
+            // Unreadable: the pending follow may be for this review. Exclude it
+            // until a follow observes the checkout (which pins or ends it).
+            return { root, branch: review.branch };
+        }
+        if (branch !== review.branch) return undefined;
+        try {
             return { root, branch, head: await this.gitService.getCommitHash('HEAD', root) };
         } catch {
-            return undefined;
+            return { root, branch };
         }
     }
 
@@ -841,6 +848,9 @@ export class ReviewSession implements vscode.Disposable {
         const branch = await this.gitService.getCurrentBranch();
         if (!work.current || this.gitService.getSelectedWorktreeRoot() !== selectedWorktreeRoot) return 'superseded';
         if (!branch) return 'failed';
+        // Observing this branch ends exclusions made for others, whatever is
+        // decided next.
+        this.expireExclusions(selectedWorktreeRoot, branch);
         if (current.mode === 'uncommitted' && branch === current.branch) {
             return this.prepareAndApply(current, { showError: false, persistSelection: false }, work);
         }
@@ -883,6 +893,7 @@ export class ReviewSession implements vscode.Disposable {
         } catch {
             return true; // unknown: keep honouring the deletion
         }
+        entry.head ??= head; // unreadable at deletion: pin it at the first observation
         if (entry.head === head) return true;
         this.deletedComparisons.delete(comparisonIdentity(branch)); // HEAD moved: a new premise
         return false;
