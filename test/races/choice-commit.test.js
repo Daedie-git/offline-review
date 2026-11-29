@@ -499,3 +499,12 @@ test('two delayed checkbox events from replaced rows both show their checks', as
     const stored = repo.registry().reviews.find(review => review.id === before.id).reviewedFiles ?? [];
     assert.deepEqual([...stored].sort(), ['feature.txt', 'second.txt']);
 });
+
+test('delayed checkbox events do not rebuild the tree to check their row', async t => {
+    const { ui } = await savedPair(t);
+    const stale = ui.provider.getAllFileItems().find(item => item.fileChange.filePath === 'feature.txt');
+    assert.equal(await ui.command('refreshFiles'), 'applied'); // invalidates the cached rows
+    const built = t.mock.method(ui.provider, 'createFileItem');
+    for (let click = 0; click < 5; click++) ui.check(stale);
+    assert.equal(built.mock.callCount(), 0, 'no rows are built inside the handler');
+});

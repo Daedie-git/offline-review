@@ -22,6 +22,8 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
     private files: readonly FileChange[] = [];
     private commits: readonly CommitInfo[] = [];
     private plan: DiffPlan | undefined;
+    /** File rows of the current files section, to recognise replaced rows cheaply. */
+    private currentRows = new WeakSet<FileChangeItem>();
     /** Folder of each nested file item, for getParent (reveal, expand). */
     private readonly fileParents = new WeakMap<FileChangeItem, FolderItem>();
     private preparedState: PreparedDiffState | undefined;
@@ -97,6 +99,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
     }
 
     private buildFileTree(): ChangedFileTreeItem[] {
+        this.currentRows = new WeakSet();
         const commentCounts = this.getCommentCounts();
         const groups = new Map<string, FileChange[]>();
         const rootFiles: FileChange[] = [];
@@ -152,6 +155,7 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
         item.checkboxState = this.reviewedFiles.has(file.filePath)
             ? vscode.TreeItemCheckboxState.Checked
             : vscode.TreeItemCheckboxState.Unchecked;
+        this.currentRows.add(item);
         return item;
     }
 
@@ -183,7 +187,9 @@ export class ChangedFilesProvider implements vscode.TreeDataProvider<ChangedFile
             return;
         }
         this.setFileReviewed(filePath, checked);
-        if (!this.getAllFileItems().includes(item)) {
+        // Membership check without building rows: the set holds the rows of
+        // the files section as last built, and is replaced on every rebuild.
+        if (!this.filesSection || !this.currentRows.has(item)) {
             // The event came from a row that was since replaced (an identical
             // refresh, or a redraw for another late click): redraw so the
             // current row shows the state just saved.
