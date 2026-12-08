@@ -133,3 +133,5 @@ npm run check
 ```
 
 `npm run check` type-checks, lints, clean-builds the untracked `out/` directory, and runs tests.
+
+For concurrency changes, follow the [correctness levels](docs/plans/known-limitations.md#correctness-levels-agreed-after-steps-1-to-5) when implementing and reviewing fixes.
