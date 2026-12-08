@@ -18,6 +18,11 @@ Unrelated `bug.md` fixes land as their own commits, not inside the refactors.
   transient wrong display that self-corrects is recorded as a limit, not
   fixed.
 
+Brief reviewers on these levels before reviewing concurrency changes. Do not
+block on a display-only issue that meets the rule above: requiring the display
+to be correct at every instant led to four to seven review rounds per step,
+with each fix exposing another rare timing case.
+
 ## Step 0 — race probes become tests
 
 The review sidecars' probe scripts (`.git/captures/slot7/*.cjs`,
